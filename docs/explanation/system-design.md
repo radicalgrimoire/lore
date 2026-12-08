@@ -1806,8 +1806,7 @@ that time, and only for the revision the mount serves, and a file returns to the
 it still shows the time that was read, so no write racing a status, a stage or a commit is missed.
 It holds a link as the link's node, and serves the link read-only with the content of the revision
 it pins, read from the linked repository at the pin the staged state holds, or the current
-revision's where nothing is staged, as an SWFS instance serves it
-([ADR-00036](../developing/decisions/00036-swfs-serve-links-and-layers.md)). A link whose pin cannot
+revision's where nothing is staged, as an SWFS instance serves it. A link whose pin cannot
 be read is served empty. Nothing at or below a link is a change of its working tree, and nothing of
 a link is written through it: a command changing a link, as a merge bringing one or a link's update,
 removal or reset does, places the node or takes it away, and the mount serves the change at once,
@@ -1966,8 +1965,7 @@ the latest pointer (atomic). Committing creates many fragments locally (resumabl
 then writes the new revision state and advances the local latest pointer (atomic). The
 shape recurs. A flush of the local mutable store is not atomic across keys, so a commit
 orders its local writes across several flushes and records the revision it publishes as a
-commit intent, which lets the next commit finish one killed part way
-([ADR-00038](../developing/decisions/00038-commit-intent-orders-anchor-writes.md)).
+commit intent, which lets the next commit finish one killed part way.
 
 #### 16.2 Why immutability makes this tractable
 
@@ -2695,7 +2693,7 @@ produces a new parent revision; the previous parent revision still pins the prev
 linked revision.
 
 A parent may link one repository at several paths, each mount exposing another folder of
-it. The mounts share one pin, branch and flags ([ADR-00043](../developing/decisions/00043-one-pin-per-linked-repository.md)):
+it. The mounts share one pin, branch and flags:
 `link add` of a repository the parent already links takes the pin of its other mounts, and
 `link update` and a commit through any one mount move every mount together, as unstaging
 an update does in the top-level repository. A stage, an unstage or a dirty walk through several
@@ -2724,7 +2722,31 @@ merged branch removes is removed, and its repository is not merged, unless this 
 it: outside a linked repository, a link one branch removes and the other changes conflicts at
 the mount, as does a link against a folder, a file or a link to another repository. `theirs`
 takes the merged branch's side whole, landing a link as a merge brings one in; `mine` keeps
-this branch's. The repository of an
+this branch's.
+
+One branch may replace a folder with an auto-following link while the other branch only changes,
+adds or deletes files in that folder, or adds folders to it. The merge then carries those changes
+into the link instead of conflicting at the mount, provided that:
+
+- the link is the merge's only link to its repository, and no other merge of that repository is
+  planned;
+- the revision the link lands at can be read, and holds a file or nothing at each changed file;
+- where the merge also merges the linked repository, that merge keeps the merged branch's version
+  of each changed file.
+
+Otherwise the conflict stays at the mount.
+
+The link stays, and the folder's changes are three-way merged into the linked repository at the
+revision the link lands at, below the subtree the link mounts, against the folder at the merge base.
+They are staged there and committed with the merge. A file both changed apart is a conflict inside
+the link, with this branch's side as `mine` and markers where it is text. It is resolved to a side,
+or edited and resolved. A file the view excludes takes the merged branch's side. A resolve to the
+folder's side takes the file from that side's revision of the repository holding the link, as the
+linked repository holds no revision of the folder. A deleted or moved folder, a file moved into or
+out of it, a deleted folder below it, a link with auto-follow off, a pin this branch holds that
+can't be read, a cherry-pick and a revert keep the conflict at the mount.
+
+The repository of an
 auto-following link the merged branch adds is merged into the linked branch the link lands
 on, and the link pins the result: the pin it was given names a revision of the merged
 branch's counterpart, which the target's need not hold. A link with an explicit branch keeps

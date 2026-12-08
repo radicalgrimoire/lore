@@ -241,6 +241,9 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * `-d`, `--debug` — Enable debug output
 * `-f`, `--force` — Force the operation if possible
 * `--dry-run` — Dry run mode, only report what would have been changed and perform no changes to local file system
+* `-j`, `--json` — Write the command's events as JSON instead of formatted text: one object per line, with the event's
+  name in `tagName` and its fields in `data`. Turns off pagination. `lore completions` and `lore logfile info` always
+  write text
 * `-P`, `--no-pager` — Disable pagination
 * `--offline` — Force offline mode
 * `--no-block` — Fail at once with exit code 55 where opening the instance would wait for another command or process
@@ -386,8 +389,7 @@ Create a repository in the given directory
       Use whichever VFS system is preferred based on the user's system
     - `swfs`:
       Use Epic's Split Write File System as the Virtual File System. An SWFS instance keeps its content in the shared
-      store made for its remote, so it needs a reachable remote: it cannot be created offline, or for a repository with
-      no remote
+      store of its remote. Creating the instance makes that store if it doesn't exist
     - `fuse`:
       A writable virtual instance: a Linux FUSE mount served by the Lore service
 
@@ -432,8 +434,7 @@ cannot. A bare or virtual instance writes no files and reads them from the remot
       Use whichever VFS system is preferred based on the user's system
     - `swfs`:
       Use Epic's Split Write File System as the Virtual File System. An SWFS instance keeps its content in the shared
-      store made for its remote, so it needs a reachable remote: it cannot be created offline, or for a repository with
-      no remote
+      store of its remote. Creating the instance makes that store if it doesn't exist
     - `fuse`:
       A writable virtual instance: a Linux FUSE mount served by the Lore service
 
@@ -2477,8 +2478,7 @@ cannot. A bare or virtual instance writes no files and reads them from the remot
       Use whichever VFS system is preferred based on the user's system
     - `swfs`:
       Use Epic's Split Write File System as the Virtual File System. An SWFS instance keeps its content in the shared
-      store made for its remote, so it needs a reachable remote: it cannot be created offline, or for a repository with
-      no remote
+      store of its remote. Creating the instance makes that store if it doesn't exist
     - `fuse`:
       A writable virtual instance: a Linux FUSE mount served by the Lore service
 

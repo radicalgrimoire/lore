@@ -6,6 +6,7 @@ import typing
 from pathlib import Path
 
 import pytest
+from cleanup_util import mounted_paths, path_key, release_swfs_instances
 from error_types import (
     ImproperArgumentsError,
     LocalChanges,
@@ -17,6 +18,7 @@ from error_types import (
 )
 from lore_parsers import parse_jsonl, parse_status_json
 from service_util import LORE_SERVICE_ENVIRONMENT, stop_lore_service
+from test_create_offline import UNREACHABLE_REMOTE_URL
 from test_repository_info import get_instance_id
 from test_utils import (
     shared_stores_listed_outside_the_service,
@@ -24,7 +26,7 @@ from test_utils import (
     unstaged_entries,
 )
 
-from lore import Lore, external_root, per_url_store_path
+from lore import Lore, external_root, per_url_store_path, strip_protocol
 
 pytestmark = pytest.mark.own_vfs("makes its SWFS clones from ordinary repositories")
 
@@ -32,19 +34,30 @@ pytestmark = pytest.mark.own_vfs("makes its SWFS clones from ordinary repositori
 @pytest.mark.smoke
 @pytest.mark.runs_in_process("asserts what a command run outside a service refuses")
 def test_no_swfs_create_outside_service(new_lore_repo):
+    """An SWFS create outside the service is refused, and makes no shared store."""
     lore: Lore = new_lore_repo(create_repo=False)
 
     with pytest.raises(SwfsOutsideServiceError):
         lore.repository_create(vfs="swfs", use_shared_store=True)
 
+    _assert_no_shared_store(lore)
+
 
 @pytest.mark.smoke
 @pytest.mark.runs_in_process("asserts what a command run outside a service refuses")
 def test_no_swfs_clone_outside_service(new_lore_repo):
+    """An SWFS clone outside the service is refused, and makes no shared store."""
     lore: Lore = new_lore_repo()
 
     with pytest.raises(SwfsOutsideServiceError):
         lore.clone(vfs="swfs", use_shared_store=True)
+
+    _assert_no_shared_store(lore)
+
+
+def _assert_no_shared_store(repo: Lore):
+    """Expects no shared store in the registry of the test's global directory."""
+    assert not repo.shared_store_list().entries, "a shared store was made"
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
@@ -99,6 +112,113 @@ def test_swfs_repo_prevents_creating_non_swfs_repo(
 
     with pytest.raises(RepositoryAlreadyExistsError):
         lore.clone(repo.path, force=True)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    ("made_by", "store"), [("create", "default"), ("clone", "named")]
+)
+def test_swfs_instance_makes_the_shared_store_it_lacks(
+    new_lore_repo, background_lore_service, scratch_dir, global_dir_name, made_by, store
+):
+    """Creating an SWFS instance over a shared store that does not exist yet, with `lore
+    repository create` or `lore repository clone`, makes the store, as it does for an ordinary
+    instance: the remote's default store, or the one a path names."""
+    base = str(scratch_dir("swfs_missing_store")) if store == "named" else None
+    repo: Lore = new_lore_repo(
+        create_repo=False, environment_vars=LORE_SERVICE_ENVIRONMENT.copy()
+    )
+    if made_by == "create":
+        repo.repository_create(
+            vfs="swfs", use_shared_store=True, shared_store_path=base
+        )
+    else:
+        # A plain repository without a shared store, so that nothing makes the store before
+        # the clone.
+        repo.repository_create(vfs="none")
+        repo.write_commit_push("first", {"a.txt": "a"})
+        repo = repo.clone(vfs="swfs", use_shared_store=True, shared_store_path=base)
+        with repo.open_file("a.txt") as f:
+            assert f.read() == "a"
+
+    _assert_served_over_its_shared_store(repo, base, global_dir_name)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+@pytest.mark.parametrize("mode", ["offline", "local"])
+def test_swfs_offline_or_local_create_makes_the_shared_store_it_lacks(
+    new_lore_repo, background_lore_service, global_dir_name, mode
+):
+    """A create run with `--offline` or `--local`, for a remote that can't be reached, makes the
+    store and the instance: making one asks nothing of the remote."""
+    repo: Lore = new_lore_repo(
+        create_repo=False,
+        remote_url=UNREACHABLE_REMOTE_URL,
+        environment_vars=LORE_SERVICE_ENVIRONMENT.copy(),
+    )
+    # Run directly: `repository_create` goes on to run `lore repository info`, which queries
+    # the remote.
+    repo.run(
+        [
+            "repository",
+            "create",
+            repo.remote_path,
+            "--vfs",
+            "swfs",
+            "--use-shared-store",
+        ],
+        offline=mode == "offline",
+        local=mode == "local",
+    )
+
+    _assert_served_over_its_shared_store(repo, None, global_dir_name)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_swfs_create_for_a_repository_with_no_remote_makes_the_shared_store_it_lacks(
+    new_lore_repo, background_lore_service, global_dir_name
+):
+    """A create of a repository with no remote, named by a bare name, is refused without
+    `--offline` and makes no shared store. With `--offline` it makes the store and the
+    instance."""
+    repo: Lore = new_lore_repo(
+        create_repo=False, environment_vars=LORE_SERVICE_ENVIRONMENT.copy()
+    )
+    create = ["repository", "create", repo.name, "--vfs", "swfs", "--use-shared-store"]
+
+    with pytest.raises(ImproperArgumentsError):
+        repo.run(create)
+    _assert_no_shared_store(repo)
+
+    repo.run(create, offline=True)
+
+    entries = repo.shared_store_list().entries
+    assert len(entries) == 1, entries
+    assert all(os.path.isdir(path) for path in entries), entries
+    assert len(os.listdir(external_root(global_dir_name))) == 1
+    assert not repo.path_exists(".lore")
+    repo.status(offline=True)
+
+
+def _assert_served_over_its_shared_store(
+    repo: Lore, base: str | None, global_dir_name: str
+):
+    """Expects the one SWFS instance of the test, `repo`, to be mounted, over the shared store
+    of its remote in `base`, or in the default location where `base` is `None`."""
+    if base is None:
+        info = repo.shared_store_info().stores[strip_protocol(repo.remote)]
+        assert info.exists, "the default shared store was not made"
+    else:
+        assert os.path.isdir(per_url_store_path(base, repo.remote))
+    assert len(os.listdir(external_root(global_dir_name))) == 1
+    assert not repo.path_exists(".lore")
+    repo.status(offline=True)
 
 
 def _get_stores_size(stores_path: str) -> int:
@@ -494,6 +614,50 @@ def _swfs_handles(output: str, event: str, mount_name: str) -> list[str]:
             assert match, f"the debug line names its SWFS handle: {line}"
             handles.append(match.group(1))
     return handles
+
+
+def _swfs_mounts(repo: Lore) -> set[str]:
+    """The paths the service of `repo` mounts, as `lore service status` reports them, in the
+    spelling of `path_key`."""
+    return {path_key(path) for path in mounted_paths(repo.service_status(json=True))}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_the_harness_releases_only_the_swfs_instances_at_or_below_the_paths_it_is_given(
+    new_lore_repo, background_lore_service, scratch_dir
+):
+    """`release_swfs_instances` releases the instance mounted at a path it is given and the
+    one mounted below a path it is given, and leaves the one beside them mounted, though that
+    one's path begins with a path given. A test's scratch paths can lie in a directory other
+    workers share, where the instance beside the test's own is another test's."""
+    original_repo = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    original_repo.write_commit_push("test message", {"f.txt": os.urandom(1024)})
+    original_repo.shared_store_create(original_repo.remote)
+    shared = scratch_dir("shared_by_workers", create=True)
+    parent = shared / "parent"
+    parent.mkdir()
+    at = original_repo.clone(str(shared / "own"), vfs="swfs", use_shared_store=True)
+    below = original_repo.clone(
+        str(parent / "instance"), vfs="swfs", use_shared_store=True
+    )
+    beside = original_repo.clone(
+        str(shared / "own_beside"), vfs="swfs", use_shared_store=True
+    )
+    assert _swfs_mounts(original_repo) == {
+        path_key(at.path),
+        path_key(below.path),
+        path_key(beside.path),
+    }
+
+    release_swfs_instances(
+        original_repo.lore_executable_path,
+        original_repo.sandboxed_env(),
+        [at.path, parent],
+    )
+
+    assert _swfs_mounts(original_repo) == {path_key(beside.path)}
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")

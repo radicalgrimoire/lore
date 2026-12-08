@@ -57,6 +57,7 @@ use crate::cli::EventCallbackFn;
 use crate::cli::output_formatter;
 use crate::commands::auth;
 use crate::config::config;
+use crate::eprintln;
 use crate::pager::Pager;
 use crate::print;
 use crate::println;
@@ -254,7 +255,8 @@ pub struct RevisionDiffArgs {
     #[clap(long)]
     path: Option<Vec<String>>,
 
-    /// Path to a targets file
+    /// Path to a targets file.
+    /// Relative entries are resolved from the directory containing the targets file.
     #[clap(long, value_name = "file")]
     targets: Option<String>,
 
@@ -374,7 +376,8 @@ pub struct RevisionCherryPickTargetArgs {
     #[clap(value_name = "paths", num_args = 1..)]
     paths: Option<Vec<String>>,
 
-    /// Path to a targets file
+    /// Path to a targets file.
+    /// Relative entries are resolved from the directory containing the targets file.
     #[clap(long, value_name = "file")]
     targets: Option<String>,
 }
@@ -447,7 +450,8 @@ pub struct RevisionRevertTargetArgs {
     #[clap(value_name = "paths", num_args = 1..)]
     pub paths: Option<Vec<String>>,
 
-    /// Path to a targets file
+    /// Path to a targets file.
+    /// Relative entries are resolved from the directory containing the targets file.
     #[clap(long, value_name = "file")]
     pub targets: Option<String>,
 }
@@ -1142,7 +1146,7 @@ fn resolve_layer_messages(
         let valid_paths = configured_layers.lock().clone();
         for path in layer_paths.iter() {
             if !valid_paths.iter().any(|p| p == path.as_str()) {
-                println!(
+                eprintln!(
                     "{}Error: --layer-message path '{}' does not match any configured layer{}",
                     CommonStyles::FAILURE,
                     path.as_str(),
@@ -1187,7 +1191,9 @@ pub fn handle_revision_commit(globals: LoreGlobalArgs, args: &RevisionCommitArgs
     let progress_bar = ProgressBar::new(0);
 
     let commit_entry_data_clone = commit_entry_data.clone();
-    let callback = output_formatter().unwrap_or(Some(
+    let formatter = output_formatter();
+    let formatted = formatter.is_some();
+    let callback = formatter.unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
             LoreEvent::RevisionCommitBegin(_data) => {
                 if dry_run {
@@ -1279,7 +1285,9 @@ pub fn handle_revision_commit(globals: LoreGlobalArgs, args: &RevisionCommitArgs
 
     // If the revision commit returned an error then don't bother resolving usernames
     if commit_result != 0 {
-        println!("{}Commit failed{}", CommonStyles::FAILURE, anstyle::Reset);
+        if !formatted {
+            println!("{}Commit failed{}", CommonStyles::FAILURE, anstyle::Reset);
+        }
         return commit_result;
     }
 
@@ -1315,7 +1323,9 @@ pub fn handle_revision_amend(globals: LoreGlobalArgs, args: &RevisionAmendArgs) 
         Arc::new(Mutex::new(Vec::default()));
 
     let amended_entry_data_clone = amended_entry_data.clone();
-    let callback = output_formatter().unwrap_or(Some(
+    let formatter = output_formatter();
+    let formatted = formatter.is_some();
+    let callback = formatter.unwrap_or(Some(
         (Box::new(move |event: &LoreEvent| match event {
             LoreEvent::RevisionCommitRevision(data) => {
                 store_commit_data(data, amended_entry_data_clone.clone());
@@ -1340,7 +1350,9 @@ pub fn handle_revision_amend(globals: LoreGlobalArgs, args: &RevisionAmendArgs) 
 
     // If the revision amend returned an error then don't bother resolving usernames
     if amend_result != 0 {
-        println!("{}Amend failed{}", CommonStyles::FAILURE, anstyle::Reset);
+        if !formatted {
+            println!("{}Amend failed{}", CommonStyles::FAILURE, anstyle::Reset);
+        }
         return amend_result;
     }
 
@@ -2354,7 +2366,7 @@ pub fn handle_revision_metadata_set(globals: LoreGlobalArgs, args: &RevisionMeta
 
     let elements = convert_paths_and_targets(&args.pairs, &None);
     if !elements.as_slice().len().is_multiple_of(2) {
-        println!(
+        eprintln!(
             "error: metadata set requires <key> <value> pairs; each key must be followed by a value"
         );
         return 1;

@@ -14,6 +14,7 @@ mod branch;
 mod branch_races;
 mod case_folding;
 mod change;
+mod cluster;
 mod commit;
 mod dependency;
 /// The fixtures of the move tests, shared with the process-isolated tests of a commit's dirty
@@ -68,6 +69,7 @@ mod state;
 mod store;
 mod unmergeable;
 mod util;
+mod view_difference;
 /// The seeded xorshift these tests share with the FUSE tests' own binaries.
 #[path = "../support/xorshift.rs"]
 mod xorshift;
