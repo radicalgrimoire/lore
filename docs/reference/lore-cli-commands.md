@@ -240,7 +240,7 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * `--log-level <level>` — Set the logging level
 * `-d`, `--debug` — Enable debug output
 * `-f`, `--force` — Force the operation if possible
-* `--dry-run` — Dry run mode, only report what would have been changed and perform no changes to local file system
+* `--dry-run` — Dry run mode, only report what would have been changed and perform no changes, locally or on the remote
 * `-j`, `--json` — Write the command's events as JSON instead of formatted text: one object per line, with the event's
   name in `tagName` and its fields in `data`. Turns off pagination. `lore completions` and `lore logfile info` always
   write text
@@ -1226,6 +1226,7 @@ Get info about a revision
 
 * `--delta` — Show delta information
 * `--metadata` — Show file metadata information
+* `--repository-id <id>` — Read the revision in the repository with this ID, through this instance. In another repository, a revision that names no branch, or no revision, is taken on its default branch
 
 ## `lore revision commit`
 
