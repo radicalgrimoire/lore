@@ -797,7 +797,7 @@ async fn commit_staged_with_layers(
         .await
         .unwrap_or_default();
     if !globals.force() && !branch_latest.is_zero() && branch_latest != current_revision {
-        return Err(BranchAdvanced.into());
+        return Err(BranchAdvanced::SYNC.into());
     }
 
     let state_staged =
@@ -1169,7 +1169,7 @@ async fn commit_layer_only(
         .await
         .unwrap_or_default();
     if !globals.force() && !layer_branch_latest.is_zero() && layer_branch_latest != layer.current {
-        return Err(BranchAdvanced.into());
+        return Err(BranchAdvanced::SYNC.into());
     }
 
     // Build metadata using the resolved (per-layer or fallback) message and
@@ -2454,7 +2454,7 @@ async fn complete_commit_cut_short(
                      Unstage them, or run `lore sync` to take the revision, then stage them again."
                 );
             }
-            return Err(BranchAdvanced.into());
+            return Err(BranchAdvanced::SYNC.into());
         }
         cut => {
             if matches!(cut, CutShort::StagedSince { .. }) {
@@ -2481,7 +2481,7 @@ async fn complete_commit_cut_short(
             "The commit of revision {intent} was interrupted; the command will finish it first. A \
              dry run leaves it as it is."
         );
-        return Err(BranchAdvanced.into());
+        return Err(BranchAdvanced::SYNC.into());
     }
 
     lore_info!("Completing the interrupted commit of revision {intent}");
@@ -7237,8 +7237,7 @@ fn link_branch_base(state: &State, based_on: BasedOn) -> Hash {
 /// checked before anything is written: a branch moved on from the revision the state was staged
 /// on since the parent pinned it fails the commit as advanced. A merge holds either of its
 /// parents, so either may be the latest. A branch with no latest here, and a forced commit, take
-/// the latest as it is. The refusal names `mount`, a working-tree path of the link, and the merge
-/// that brings the newer revisions in.
+/// the latest as it is, and so does a latest behind them ([`latest_behind_or_advanced`]).
 async fn latest_to_replace(
     repository: &Arc<RepositoryContext>,
     branch: BranchId,
@@ -7248,21 +7247,64 @@ async fn latest_to_replace(
     let latest = branch::load_latest(repository.clone(), branch)
         .await
         .unwrap_or_default();
-    let holds = if state.is_merge() {
-        latest == state.parent_self() || latest == state.parent_other()
+    let bases: SmallVec<[Hash; 2]> = if state.is_merge() {
+        SmallVec::from_buf([state.parent_self(), state.parent_other()])
     } else {
-        latest == state.committed_revision()
+        SmallVec::from_elem(state.committed_revision(), 1)
     };
-    if !latest.is_zero() && !holds && !execution_context().globals().force() {
-        let mount = link::display_path(mount.as_str());
-        let mut advanced = CommitError::from(BranchAdvanced);
-        advanced.push_context(format!(
-            "the branch of the link at {mount} has newer revisions; merge them in with \
-             `lore branch merge start <branch> --link {mount}`"
-        ));
-        return Err(advanced);
+    if latest.is_zero() || bases.contains(&latest) || execution_context().globals().force() {
+        return Ok(latest);
     }
-    Ok(latest)
+    Box::pin(latest_behind_or_advanced(
+        repository, branch, mount, &bases, latest,
+    ))
+    .await
+}
+
+/// `latest`, the latest of `branch` here, where it is on the history of one of `bases`, the
+/// revisions a commit through the link at `mount` builds on ([`branch::is_on_history_of`]): what a
+/// sync that could not advance the latest onto the pin leaves. Otherwise the refusal, naming the
+/// mount, the pin and `latest`, with its remedy: a move of the link onto `latest` where `latest`
+/// holds the pin, followed by a merge of the branch, which brings in the pin, where neither holds
+/// the other. Either refuses changes
+/// staged under the mount, so the remedy unstages them first. Boxed by its caller as the cold
+/// path: most commits replace a base itself.
+#[lore_macro::test_pub]
+async fn latest_behind_or_advanced(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
+    mount: &RelativePath,
+    bases: &[Hash],
+    latest: Hash,
+) -> Result<Hash, CommitError> {
+    for base in bases {
+        if branch::is_on_history_of(repository, latest, *base).await {
+            return Ok(latest);
+        }
+    }
+    let pin = bases[0];
+    let mount = link::display_path(mount.as_str());
+    let mut advanced = CommitError::from(BranchAdvanced {
+        reason: format!(
+            "the link at {mount} pins {pin}, but this instance's latest of its branch is {latest}"
+        )
+        .into(),
+    });
+    const UNSTAGE: &str = "unstage the changes with `lore file unstage .`, run";
+    if branch::is_on_history_of(repository, pin, latest).await {
+        advanced.push_context(format!(
+            "{UNSTAGE} `lore link update {mount} --pin {latest}`, then stage them again and \
+             commit; a commit with `--force` instead commits over {latest}, which drops its \
+             revisions from the branch so the push fails as diverged"
+        ));
+    } else {
+        let name = branch::display_name(repository.clone(), branch).await;
+        advanced.push_context(format!(
+            "{UNSTAGE} `lore link update {mount} --pin {latest}`, then `lore branch merge start \
+             {name} --link {mount}`, then stage them again and commit"
+        ));
+    }
+    Err(advanced)
 }
 
 /// Makes `branch` in `linked` for a commit through a link following it that `holder` holds, where
@@ -9477,7 +9519,7 @@ pub async fn commit_in_memory_revision(
         lore_debug!(
             "Branch {branch} is at {observed_tip}, not at the loaded revision {parent_self}"
         );
-        return Err(InMemoryCommitFailure::rejected(BranchAdvanced));
+        return Err(InMemoryCommitFailure::rejected(BranchAdvanced::SYNC));
     }
 
     let has_staged = has_staged_children(repository.clone(), &state_staged)
@@ -9709,7 +9751,7 @@ async fn freeze_in_memory_tree(
     stats: Arc<CommitStats>,
     tracker: Arc<lore_storage::write_tracker::WriteTracker>,
 ) -> Result<Bytes, CommitError> {
-    let delta = freeze_tree(repository.clone(), state.clone(), base, stats).await?;
+    let delta = freeze_tree_reporting(repository.clone(), state.clone(), base, stats).await?;
     let delta = {
         let mut changes = delta.write();
         if !state.parent_other().is_zero() {
@@ -9786,6 +9828,24 @@ pub async fn merge_tree_changes(
     state::apply_tree_changes(repository.clone(), state.clone(), source, changes)
         .await
         .forward_any::<CommitError>("applying the merged changes")?;
+    let delta = freeze_tree_reporting(
+        repository.clone(),
+        state.clone(),
+        state.parent_self(),
+        CommitStats::new(),
+    )
+    .await?;
+    record_first_parent_delta(repository, state, delta)
+        .await
+        .map(drop)
+}
+
+/// Freezes the staged tree of `state` against its first parent as [`freeze_tree`] does, sending no
+/// commit events, then records the delta as [`record_first_parent_delta`] does and answers it.
+pub(crate) async fn record_staged_tree(
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+) -> Result<Bytes, CommitError> {
     let delta = freeze_tree(
         repository.clone(),
         state.clone(),
@@ -9793,6 +9853,16 @@ pub async fn merge_tree_changes(
         CommitStats::new(),
     )
     .await?;
+    record_first_parent_delta(repository, state, delta).await
+}
+
+/// Writes `delta`, the changes of a tree frozen against the first parent of `state`, as the
+/// state's node delta and weaves the file history from it, answering it aligned to [`NodeDelta`].
+async fn record_first_parent_delta(
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    delta: Arc<parking_lot::RwLock<BytesMut>>,
+) -> Result<Bytes, CommitError> {
     let delta = delta.write().split().freeze();
     generate_delta_block(repository.clone(), state.clone(), delta.clone(), None).await?;
     let delta = delta.to_aligned::<NodeDelta>();
@@ -9803,7 +9873,26 @@ pub async fn merge_tree_changes(
         delta.as_type_slice::<NodeDelta>(),
         None,
     )
-    .await
+    .await?;
+    Ok(delta)
+}
+
+/// [`freeze_tree`], sending the commit's begin, progress and end events.
+async fn freeze_tree_reporting(
+    repository: Arc<RepositoryContext>,
+    state: Arc<State>,
+    base: Hash,
+    stats: Arc<CommitStats>,
+) -> Result<Arc<parking_lot::RwLock<BytesMut>>, CommitError> {
+    event::LoreEvent::RevisionCommitBegin(LoreRevisionCommitBeginEventData::default()).send();
+    let delta = freeze_tree(repository, state, base, stats.clone()).await?;
+    stats.discovery.complete.store(true, Ordering::Relaxed);
+    stats.send_progress();
+    event::LoreEvent::RevisionCommitEnd(LoreRevisionCommitEndEventData {
+        count: LoreRevisionCommitCountData::new(stats),
+    })
+    .send();
+    Ok(delta)
 }
 
 /// Freeze a staged tree whose every leaf carries its address into the shape a revision records:
@@ -9836,8 +9925,6 @@ async fn freeze_tree(
     let discard = Arc::new(parking_lot::RwLock::new(vec![]));
     let subnodes_to_discard = Arc::new(parking_lot::RwLock::new(vec![]));
 
-    event::LoreEvent::RevisionCommitBegin(LoreRevisionCommitBeginEventData::default()).send();
-
     freeze_directory(
         repository.clone(),
         state.clone(),
@@ -9850,9 +9937,6 @@ async fn freeze_tree(
     )
     .await?;
 
-    stats.discovery.complete.store(true, Ordering::Relaxed);
-    stats.send_progress();
-
     commit_discard(
         repository.clone(),
         state.clone(),
@@ -9864,11 +9948,6 @@ async fn freeze_tree(
         stats.clone(),
     )
     .await?;
-
-    event::LoreEvent::RevisionCommitEnd(LoreRevisionCommitEndEventData {
-        count: LoreRevisionCommitCountData::new(stats),
-    })
-    .send();
 
     rehash_directory(repository.clone(), state.clone(), ROOT_NODE).await?;
 

@@ -262,7 +262,7 @@ typedef enum lore_error_code_t {
   LORE_ERROR_CODE_CANCELLED = 33,
   // Nothing is staged for commit.
   LORE_ERROR_CODE_NOTHING_STAGED = 40,
-  // The branch's latest revision has moved on; sync to bring in its new revisions.
+  // The branch's latest revision has moved on.
   LORE_ERROR_CODE_BRANCH_ADVANCED = 41,
   // The branch history is divergent.
   LORE_ERROR_CODE_DIVERGENT = 42,
@@ -2010,9 +2010,8 @@ typedef struct lore_link_change_event_data_t {
   enum lore_file_action_t action;
 } lore_link_change_event_data_t;
 
-// Data for an event describing a single link in a repository. Carries the
-// branch identifier rather than its name; a consumer that wants the name
-// resolves it, so listing links costs no branch metadata reads.
+// Data for an event describing a single link in a repository and the branch it
+// reads.
 typedef struct lore_link_entry_event_data_t {
   // Identifier of the repository the link points to.
   lore_repository_id_t link;
@@ -2033,6 +2032,8 @@ typedef struct lore_link_entry_event_data_t {
   struct lore_hash_t revision;
   // Link flags.
   uint32_t flags;
+  // Name of `branch` in the linked repository, empty where it cannot be read.
+  struct lore_string_t branch_name;
 } lore_link_entry_event_data_t;
 
 // Data for an event describing a single link in detail: everything `LinkEntry`

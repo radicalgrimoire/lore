@@ -40,7 +40,6 @@ use crate::branch::record;
 use crate::branch::record::Branches;
 use crate::errors::*;
 use crate::event;
-use crate::find;
 use crate::fragment;
 use crate::history;
 use crate::immutable;
@@ -57,6 +56,7 @@ use crate::lore::execution_context;
 use crate::lore_debug;
 use crate::lore_error;
 use crate::repository;
+use crate::repository::MountKind;
 use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
 use crate::scope::ScopeId;
@@ -1042,8 +1042,9 @@ async fn plan_requests(collection: &mut TargetCollection, force: bool) -> Result
 }
 
 /// Join the links of the pushing repository's current revision at the latest revision of the
-/// branch each resolves to, so that what was committed in a linked repository since the last
-/// revision naming it is pushed too. A latest revision the root's plan holds is left out.
+/// branch each resolves to in the local store, so that what was committed in a linked repository
+/// since the last revision naming it is pushed too. A latest revision the root's plan holds, or
+/// that was the branch's last synchronized revision, is on the peer already and is left out.
 async fn join_latest_links(collection: &mut TargetCollection) -> Result<(), PushError> {
     let Some(root) = collection.targets.first() else {
         return Ok(());
@@ -1057,13 +1058,22 @@ async fn join_latest_links(collection: &mut TargetCollection) -> Result<(), Push
         let link_branch = link.resolve_branch(branch);
         let link_repository = match collection.index.get(&(link.repository, link_branch)) {
             Some(&target) => collection.repository(target).clone(),
-            None => repository.to_link_context(link.repository).await,
+            None => repository.to_mounted_context_on_first_use(link.repository, MountKind::Link),
         };
-        let link_latest = branch::load_latest(link_repository.clone(), link_branch)
-            .await
-            .unwrap_or_default();
-        let held = &collection.targets[0].plan.held_links;
-        if link_latest.is_zero() || held.contains(&(link.repository, link_latest)) {
+        let Some(link_latest) =
+            branch::mutable_value(link_repository.clone(), branch::LATEST, link_branch)
+                .await
+                .forward::<PushError>("reading the local latest of a linked branch")?
+        else {
+            continue;
+        };
+        if collection.targets[0]
+            .plan
+            .held_links
+            .contains(&(link.repository, link_latest))
+            || branch::load_stored_last_sync(link_repository.clone(), link_branch).await
+                == link_latest
+        {
             continue;
         }
         join_target(
@@ -2789,10 +2799,10 @@ async fn accepted_unrecorded(
         && branch::load_stored_last_sync(repository.clone(), branch).await == current
 }
 
-/// Whether a push records the local latest of the branch it pushes. A layer or a link records
-/// only the last synchronized revision.
+/// Whether a push records the local latest of the branch it pushes. A layer records only the last
+/// synchronized revision.
 fn records_branch_latest(repository: &RepositoryContext) -> bool {
-    !repository.is_layer() && !repository.is_link()
+    !repository.is_layer()
 }
 
 /// The local latest of a branch a push records its revision over.
@@ -2807,10 +2817,10 @@ enum RecordedLocalLatest {
 
 /// Records `pushed`, a revision the peer holds on `branch`, as the branch's local latest and last
 /// synchronized revision where the local latest is at `pushed` or behind it, as `accepted` says,
-/// behind being on its history ([`find::try_is_on_recent_history`]). Answers whether `pushed` is
-/// now, or was already, the recorded local latest. A dry run records nothing.
+/// behind being on its history ([`branch::advance_latest`]). Answers whether `pushed` is now, or
+/// was already, the recorded local latest. A dry run records nothing.
 ///
-/// A layer or a link records `pushed` as the last synchronized revision alone, and answers `false`.
+/// A layer records `pushed` as the last synchronized revision alone, and answers `false`.
 /// A local latest that cannot be read, or that another command moves while this records, is left
 /// as it is.
 ///
@@ -2857,28 +2867,15 @@ async fn record_pushed_latest(
         if !diverged && last_sync == pushed {
             return Ok(true);
         }
-    } else if !find::try_is_on_recent_history(repository, pushed, local_latest)
-        .await
-        .unwrap_or_else(|err| {
-            lore_debug!("Local latest {local_latest} not found on the history of {pushed}: {err}");
-            false
-        })
-    {
-        return Ok(false);
     }
     if dry_run {
-        return Ok(true);
+        return Ok(branch::is_on_history_of(repository, local_latest, pushed).await);
     }
 
     lore_debug!("Recording pushed revision {pushed} as the local latest of branch {branch}");
-    match branch::store_synced_latest(repository, branch, local_latest, pushed).await {
-        Ok(()) => Ok(true),
-        Err(err) if err.is_branch_advanced() => {
-            lore_debug!("Not recording pushed revision {pushed}, the local latest moved on");
-            Ok(false)
-        }
-        Err(err) => Err(err).forward::<PushError>("setting new latest revision for branch"),
-    }
+    branch::advance_latest(repository, branch, local_latest, pushed)
+        .await
+        .forward::<PushError>("setting new latest revision for branch")
 }
 
 /// The error of a push that fails because the peer holds revisions on the branch that the local
@@ -2892,7 +2889,7 @@ fn diverged_error() -> PushError {
 /// moved on.
 #[track_caller]
 fn advanced(context: impl Into<Arc<str>>) -> PushError {
-    let mut err = PushError::from(BranchAdvanced);
+    let mut err = PushError::from(BranchAdvanced::SYNC);
     err.push_context(context);
     err
 }
