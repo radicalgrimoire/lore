@@ -19,6 +19,7 @@ pub mod store;
 pub mod verify;
 mod write_token;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -1023,9 +1024,9 @@ impl RepositoryContext {
     /// modified-time keys answer for. A path within the mounted tree is derived from its node
     /// by [`State::node_path`](crate::state::State::node_path).
     ///
-    /// Takes the remote state already resolved or armed rather than awaiting a connect here, and
-    /// its callers await inline rather than through a shared `async fn`. Either would nest one
-    /// future inside another, and `to_link_context` is awaited on every link the read paths cross.
+    /// Takes the remote state already resolved or armed rather than awaiting a connect here, which
+    /// would nest one future inside another, and `to_link_context` is awaited on every link the
+    /// read paths cross.
     fn mounted(&self, id: RepositoryId, mount: MountKind, remote: RemoteState) -> Self {
         RepositoryContext {
             id,
@@ -1236,9 +1237,8 @@ impl RepositoryContext {
         *self.lazy_session.write() = None;
     }
 
-    /// This context aimed at the repository mounted at `id` as `mount`, as
-    /// [`Self::to_link_context`] and [`Self::to_layer_context`] make it, but connected through
-    /// this context's remote at its first use rather than now.
+    /// This context aimed at the repository mounted at `id` as `mount`, connected through this
+    /// context's remote at its first use, whatever that remote has settled on by then.
     #[lore_macro::test_pub]
     pub(crate) fn to_mounted_context_on_first_use(
         &self,
@@ -1653,14 +1653,10 @@ impl RepositoryContext {
         }
     }
 
-    /// This context aimed at the repository a link mounts. See [`Self::mounted`].
+    /// This context aimed at the repository a link mounts. See [`Self::to_mounted_context`].
+    #[allow(clippy::unused_async)]
     pub async fn to_link_context(&self, id: RepositoryId) -> Arc<Self> {
-        let remote = self.remote().await;
-        let remote = match remote {
-            Ok(remote) => remote.connect_module(id).await,
-            Err(err) => Err(err),
-        };
-        Arc::new(self.mounted(id, MountKind::Link, RemoteState::from_result(remote)))
+        self.to_mounted_context(id, MountKind::Link)
     }
 
     /// This context aimed at the repository a link mounts, reading only what the instance holds:
@@ -1671,13 +1667,23 @@ impl RepositoryContext {
 
     /// This context aimed at the repository a layer draws from, as
     /// [`Self::to_link_context`] does for a link.
+    #[allow(clippy::unused_async)]
     pub async fn to_layer_context(&self, id: RepositoryId) -> Arc<Self> {
-        let remote = self.remote().await;
-        let remote = match remote {
-            Ok(remote) => remote.connect_module(id).await,
-            Err(err) => Err(err),
+        self.to_mounted_context(id, MountKind::Layer)
+    }
+
+    /// Takes a settled parent state at once, so local work never waits on a connect. A connection
+    /// serves every repository on its server, so a connected parent's serves the mounted one.
+    fn to_mounted_context(&self, id: RepositoryId, mount: MountKind) -> Arc<Self> {
+        let settled = match self.remote.try_read().as_deref() {
+            Ok(state @ RemoteState::Connected(connection)) if !state.is_lost() => {
+                RemoteState::Connected(connection.clone())
+            }
+            Ok(RemoteState::Offline) => RemoteState::Offline,
+            Ok(RemoteState::Failed(error)) => RemoteState::Failed(error.clone()),
+            _ => return self.to_mounted_context_on_first_use(id, mount),
         };
-        Arc::new(self.mounted(id, MountKind::Layer, RemoteState::from_result(remote)))
+        Arc::new(self.mounted(id, mount, settled))
     }
 
     /// This context reading the same repository through `filter`, inheriting everything else as
@@ -2248,6 +2254,8 @@ fn dot_lore_path(
 ///
 /// A URL that holds a `?` or a `#`, even with nothing after it, is [`InvalidArguments`]: its
 /// name would drop that character and everything after it, and so name another repository.
+/// So is a URL whose path has a `.` or `..` segment, plain or percent-encoded: parsing resolves
+/// it, and the name would be another repository's.
 pub fn parse_url(url: &str, allow_no_remote: bool) -> Result<(String, String), RepositoryError> {
     // No scheme means no host to find, so the whole argument is the name. That
     // includes a slash-separated one such as `org/project`, which `is_valid_name`
@@ -2256,7 +2264,11 @@ pub fn parse_url(url: &str, allow_no_remote: bool) -> Result<(String, String), R
     if allow_no_remote && !url.contains("://") {
         return Ok((String::default(), url.to_string()));
     }
-    let parsed = lore_transport::parse_remote_url(url).internal("Invalid URL")?;
+    let parsed = lore_transport::parse_remote_url(url).map_err(|err| {
+        RepositoryError::from(InvalidArguments {
+            reason: format!("Invalid URL: {err}"),
+        })
+    })?;
     let separator = parsed
         .query()
         .map(|_| '?')
@@ -2269,13 +2281,19 @@ pub fn parse_url(url: &str, allow_no_remote: bool) -> Result<(String, String), R
             ),
         }));
     }
+    if let Some(segment) = given_dot_segment(url) {
+        return Err(RepositoryError::from(InvalidArguments {
+            reason: format!(
+                "repository URL '{url}' contains the path segment '{segment}'; repository \
+                 names cannot contain a '.' or '..' segment"
+            ),
+        }));
+    }
     let protocol = parsed.scheme();
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| RepositoryError::internal("Invalid URL"))?;
+    let host = parsed.host_str().ok_or_else(invalid_url)?;
     let name = parsed.path().trim_matches('/');
     if name.is_empty() {
-        return Err(RepositoryError::internal("Invalid URL"));
+        return Err(invalid_url());
     }
 
     let mut remote_url = protocol.to_string();
@@ -2286,6 +2304,53 @@ pub fn parse_url(url: &str, allow_no_remote: bool) -> Result<(String, String), R
     }
 
     Ok((remote_url, name.to_string()))
+}
+
+fn invalid_url() -> RepositoryError {
+    RepositoryError::from(InvalidArguments {
+        reason: "Invalid URL".to_string(),
+    })
+}
+
+/// The first `.` or `..` segment, plain or with `%2e`, in the path of `url` as given.
+///
+/// The URL parser resolves these segments, so they are gone from the parsed path. To see the
+/// segments the parser sees, this applies its preprocessing: it trims leading and trailing C0
+/// controls and spaces, and removes tabs and newlines. It takes a scheme to be present as
+/// [`lore_transport::parse_remote_url`] does, from the argument before that preprocessing, and
+/// then ends it at the first `:`, where the parser does, rather than at a `://` that may be in the
+/// path. It splits on `\` as well as `/` for every scheme, as the parser does for special schemes
+/// such as `https`. For other schemes that also refuses a `.` or `..` between `\` characters in
+/// the path, which no name [`is_valid_name`] accepts holds, or in the userinfo, which Lore remote
+/// URLs don't use.
+///
+/// It reads a query or fragment as path, so the caller must refuse `?` and `#` first.
+fn given_dot_segment(url: &str) -> Option<String> {
+    let has_scheme = url.contains("://");
+    let trimmed = url.trim_matches(|c: char| c <= ' ');
+    let url: Cow<'_, str> = if trimmed.contains(['\t', '\n', '\r']) {
+        trimmed
+            .chars()
+            .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+            .collect::<String>()
+            .into()
+    } else {
+        trimmed.into()
+    };
+    let after_scheme = match url.split_once(':') {
+        Some((_, rest)) if has_scheme => rest.trim_start_matches(['/', '\\']),
+        _ => &url,
+    };
+    let path = after_scheme
+        .split_once(['/', '\\'])
+        .map_or("", |(_, path)| path);
+    path.split(['/', '\\'])
+        .find(|segment| {
+            [".", "%2e", "..", ".%2e", "%2e.", "%2e%2e"]
+                .iter()
+                .any(|dot| segment.eq_ignore_ascii_case(dot))
+        })
+        .map(str::to_string)
 }
 
 /// Reads the repository config, defaulting only when it is absent.
@@ -4234,13 +4299,13 @@ pub const MAX_DESCRIPTION_LEN: usize = 65536;
 /// A name is a `/`-separated path of segments, each holding only ASCII
 /// alphanumerics, `-`, `_` and `.`.
 ///
-/// Empty and dot-leading segments are rejected because names round-trip through
-/// URLs (see [`parse_url`]), and URL parsing rewrites them: `host/.` and
-/// `host/..` lose the name entirely, `host/org/../other` silently resolves to
-/// `other`, and a trailing `/` is trimmed. The server stores such names fine, so
-/// without this they produce repositories no client can address, or names that
-/// resolve to a different repository than the one written. Dot-leading segments
-/// also carry filesystem meaning for tooling that maps a name onto a directory.
+/// Empty and dot-leading segments are rejected. Names round-trip through URLs, and
+/// [`parse_url`] refuses a `.` or `..` segment and trims leading and trailing `/`,
+/// so a name with such a segment, or with a leading or trailing empty one, makes a
+/// repository the server stores fine but no client can address by URL. Dot-leading
+/// segments also carry filesystem meaning for tooling that maps a name onto a
+/// directory. An empty segment inside a name is rejected too, although [`parse_url`]
+/// keeps it.
 pub fn is_valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_NAME_LEN
