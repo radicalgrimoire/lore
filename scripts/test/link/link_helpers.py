@@ -290,6 +290,18 @@ def remote_branch_ids(repo: Lore, name: str) -> list[str]:
     return [e["id"] for e in remote_branch_entries(repo) if e["name"] == name]
 
 
+BRANCH_QUERY = re.compile(r"Query branch: id\[Some\((\w+)\)\] / name\[None\] in repository (\w+)$")
+
+
+def queries_of_branch(output: str, branch: str) -> Counter[str]:
+    """How many times a command's debug `output` asks the remote for `branch`, by repository."""
+    return Counter(
+        match[2]
+        for line in output.splitlines()
+        if (match := BRANCH_QUERY.search(line.rstrip())) and match[1] == branch
+    )
+
+
 def layer_targets(repo: Lore) -> set[str]:
     """The target paths of the layers `layer list` shows."""
     return {
@@ -325,6 +337,12 @@ def link_pin(repo: Lore, source_id: str) -> str:
 def link_pin_at(repo: Lore, link_path: str) -> str:
     """The revision the link at `link_path` pins, read from `link list`."""
     return link_entry(repo, link_path)["revision"]
+
+
+def linked_from(link_repo: Lore, mount: str = DEFAULT_LINK_MOUNT) -> str:
+    """The `Linked from:` value `file info` prints in the link at `mount`, which pins the revision
+    `link_repo` stands on."""
+    return f"{mount} ({link_repo.get_id()}) at revision {current_revision(link_repo)}"
 
 
 def link_tracks(repo: Lore, link_path: str) -> bool:
@@ -1201,6 +1219,116 @@ def assert_pinned_alike(urc: Lore) -> str:
     pins = {link_pin_at(urc, mount) for mount in LINKS_TO_ONE_REPOSITORY["subtrees"]}
     assert len(pins) == 1, f"the mounts must pin one revision, got {pins}"
     return pins.pop()
+
+
+#: The repositories `repositories_mounted_twice` links, each at `<name>/a` and `<name>/b`.
+MOUNTED_TWICE = ("conflicting", "one-mount", "main-only")
+#: The link the "one-mount" repository holds, at its folder `a`.
+NESTED_IN_ONE_MOUNT = "one-mount/a/nested"
+MOUNTED_TWICE_FILES = {"a/d.txt": "base\n", "b/d.txt": "base\n"}
+#: What `repositories_mounted_twice` commits on main by default.
+MOUNTED_TWICE_ON_MAIN = {
+    "conflicting/a/d.txt": "main\n",
+    "one-mount/a/main.txt": "main\n",
+    f"{NESTED_IN_ONE_MOUNT}/main.txt": "main\n",
+    "main-only/a/main.txt": "main\n",
+    "main-only/b/main.txt": "main\n",
+    "main-only/b/d.txt": "main\n",
+}
+#: What each mount of `repositories_mounted_twice` holds once main is merged into `feature`, with
+#: "conflicting"'s `a/d.txt` resolved to main's side.
+MOUNTED_TWICE_MERGED = {
+    "conflicting/a": {"d.txt": "main\n"},
+    "conflicting/b": {"d.txt": "base\n", "feature.txt": "feature\n"},
+    "one-mount/b": {"d.txt": "base\n"},
+    "main-only/a": {"d.txt": "base\n", "main.txt": "main\n"},
+    "main-only/b": {"d.txt": "main\n", "main.txt": "main\n"},
+    NESTED_IN_ONE_MOUNT: {
+        "n.txt": "base\n",
+        "feature.txt": "feature\n",
+        "main.txt": "main\n",
+    },
+}
+
+
+@dataclass
+class MountedTwice:
+    """`urc` on `feature`, linking each of `linked`, by name, at its two mounts, and `nested`,
+    linked by "one-mount"."""
+
+    urc: Lore
+    linked: dict[str, Lore]
+    nested: Lore
+
+    @staticmethod
+    def mounts(name: str) -> list[str]:
+        return [f"{name}/a", f"{name}/b"]
+
+    def pins(self, repo: Lore) -> dict[str, set[str]]:
+        """The pins of each repository's mounts in `repo`, by name."""
+        return {
+            name: {link_pin_at(repo, mount) for mount in self.mounts(name)}
+            for name in MOUNTED_TWICE
+        }
+
+
+def repositories_mounted_twice(
+    make: Callable[[dict[str, str]], Lore],
+    urc: Lore,
+    create_feature: Callable[["MountedTwice"], None] | None = None,
+    on_main: dict[str, str] = MOUNTED_TWICE_ON_MAIN,
+) -> MountedTwice:
+    """Links each of `MOUNTED_TWICE`, made by `make` from the files it holds, at `<name>/a`
+    exposing its folder `a` and at `<name>/b` exposing `b`, from `urc`, and changes them on
+    `feature`, which `create_feature(shape)` makes from main, and on main, committing `on_main`:
+    by default "conflicting" changes `a/d.txt` on both, "one-mount" changes its folder `a` and its
+    nested link on both, and "main-only" moves on main alone. Leaves `urc` on `feature`, before
+    the merge of main."""
+    nested = make({"n.txt": "base\n"})
+    linked = {name: make(MOUNTED_TWICE_FILES) for name in MOUNTED_TWICE}
+    add_a_link(
+        linked["one-mount"], nested, link_path=NESTED_IN_ONE_MOUNT.split("/", 1)[1]
+    )
+    shape = MountedTwice(urc, linked, nested)
+    for name, repo in linked.items():
+        for mount in shape.mounts(name):
+            urc.link_add(mount, repo.get_id(), mount.rsplit("/", 1)[1])
+    urc.commit("Link each repository twice")
+    urc.push()
+    if create_feature:
+        create_feature(shape)
+    else:
+        urc.branch_create("feature")
+    urc.write_commit_push(
+        "Change on feature",
+        {
+            "conflicting/a/d.txt": "feature\n",
+            "conflicting/b/feature.txt": "feature\n",
+            "one-mount/a/feature.txt": "feature\n",
+            f"{NESTED_IN_ONE_MOUNT}/feature.txt": "feature\n",
+        },
+    )
+    urc.branch_switch("main")
+    urc.write_commit_push("Change on main", on_main)
+    urc.branch_switch("feature")
+    return shape
+
+
+def assert_mounted_twice_merged(repo: Lore, names: tuple[str, ...] = MOUNTED_TWICE):
+    """Each mount of `names`, repositories of `repositories_mounted_twice`, holds both branches'
+    changes, as `MOUNTED_TWICE_MERGED` lists them."""
+    for mount, files in MOUNTED_TWICE_MERGED.items():
+        if mount.split("/", 1)[0] in names:
+            assert_link_holds(repo, mount, files)
+    if "one-mount" in names:
+        assert_files_hold(
+            repo,
+            {
+                "one-mount/a/d.txt": "base\n",
+                "one-mount/a/feature.txt": "feature\n",
+                "one-mount/a/main.txt": "main\n",
+            },
+        )
 
 
 def diverge_pins_of_both_mounts(new_lore_repo, second_on_main: bool = False) -> tuple[Lore, dict]:
@@ -2132,3 +2260,13 @@ def assert_link_put_back(parent: Lore, link_repo: Lore, source_path: str):
     )
     assert_mount_exposes(parent, "shared", source_path, names)
     assert mounted_files(parent, "shared") == files
+
+
+DIFF3_CALCULATED = re.compile(
+    r"Calculating 3-way diff between\s+base \d+ -> \w+\s+source \d+ -> (\w+)\s+target \d+ -> (\w+)"
+)
+
+
+def diff3_pairs(output: str) -> Counter:
+    """How often `output`, logged at debug level, works out a 3-way diff, per (source, target)."""
+    return Counter(DIFF3_CALCULATED.findall(output))
