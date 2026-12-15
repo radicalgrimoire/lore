@@ -609,7 +609,10 @@ revision involved. An application opens a storage handle and operates on content
   the same way, without its payload. A write to the remote can first ask whether the remote
   already holds each fragment at its exact address, and send no payload for one it holds: a store
   that knows nothing of content the remote has, such as one on a fresh machine, then uploads only
-  what the remote lacks, at the cost of a round trip per fragment.
+  what the remote lacks, at the cost of a round trip per fragment. A write that finds an upload
+  of the same content in flight to its partition, through the same session with the remote, waits
+  for it: it asks the remote to copy the association the upload leaves, keeps the content local
+  where the remote throttled the upload, and uploads the content itself where the upload failed.
 - *File ingest and extract.* The same handle reads a file directly into content-addressed
   fragments - chunking and hashing it through the storage subsystem's own machinery (§8) - and
   writes a stored payload straight back to a filesystem path, without the caller assembling bytes
@@ -2659,6 +2662,11 @@ seamless tree, the view, and the link boundary all interact through the same
 path-resolution machinery. Writes through the link path (staging, committing) work the
 same way at any depth.
 
+A change below a link belongs to the linked repository: a diff that crosses a link reports both
+of its sides in the linked tree, and an operation that applies a diff to a repository stages only
+the changes that belong to it. A path looked up through a link names a node of the linked tree,
+never one of the repository searched.
+
 `lore link add` and `lore link update` refuse a link that would form a cycle: one whose linked
 repository holds the mount or is above it, or whose pinned revision, followed through every link
 it holds up to the link depth limit, links one of those repositories. A linked repository the user
@@ -2691,7 +2699,9 @@ the parent, not whether the pin moves on its own. Two modes:
 Either way, the parent revision pins a specific revision of the linked content.
 Updating the link to a different revision is an explicit `link update` operation that
 produces a new parent revision; the previous parent revision still pins the previous
-linked revision.
+linked revision. The revision pinned must be one of the linked repository's: one its remote
+holds, or a local revision built on one or on the revision the link pins. `link update` and
+`link add` refuse any other before they change anything.
 
 A parent may link one repository at several paths, each mount exposing another folder of
 it. The mounts share one pin, branch and flags:
@@ -2728,9 +2738,17 @@ branch too, up to the link depth limit of 8. It follows four rules:
 Merging the parent carries its link changes as the parent's diff records them. A link the
 merged branch removes is removed, and its repository is not merged, unless this branch changed
 it: outside a linked repository, a link one branch removes and the other changes conflicts at
-the mount, as does a link against a folder, a file or a link to another repository. `theirs`
-takes the merged branch's side whole, landing a link as a merge brings one in; `mine` keeps
-this branch's.
+the mount, as does a link against a folder, a file or a link to another repository, whether or
+not the view excludes the mount. `theirs` takes the merged branch's side whole, landing a link as
+a merge brings one in; `mine` keeps this branch's. A caller the linked repository refuses is
+refused such a merge, at any depth of nested links, before anything is staged.
+
+A merge, cherry-pick, revert or restore of the parent stages nothing below a mount. What changes
+inside a linked repository reaches a merge only as that link's own merge or its pin. A cherry-pick
+or revert applies neither: it warns once per link whose changes it leaves, and refuses a revision
+that changes nothing outside links. A restore puts each link back at the pin of the revision it
+restores. A server-side fast-forward merge that would change a linked repository is declined, and
+the client merges.
 
 One branch may replace a folder with an auto-following link while the other branch only changes,
 adds or deletes files in that folder, or adds folders to it. The merge then carries those changes
@@ -2781,8 +2799,16 @@ A link's row, its pin, the branch it follows, its flags and the folder it mounts
 three ways against the common ancestor. A row only the merged branch changed lands whole. A
 row both branches changed is a conflict the merge holds open: the user settles it to either
 side's whole row with `branch merge resolve mine|theirs`, or to this branch's row with a plain
-`branch merge resolve`, and the commit is refused until then. Where both sides follow their own
-parent's branch, only the pin differs: it is left to the link's own merge, and otherwise stays.
+`branch merge resolve`, and the commit is refused until then. Where both rows follow their own
+parent's branch with the same flags, the linked repository's history decides instead. A pin moved
+by work holds the pin of the common ancestor, on its own history or through merges of the linked
+branches. Where both pins hold it, the link's own merge settles the pin. Any other move is a
+choice, such as `link update --pin` back in history, behind the latest of the linked branch it
+reads, or to another branch's revision, which no merge of the repository makes: the row merges
+three ways, pin included, and no linked revision is written. A link the merged branch adds to a
+repository whose pin a branch chose lands at this branch's pin where the merged branch's rows pin
+it as this branch's do, or as the common ancestor's did; the merge is refused otherwise, where a link the merged branch adds brings the repository in before a chosen
+link reaches it, or where a branch chose the pin of one link to a repository and not of another.
 A row's branch is read under its own parent's branch, so a row following its parent names the
 same branch on either side. A row of a nested link is held open and settled the same way, in the
 merge of the link holding it. Which side was chosen is bookkeeping for the merge in progress and
@@ -2814,6 +2840,9 @@ repositories that have changes. Two operations are scoped to a single link:
   leaves the parent's own staged changes in place. The other mounts of the link's repository
   in the repository holding it take the same merge, abort and commit. A link reached through a
   repository mounted several times is refused, and the merge of every link handles it.
+  A link whose row names another branch is refused, as its merge would land on that branch. A
+  following link rolled back on its own linked branch is merged from that pin, which leaves a
+  merge revision that doesn't hold the linked branch's latest.
 
 Both operations exist because the cascading default isn't always what the user wants.
 Working on a single linked repository at a time, with the parent quiet, matches the

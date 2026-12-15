@@ -67,28 +67,15 @@ mod cancelled {
 
 mod unless_cancelled {
     use std::pin::pin;
-    use std::sync::Arc;
     use std::task::Poll;
     use std::time::Duration;
 
-    use lore_base::cancellation::find_context_cancellation_with;
     use lore_base::cancellation::no_cancel;
+    use lore_base::cancellation::test_util::on_call;
     use lore_base::cancellation::unless_cancelled;
     use lore_base::error::Cancelled;
-    use lore_base::runtime::LORE_CONTEXT;
 
     use super::*;
-
-    /// The context of a call that `0` cancels.
-    struct Call(Cancellation);
-
-    /// Runs `work` as the call `cancellation` cancels.
-    fn on_call<F: Future>(cancellation: &Cancellation, work: F) -> impl Future<Output = F::Output> {
-        find_context_cancellation_with(|context| {
-            context.downcast_ref::<Call>().map(|call| &call.0)
-        });
-        LORE_CONTEXT.scope(Arc::new(Call(cancellation.clone())), work)
-    }
 
     /// Whether `future` is still pending after one poll.
     async fn is_pending<F: Future>(mut future: std::pin::Pin<&mut F>) -> bool {
@@ -182,5 +169,43 @@ mod unless_cancelled {
         })
         .await;
         assert!(matches!(ended, Ok(Err(Cancelled))));
+    }
+}
+
+mod sweep {
+    use lore_base::cancellation::test_util::end_sweep;
+    use lore_base::cancellation::test_util::start_sweep;
+    use lore_base::cancellation::test_util::start_sweep_at;
+
+    use super::*;
+
+    /// Checks `call` at two sites, answering whether it is cancelled after each.
+    fn check_twice(call: &Cancellation) -> [bool; 2] {
+        drop(call.cancelled());
+        let first = call.is_cancelled();
+        drop(call.cancelled());
+        [first, call.is_cancelled()]
+    }
+
+    #[test]
+    fn a_sweep_at_a_site_cancels_at_its_first_hit_alone() {
+        let call = Cancellation::new();
+        let counting = start_sweep(&call, 0);
+        check_twice(&call);
+        end_sweep(&counting);
+        let sites = counting.sites();
+        assert_eq!(sites.len(), 2);
+
+        let aimed = start_sweep_at(&call, sites[1]);
+        let cancelled = check_twice(&call.child());
+        let after = check_twice(&call.child());
+        end_sweep(&aimed);
+        assert_eq!(cancelled, [false, true]);
+        assert_eq!(after, [false, false], "the sweep stops once");
+        assert_eq!(aimed.stopped_at(), Some(sites[1]));
+        assert!(
+            !call.is_cancelled(),
+            "the sweep cancels the call it stops alone"
+        );
     }
 }

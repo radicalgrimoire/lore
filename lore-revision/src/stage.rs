@@ -49,6 +49,7 @@ use crate::lore_debug;
 use crate::lore_error;
 use crate::lore_limit_drain_tasks;
 use crate::lore_trace;
+use crate::lore_warn;
 use crate::node::INVALID_NODE;
 use crate::node::Node;
 use crate::node::NodeBlock;
@@ -2975,7 +2976,8 @@ async fn stage_delete_replaced(
 }
 
 /// Stages the deletion of the node `node_id` at `relative_path`, and of everything below a
-/// directory this call marks, with the stage's own `node_flags`.
+/// directory this call marks, with the stage's own `node_flags`. A link below that directory leaves
+/// the link registry; the caller drops the row of `node_id` itself where it is a link.
 #[lore_macro::test_pub]
 pub(crate) async fn stage_delete(
     repository: Arc<RepositoryContext>,
@@ -3008,15 +3010,24 @@ pub(crate) async fn stage_delete(
                 .await
                 .forward::<StageError>("Failed to list directory node children")?;
 
-        while let Some((child_node_id, _child_node, child_name)) =
-            children
-                .next()
-                .await
-                .forward::<StageError>("Failed to list directory node children")?
+        while let Some((child_node_id, child_node, child_name)) = children
+            .next()
+            .await
+            .forward::<StageError>("Failed to list directory node children")?
         {
             // Takes the name by value so its block read lock ends here, rather than reaching the
             // delete of the child below (see NodeNameLock docs).
             let child_path = relative_path.join(child_name);
+            if child_node.is_link() {
+                // Boxed: only a link reaches it, and inline it would sit in every delete's future.
+                Box::pin(state.link_remove_if_present(
+                    repository.clone(),
+                    child_node.address.context.into(),
+                    child_node_id,
+                ))
+                .await
+                .forward::<StageError>("Failed to remove link")?;
+            }
             stage_delete_recurse(
                 repository.clone(),
                 state.clone(),
@@ -6506,11 +6517,15 @@ impl MountResolve {
         token: &RepositoryWriteToken,
         branch: BranchId,
     ) -> Result<MissingLinkBranches, StageError> {
-        let side = match self.merge_parent {
-            MergeParent::Mine => NodeFlags::StagedMergeMine,
-            MergeParent::CherryPick | MergeParent::Revert | MergeParent::Theirs => {
-                NodeFlags::StagedMergeTheirs
-            }
+        let (side, warning) = match self.merge_parent {
+            MergeParent::Mine => (
+                NodeFlags::StagedMergeMine,
+                "this branch's side: the incoming change there is not taken",
+            ),
+            MergeParent::CherryPick | MergeParent::Revert | MergeParent::Theirs => (
+                NodeFlags::StagedMergeTheirs,
+                "the incoming side: this branch's change there is not kept",
+            ),
         };
         let mut missing = MissingLinkBranches {
             branches: Vec::new(),
@@ -6556,6 +6571,7 @@ impl MountResolve {
                 missing.branches.push(branch);
             }
         }
+        let warns = !execution_context().globals().dry_run();
         for MountSide { mount, .. } in &self.mounts {
             for (node_id, node) in staged_nodes_at(repository, state, mount).await? {
                 let action = NodeFlags::from_bits_retain(node.flags) & NodeFlags::ActionBits;
@@ -6574,6 +6590,9 @@ impl MountResolve {
                     )
                     .await
                     .forward::<StageError>("Failed to mark the link mount conflict resolved")?;
+            }
+            if warns {
+                lore_warn!("Resolved {mount} to {warning}");
             }
         }
         Ok(missing)
@@ -6694,6 +6713,7 @@ async fn staged_nodes_at(
 
 /// The changes from `from` to `to` at and below `mount`, sorted by path, a link node among them
 /// rather than the files of the repository it links.
+#[lore_macro::test_pub]
 pub(crate) async fn mount_changes(
     repository: &Arc<RepositoryContext>,
     from: &Arc<State>,
@@ -6721,9 +6741,7 @@ pub(crate) async fn mount_changes(
     .collect()
     .await
     .forward::<StageError>("Failed to compare the sides of a link mount conflict")?;
-    changes.retain(|change| {
-        change.to.mapping.repository.id == repository.id && mount.covers(change.path())
-    });
+    changes.retain(|change| change.belongs_to(repository.id) && mount.covers(change.path()));
     change::sort_by_path(&mut changes);
     Ok(changes)
 }

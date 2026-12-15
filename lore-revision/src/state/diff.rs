@@ -837,11 +837,13 @@ fn diff_subtree_node(
         if popped {
             cursor.reseed(&from, &to);
         }
+        #[cfg(all(feature = "test-util", not(feature = "bench")))]
+        if to_parent.is_some() && flags.contains(DiffFlags::FilesystemTo) {
+            test_util::listed(&to.mapping.state, to.mapping.node, None).await;
+        }
 
         stats.entered();
         diff_subtree_node_walk(
-            &from,
-            &to,
             &cursor.paths,
             cursor.states,
             flags,
@@ -873,8 +875,6 @@ fn diff_subtree_node(
 #[allow(clippy::too_many_arguments, clippy::manual_async_fn)]
 #[allow(clippy::while_let_loop)] // Keep the scrutinee out of the await state.
 fn diff_subtree_node_walk(
-    from: &NodeChangeState,
-    to: &NodeChangeState,
     paths: &DiffPaths,
     states: DiffStates,
     flags: DiffFlags,
@@ -911,12 +911,12 @@ fn diff_subtree_node_walk(
             while to_index < to_nodes.children.len()
                 && to_nodes.children[to_index].name < from_named_node.name
             {
-                add_change_for_solo_to_node(context, from, to_index).await?;
+                add_change_for_solo_to_node(context, to_index).await?;
                 to_index += 1;
             }
 
             for _ in 0..same_node_offset(to_nodes, to_index, from_named_node) {
-                add_change_for_solo_to_node(context, from, to_index).await?;
+                add_change_for_solo_to_node(context, to_index).await?;
                 to_index += 1;
             }
             let paired = to_nodes
@@ -982,7 +982,6 @@ fn diff_subtree_node_walk(
                     context,
                     kept_beside,
                     from_named_node,
-                    to,
                     &from_node_search,
                     from_node_states,
                 )
@@ -991,7 +990,7 @@ fn diff_subtree_node_walk(
         }
 
         for to_index in to_index..to_nodes.children.len() {
-            add_change_for_solo_to_node(context, from, to_index).await?;
+            add_change_for_solo_to_node(context, to_index).await?;
         }
 
         Ok(())
@@ -1147,7 +1146,6 @@ async fn add_change_for_solo_from_node(
     context: DiffContext<'_>,
     kept_beside: bool,
     from_named_node: &StateNamedNode,
-    to: &NodeChangeState,
     from_node_search: &NodeSearchResult,
     from_node_states: FilterStates,
 ) -> Result<(), StateError> {
@@ -1211,7 +1209,11 @@ async fn add_change_for_solo_from_node(
 
         add_change(
             from,
-            to.invalid(from_path.clone()),
+            NodeChangeState::absent(
+                to_nodes.repository.clone(),
+                to_nodes.state.clone(),
+                from_path.clone(),
+            ),
             change::FileAction::Delete,
             if kept_beside {
                 change::Flags::KeptBeside
@@ -1247,7 +1249,6 @@ fn keeps_file(
 
 async fn add_change_for_solo_to_node(
     context: DiffContext<'_>,
-    from: &NodeChangeState,
     to_index: usize,
 ) -> Result<(), StateError> {
     let DiffContext {
@@ -1261,6 +1262,8 @@ async fn add_change_for_solo_to_node(
         ..
     } = context;
     let to_named_node = &to_nodes.children[to_index];
+    #[cfg(all(feature = "test-util", not(feature = "bench")))]
+    test_util::reading(context, to_named_node.node).await;
     stats.queried();
     let Some((
         NodeSearchResult {
@@ -1335,11 +1338,16 @@ async fn add_change_for_solo_to_node(
         mode: to_node.mode,
     };
 
-    let from = from.invalid(match file_action {
-        // Empty where the walk could not spell the source, which is a move it reports without one.
-        change::FileAction::Move => from_path.unwrap_or_default(),
-        _ => subpath.clone(),
-    });
+    let from = NodeChangeState::absent(
+        from_nodes.repository.clone(),
+        from_nodes.state.clone(),
+        match file_action {
+            // Empty where the walk could not spell the source, which is a move it reports without
+            // one.
+            change::FileAction::Move => from_path.unwrap_or_default(),
+            _ => subpath.clone(),
+        },
+    );
 
     add_change_where(
         from,
@@ -1611,6 +1619,8 @@ async fn add_change_for_paired_nodes(
         stats,
         ..
     } = context;
+    #[cfg(all(feature = "test-util", not(feature = "bench")))]
+    test_util::reading(context, to_named_node.node).await;
     let NodeSearchResult {
         node: from_node,
         path: from_path,
@@ -3115,5 +3125,90 @@ impl Settling {
             .await?;
         }
         Ok(self.stats)
+    }
+}
+
+/// A test point in the walk of a State that changes under it: after the walk lists a directory it
+/// compares child by child, and before it reads each listed child. A bench build (`bench`) runs no
+/// hook, so the instruction gate counts the walk that ships.
+#[cfg(feature = "test-util")]
+pub mod test_util {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    #[cfg(not(feature = "bench"))]
+    use super::DiffContext;
+    #[cfg(not(feature = "bench"))]
+    use super::DiffFlags;
+    use crate::BoxFuture;
+    use crate::node::NodeID;
+    use crate::state::State;
+
+    /// A test's hook run with the directory a walk has listed and either `None`, once it is listed,
+    /// or the listed child the walk reads next.
+    pub type ListedHook =
+        Arc<dyn Fn(NodeID, Option<NodeID>) -> BoxFuture<'static, ()> + Send + Sync>;
+
+    /// The hooks set, each with the State whose walks run it.
+    static HOOKS: parking_lot::Mutex<Vec<(Arc<State>, ListedHook)>> =
+        parking_lot::Mutex::new(Vec::new());
+    /// The length of [`HOOKS`], read so a walk with no hook set takes no lock.
+    static HOOKS_SET: AtomicUsize = AtomicUsize::new(0);
+
+    /// Removes its State's hook when dropped.
+    #[must_use = "the hook is removed when the guard is dropped"]
+    pub struct ListedHookGuard(Arc<State>);
+
+    impl Drop for ListedHookGuard {
+        fn drop(&mut self) {
+            HOOKS
+                .lock()
+                .retain(|(set_for, _)| !Arc::ptr_eq(set_for, &self.0));
+            HOOKS_SET.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Runs `hook` in every diff walk to `state`, a State that changes under the walk, until the
+    /// guard is dropped: once the walk has listed a directory it compares child by child, which
+    /// excludes one it collects whole as added or deleted, and before it reads each listed
+    /// child. A second hook for one State panics.
+    pub fn set_listed_hook(state: &Arc<State>, hook: ListedHook) -> ListedHookGuard {
+        let mut hooks = HOOKS.lock();
+        assert!(
+            !hooks.iter().any(|(set_for, _)| Arc::ptr_eq(set_for, state)),
+            "a listed hook is already set for the State"
+        );
+        hooks.push((state.clone(), hook));
+        HOOKS_SET.fetch_add(1, Ordering::Relaxed);
+        ListedHookGuard(state.clone())
+    }
+
+    /// Runs the hook set for `state`, if any, with the directory `node` the walk has listed and
+    /// the listed child it reads next.
+    #[cfg(not(feature = "bench"))]
+    pub(super) async fn listed(state: &Arc<State>, node: NodeID, child: Option<NodeID>) {
+        if HOOKS_SET.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let hook = HOOKS
+            .lock()
+            .iter()
+            .find(|(set_for, _)| Arc::ptr_eq(set_for, state))
+            .map(|(_, hook)| hook.clone());
+        if let Some(hook) = hook {
+            hook(node, child).await;
+        }
+    }
+
+    /// Runs the hook set for the to side of `context`, if any, before the walk reads the listed
+    /// child `child` of a directory it compares child by child.
+    #[cfg(not(feature = "bench"))]
+    pub(super) async fn reading(context: DiffContext<'_>, child: NodeID) {
+        if let Some((dir, _)) = context.to_parent
+            && context.flags.contains(DiffFlags::FilesystemTo)
+        {
+            listed(&context.to_nodes.state, dir, Some(child)).await;
+        }
     }
 }

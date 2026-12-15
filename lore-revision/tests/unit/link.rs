@@ -1652,7 +1652,7 @@ async fn a_conflicting_row_leaves_its_sibling_rows_to_the_user() {
                 BranchId::default(),
                 &incoming,
                 LinkPinResolution::ThreeWay(base),
-                &[],
+                (&[], &[]),
             )
             .await
             .expect("classifying the rows");
@@ -1708,7 +1708,7 @@ async fn a_conflicting_row_leaves_a_sibling_row_only_this_branch_holds_to_the_us
                 BranchId::default(),
                 &incoming,
                 LinkPinResolution::ThreeWay(base),
-                &[],
+                (&[], &[]),
             )
             .await
             .expect("classifying the rows");
@@ -2164,6 +2164,153 @@ async fn a_commit_refuses_a_staged_revision_lacking_a_folder_another_mount_expos
         .await;
 }
 
+/// A row of the link registry is stale where its link node is staged for deletion, or where its
+/// local node holds something other than a link node to the row's repository. A live link node's
+/// row is not.
+#[tokio::test]
+async fn a_row_is_stale_where_its_local_node_is_no_live_link_node() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let (state, linked, a, _) =
+                in_memory::linking_twice(&repository, Hash::from_u64(1)).await;
+            state
+                .node_mark(&repository, a, Mark::staged(NodeFlags::StagedDelete, true))
+                .await
+                .expect("staging the delete of the link node");
+            let file = add(
+                &state,
+                repository.clone(),
+                ROOT_NODE,
+                in_memory::file("f"),
+                "f",
+            )
+            .await;
+            state
+                .link_add(
+                    repository.clone(),
+                    linked,
+                    BranchId::default(),
+                    Hash::from_u64(1),
+                    file,
+                    LinkFlags::NoFlags,
+                )
+                .await
+                .expect("registering a row at the file");
+            let other = add(
+                &state,
+                repository.clone(),
+                ROOT_NODE,
+                link_node("other", RepositoryId::from([3; 16]), Hash::from_u64(1)),
+                "other",
+            )
+            .await;
+            state
+                .link_add(
+                    repository.clone(),
+                    linked,
+                    BranchId::default(),
+                    Hash::from_u64(1),
+                    other,
+                    LinkFlags::NoFlags,
+                )
+                .await
+                .expect("registering a row at a link to another repository");
+            let stale_row_at = async |path: &str| {
+                resolve_link_chain(
+                    NodeMapping::root(repository.clone(), state.clone()),
+                    state.clone(),
+                    RelativePath::new_from_initial_path(path).expect("a valid path"),
+                    BranchId::default(),
+                )
+                .await
+                .expect("resolving the path")
+                .stale_row()
+                .await
+                .expect("reading the registry")
+                .map(|row| row.local_node)
+            };
+
+            assert_eq!(
+                [
+                    stale_row_at("a").await,
+                    stale_row_at("f").await,
+                    stale_row_at("other").await,
+                    stale_row_at("b").await
+                ],
+                [Some(a), Some(file), Some(other), None]
+            );
+        })
+        .await;
+}
+
+/// Staging the delete of a directory takes each link below it out of the link registry, at any
+/// depth, and leaves a link beside the directory registered.
+#[tokio::test]
+async fn a_staged_directory_delete_takes_the_links_below_it_out_of_the_registry() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let (inside, beside) = (RepositoryId::from([4; 16]), RepositoryId::from([5; 16]));
+            let state = State::new();
+            mount_registered_link(&state, &repository, "d", inside).await;
+            let d = state
+                .find_node_link(repository.clone(), "d")
+                .await
+                .expect("d")
+                .node;
+            let sub = add(&state, repository.clone(), d, directory("sub"), "sub").await;
+            let deep = add(
+                &state,
+                repository.clone(),
+                sub,
+                link_node("deep", inside, Hash::from_u64(0x11)),
+                "deep",
+            )
+            .await;
+            state
+                .link_add(
+                    repository.clone(),
+                    inside,
+                    tracking(),
+                    Hash::from_u64(0x11),
+                    deep,
+                    LinkFlags::NoFlags,
+                )
+                .await
+                .expect("registering the deeper link");
+            let kept = mount_registered_link(&state, &repository, "m", beside).await;
+
+            lore_revision::stage::stage_delete(
+                repository.clone(),
+                state.clone(),
+                RelativePath::new_from_initial_path("d").expect("a valid path"),
+                d,
+                NodeFlags::NoFlags,
+                Arc::default(),
+                None,
+            )
+            .await
+            .expect("staging the delete of d");
+
+            let rows = state
+                .link_list(repository.clone())
+                .await
+                .expect("reading the registry");
+            assert_eq!(
+                rows.iter()
+                    .map(|row| (row.repository, row.local_node))
+                    .collect::<Vec<_>>(),
+                [(beside, kept)]
+            );
+        })
+        .await;
+}
+
 /// Mounts a link to `link_id` at `<directory_name>/lib` in `state` and registers it.
 async fn mount_registered_link(
     state: &State,
@@ -2291,4 +2438,325 @@ fn followed_pins_are_one_per_repository_and_none_where_rows_disagree() {
             (split, None)
         ])
     );
+}
+
+/// The changes a mount conflict's resolve realizes at a folder holding a parent file and a link
+/// whose two pins hold different files at the top of the mount are the parent file's alone.
+#[tokio::test]
+async fn the_changes_at_a_mount_are_the_parents_own_where_a_link_below_it_is_repinned() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable, _execution) =
+                test_store_create().await.expect("making test stores");
+            let repository = in_memory::repository(immutable, mutable);
+            let target = RepositoryId::from(uuid::Uuid::now_v7());
+            let holding = async |names: &[&str]| {
+                in_memory::linked_revision_holding(&repository, target, names).await
+            };
+            let first = holding(&["x.txt", "y.txt"]).await;
+            let second = holding(&["x.txt", "z.txt"]).await;
+            let parent = async |pin: Hash| {
+                let state = State::new();
+                let shared = add(
+                    &state,
+                    repository.clone(),
+                    ROOT_NODE,
+                    directory("shared"),
+                    "shared",
+                )
+                .await;
+                add(
+                    &state,
+                    repository.clone(),
+                    shared,
+                    in_memory::file("p.txt"),
+                    "p.txt",
+                )
+                .await;
+                let lib = add(
+                    &state,
+                    repository.clone(),
+                    shared,
+                    link_node("lib", target, pin),
+                    "lib",
+                )
+                .await;
+                state
+                    .link_add(
+                        repository.clone(),
+                        target,
+                        tracking(),
+                        pin,
+                        lib,
+                        LinkFlags::NoFlags,
+                    )
+                    .await
+                    .expect("registering the link");
+                let revision =
+                    in_memory::commit(&repository, &state, Hash::default(), branch_id()).await;
+                in_memory::revision_state(&repository, revision).await
+            };
+            let (held, chosen) = (parent(first).await, parent(second).await);
+
+            let changes = lore_revision::stage::mount_changes(
+                &repository,
+                &held,
+                &chosen,
+                &RelativePath::new_from_initial_path("shared").expect("a valid path"),
+            )
+            .await
+            .expect("diffing the mount");
+
+            assert_eq!(
+                crate::helper::test_reported(&changes),
+                [("M".to_string(), "shared/p.txt".to_string())]
+            );
+        })
+        .await;
+}
+
+/// Remote storage holding the revisions `held`, which it answers a query for as full matches and
+/// every other as not found, or refusing every query with `refusal`. It counts the addresses it is
+/// asked about.
+#[derive(Default)]
+struct HoldingStorage {
+    held: Vec<Hash>,
+    refusal: Option<lore_transport::ProtocolError>,
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl lore_transport::Storage for HoldingStorage {
+    async fn session_start(
+        &self,
+        _: lore_base::types::Partition,
+        _: &str,
+    ) -> Result<u32, lore_transport::ProtocolError> {
+        Ok(1)
+    }
+
+    async fn session_stop(&self, _: u32) -> Result<(), lore_transport::ProtocolError> {
+        Ok(())
+    }
+
+    async fn get(
+        &self,
+        _: u32,
+        _: &Address,
+    ) -> Result<(lore_base::types::Fragment, bytes::Bytes), lore_transport::ProtocolError> {
+        Err(lore_transport::ProtocolError::internal(
+            "the holding remote serves no gets",
+        ))
+    }
+
+    async fn put(
+        &self,
+        _: u32,
+        _: Address,
+        _: lore_base::types::Fragment,
+        _: Option<bytes::Bytes>,
+    ) -> Result<(), lore_transport::ProtocolError> {
+        Err(lore_transport::ProtocolError::internal(
+            "the holding remote takes no puts",
+        ))
+    }
+
+    async fn query(
+        &self,
+        _: u32,
+        addresses: &[Address],
+    ) -> Result<bytes::Bytes, lore_transport::ProtocolError> {
+        use lore_transport::quic::storage_service::QueryStatus;
+        self.asked
+            .fetch_add(addresses.len(), std::sync::atomic::Ordering::SeqCst);
+        if let Some(refusal) = &self.refusal {
+            return Err(refusal.clone());
+        }
+        Ok(addresses
+            .iter()
+            .map(|address| {
+                if self.held.contains(&address.hash) {
+                    QueryStatus::ExistFullMatch as u8
+                } else {
+                    QueryStatus::NotFound as u8
+                }
+            })
+            .collect())
+    }
+
+    async fn verify(
+        &self,
+        _: u32,
+        _: &Address,
+        _: bool,
+    ) -> Result<lore_base::types::VerifyResult, lore_transport::ProtocolError> {
+        Err(lore_transport::ProtocolError::internal(
+            "the holding remote verifies nothing",
+        ))
+    }
+
+    async fn copy(
+        &self,
+        _: u32,
+        _: lore_base::types::Partition,
+        _: Address,
+        _: Context,
+    ) -> Result<(), lore_transport::ProtocolError> {
+        Err(lore_transport::ProtocolError::internal(
+            "the holding remote copies nothing",
+        ))
+    }
+}
+
+/// Whether `revision` is a revision of a repository whose local store holds a line of `count`
+/// revisions, oldest first, where the mounts pin `held(line)` and the remote holds `storage(line)`,
+/// with the line and the addresses the remote was asked about.
+async fn revision_of_a_line(
+    count: u64,
+    revision: impl FnOnce(&[Hash]) -> Hash,
+    held: impl FnOnce(&[Hash]) -> Vec<Hash>,
+    storage: impl FnOnce(&[Hash]) -> HoldingStorage,
+) -> (Result<bool, LinkError>, usize) {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let stores = crate::paged_remote::client_stores().await;
+            let line = crate::branch::write_line(&stores.writer, Hash::default(), 1, count).await;
+            let storage = Arc::new(storage(&line));
+            let link = crate::paged_remote::client_on_storage(
+                &stores,
+                Arc::new(crate::paged_remote::PagedRemote::new(
+                    BranchId::default(),
+                    Hash::default(),
+                )),
+                vec![storage.clone()],
+            );
+
+            let answer = is_revision_of(&link, revision(&line), &held(&line)).await;
+
+            (
+                answer,
+                storage.asked.load(std::sync::atomic::Ordering::SeqCst),
+            )
+        })
+        .await
+}
+
+/// A revision a mount pins is the linked repository's even where the remote doesn't hold it.
+#[tokio::test]
+async fn a_revision_a_mount_pins_is_the_linked_repositorys() {
+    let (answer, asked) = revision_of_a_line(
+        1,
+        |line| line[0],
+        |line| vec![line[0]],
+        |_| HoldingStorage::default(),
+    )
+    .await;
+
+    assert!(answer.expect("the remote answers"));
+    assert_eq!(asked, 1);
+}
+
+/// A revision the linked repository's remote holds is one of its own.
+#[tokio::test]
+async fn a_revision_the_remote_holds_is_the_linked_repositorys() {
+    let (answer, asked) = revision_of_a_line(
+        2,
+        |line| line[1],
+        |_| Vec::new(),
+        |line| HoldingStorage {
+            held: line.to_vec(),
+            ..HoldingStorage::default()
+        },
+    )
+    .await;
+
+    assert!(answer.expect("the remote answers"));
+    assert_eq!(asked, 1);
+}
+
+/// A local revision whose history reaches a pinned revision, or one the remote holds, is the
+/// linked repository's.
+#[tokio::test]
+async fn a_local_revision_built_on_the_linked_repository_is_its_own() {
+    let (on_a_pin, _) = revision_of_a_line(
+        3,
+        |line| line[2],
+        |line| vec![line[0]],
+        |_| HoldingStorage::default(),
+    )
+    .await;
+    let (on_the_remote, _) = revision_of_a_line(
+        3,
+        |line| line[2],
+        |_| Vec::new(),
+        |line| HoldingStorage {
+            held: vec![line[0]],
+            ..HoldingStorage::default()
+        },
+    )
+    .await;
+
+    assert!(on_a_pin.expect("the history reaches the pin"));
+    assert!(on_the_remote.expect("the remote answers"));
+}
+
+/// A revision in the local store that neither the remote holds nor whose history reaches a
+/// revision of the linked repository is another repository's.
+#[tokio::test]
+async fn a_local_revision_of_another_repository_is_not_the_linked_repositorys() {
+    let (answer, asked) = revision_of_a_line(
+        3,
+        |line| line[2],
+        |_| vec![Hash::from([7; 32])],
+        |_| HoldingStorage::default(),
+    )
+    .await;
+
+    assert!(!answer.expect("the remote answers"));
+    assert_eq!(
+        asked, 3,
+        "the revision, then its two ancestors in one query"
+    );
+}
+
+/// The history is followed back no further than its bound, so a revision of the linked
+/// repository past it is not reached.
+#[tokio::test]
+async fn the_history_is_followed_no_further_than_its_bound() {
+    let length = lore_revision::branch::MAX_DIVERGENT_HISTORY_LENGTH as u64 + 2;
+    let (answer, asked) = revision_of_a_line(
+        length,
+        |line| line[line.len() - 1],
+        |line| vec![line[0]],
+        |line| HoldingStorage {
+            held: vec![line[0]],
+            ..HoldingStorage::default()
+        },
+    )
+    .await;
+
+    assert!(!answer.expect("the remote answers"));
+    assert_eq!(
+        asked,
+        1 + lore_revision::branch::MAX_DIVERGENT_HISTORY_LENGTH
+    );
+}
+
+/// The remote's refusal of the caller is returned as it is, even for a revision a mount pins.
+#[tokio::test]
+async fn the_remotes_refusal_is_returned() {
+    let (answer, _) = revision_of_a_line(
+        1,
+        |line| line[0],
+        |line| vec![line[0]],
+        |_| HoldingStorage {
+            refusal: Some(lore_transport::ProtocolError::from(
+                lore_base::error::NotAuthorized,
+            )),
+            ..HoldingStorage::default()
+        },
+    )
+    .await;
+
+    assert!(answer.expect_err("the remote refuses").is_not_authorized());
 }

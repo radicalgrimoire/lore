@@ -74,6 +74,7 @@ use crate::revision::sync::SyncVerifyArgs;
 use crate::revision::sync::SyncVerifyStats;
 use crate::stage;
 use crate::state;
+use crate::state::FoundNode;
 use crate::state::HeldNode;
 use crate::state::Mark;
 use crate::state::NameChange;
@@ -5379,12 +5380,12 @@ pub(crate) async fn relink_moved_node(
     to_path: &RelativePath,
     is_merge: bool,
 ) -> Result<NodeID, SyncError> {
-    let new_parent_id = state_stage
-        .locate_node(repository.clone(), to_path.parent().unwrap_or(""))
-        .await
-        .forward::<SyncError>("Failed to stage change")?
-        .identity()
-        .node;
+    let new_parent_id = staged_own_node(
+        state_stage
+            .locate_node(repository.clone(), to_path.parent().unwrap_or(""))
+            .await
+            .forward::<SyncError>("Failed to stage change")?,
+    )?;
 
     let from_name = from_path.name();
     let to_name = to_path.name();
@@ -5471,32 +5472,39 @@ pub(crate) async fn stage_destination_ancestors(
     Ok(())
 }
 
+/// The node `found` names in the staged tree it was looked up in. A lookup that crossed a link names
+/// a node of the linked tree, which a change staged in the tree searched never reaches.
+fn staged_own_node(found: FoundNode) -> Result<NodeID, SyncError> {
+    found
+        .own_node()
+        .ok_or_else(|| SyncError::internal("staging a change below a link"))
+}
+
 /// Stages in `state_stage` the delete `change` realizes, as a merge stages it where `is_merge`
 /// says: the node at its path, where the staged tree holds one, staged for deletion, and a link
 /// taken out of the link registry.
+#[lore_macro::test_pub]
 pub(crate) async fn stage_realized_delete(
     repository: &Arc<RepositoryContext>,
     state_stage: &Arc<State>,
     change: &NodeChange,
     is_merge: bool,
 ) -> Result<(), SyncError> {
-    let node_link = match state_stage
+    let node = match state_stage
         .locate_node(repository.clone(), change.path().as_str())
         .await
     {
-        Ok(found) => found.identity(),
+        Ok(found) if !found.is_valid() => return Ok(()),
+        Ok(found) => staged_own_node(found)?,
         Err(e) if e.is_node_not_found() => return Ok(()),
         Err(err) => return Err(err).forward::<SyncError>("Failed to stage change"),
     };
-    if !node_link.is_valid() {
-        return Ok(());
-    }
 
     stage::stage_delete(
         repository.clone(),
         state_stage.clone(),
         change.path().clone(),
-        node_link.node,
+        node,
         if is_merge {
             NodeFlags::StagedMerge
         } else {
@@ -5510,11 +5518,7 @@ pub(crate) async fn stage_realized_delete(
 
     if change.from.is_link() {
         state_stage
-            .link_remove_if_present(
-                repository.clone(),
-                change.from.address.context.into(),
-                node_link.node,
-            )
+            .link_remove_if_present(repository.clone(), change.from.address.context.into(), node)
             .await
             .forward::<SyncError>("Failed to remove link from the link registry")?;
     }
@@ -5534,6 +5538,7 @@ pub(crate) async fn stage_realized_delete(
 /// make the future of every change staged as large as its own.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
+#[lore_macro::test_pub]
 #[allow(clippy::manual_async_fn)]
 pub(crate) fn stage_realized_change<'a>(
     repository: &'a Arc<RepositoryContext>,
@@ -5547,12 +5552,12 @@ pub(crate) fn stage_realized_change<'a>(
         if change.action == change::FileAction::Move
             && let Some(from_path) = change.move_source()
         {
-            let from_node = state_stage
-                .locate_node(repository.clone(), from_path.as_str())
-                .await
-                .forward::<SyncError>("Failed to stage change")?
-                .identity()
-                .node;
+            let from_node = staged_own_node(
+                state_stage
+                    .locate_node(repository.clone(), from_path.as_str())
+                    .await
+                    .forward::<SyncError>("Failed to stage change")?,
+            )?;
             relink_moved_node(
                 state_stage,
                 repository,
@@ -5731,12 +5736,18 @@ fn realize_file_merge(
         let mut conflict = true;
         let mut size = 0;
 
-        let in_view = !view_filter.excludes_tree(change_to.path(), false, FilterMode::View);
+        let at_mount = change_from.to.is_link() || change_to.to.is_link();
+        let in_view = !view_filter.excludes_tree(
+            change_to.path(),
+            at_mount && !change_to.to.flags.contains(NodeFlags::File),
+            FilterMode::View,
+        );
 
         // A view-excluded path has no working-tree file, so there is nothing to
         // compare and no merge result to edit. Adopt the incoming side, recorded
-        // with the same flag `merge resolve theirs` sets.
-        let take_theirs = !in_view;
+        // with the same flag `merge resolve theirs` sets, except at a link mount,
+        // where adopting a side would add or remove a link unasked.
+        let take_theirs = !in_view && !at_mount;
         if take_theirs {
             conflict = false;
         }
@@ -5760,9 +5771,17 @@ fn realize_file_merge(
             }
 
             if let Some(state_stage) = &state_stage {
+                // The change's own context carries no view filter, so a
+                // view-excluded node reaches the staged state instead of being
+                // filtered out of it.
+                let (stage_repository, working_tree) = if in_view {
+                    (&repository, Some(&*operation))
+                } else {
+                    (&change_to.to.mapping.repository, None)
+                };
                 let staged_size = stage_merged_file(
-                    &repository,
-                    &operation,
+                    stage_repository,
+                    working_tree,
                     state_stage,
                     change_from,
                     change_to,
@@ -6073,8 +6092,9 @@ async fn merge_file_in_view(
     Ok((size, resolved))
 }
 
-/// Stages [`merged_file_node`] and records a conflict on `state_stage` where one is left. Removes
-/// the file where the conflict deletes it. Returns the node's size.
+/// Stages [`merged_file_node`] in `repository`'s context and records a conflict on `state_stage`
+/// where one is left. Where the conflict deletes the file, removes it from `working_tree` where
+/// given. Returns the node's size.
 ///
 /// A deletion at a path this branch lacks is staged as an add taken back: the node is added
 /// staged for deletion, carrying `StagedAdd` beside `StagedDelete`, so that staging the file the
@@ -6085,7 +6105,7 @@ async fn merge_file_in_view(
 #[allow(clippy::too_many_arguments)]
 async fn stage_merged_file(
     repository: &Arc<RepositoryContext>,
-    operation: &InstanceOperationImpl,
+    working_tree: Option<&InstanceOperationImpl>,
     state_stage: &Arc<State>,
     change_from: &NodeChange,
     change_to: &NodeChange,
@@ -6119,21 +6139,15 @@ async fn stage_merged_file(
         "Staging conflict node in target state with flags {:x}",
         node.flags
     );
-    let takes_deletion = take_theirs && !change_from.to.mapping.node.is_valid_node_id();
-    if conflict && !takes_deletion && !change_to.to.mapping.node.is_valid_node_id() {
-        operation.remove(change_to.path()).await?;
+    if let Some(working_tree) = working_tree
+        && conflict
+        && !change_to.to.mapping.node.is_valid_node_id()
+    {
+        working_tree.remove(change_to.path()).await?;
     }
 
-    // The change's own context carries no view filter, so a
-    // view-excluded node reaches the staged state instead of being
-    // filtered out of it.
-    let stage_repository = if take_theirs {
-        change_to.to.mapping.repository.clone()
-    } else {
-        repository.clone()
-    };
     stage::stage_single_node(
-        stage_repository,
+        repository.clone(),
         state_stage.clone(),
         change_to.path().clone(),
         node,

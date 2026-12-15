@@ -42,6 +42,7 @@ use crate::errors::Oversized;
 use crate::errors::RevisionNotFound;
 use crate::errors::absent_unless;
 use crate::errors::absent_unless_refused;
+use crate::errors::slowed_or_cancelled;
 use crate::event;
 use crate::filter::Filter;
 use crate::filter::FilterMode;
@@ -962,9 +963,8 @@ fn stands_unwalked(
     merges: MergesAcross,
 ) -> bool {
     merges == MergesAcross::NoneAboveBase
-        && [&source.from, &source.to, &target.from, &target.to]
-            .iter()
-            .all(|side| side.mapping.repository.id == repository)
+        && source.belongs_to(repository)
+        && target.belongs_to(repository)
 }
 
 #[lore_macro::test_pub]
@@ -3587,13 +3587,6 @@ fn absent_unless_sole_source<T, Source: ErrorSet + FfiError>(
     absent_unless(result, propagate, context)
 }
 
-/// Whether a failed search by number has to reach the caller rather than read as a missing
-/// revision: a throttled search would answer differently on retry, and a cancelled one is not
-/// wanted at all.
-fn stops_resolution(err: &find::FindError) -> bool {
-    err.is_slow_down() || err.is_cancelled()
-}
-
 /// A revision resolved from a specifier, with the branch it is taken on.
 pub struct ResolvedRevision {
     /// The revision the specifier resolved to.
@@ -3624,7 +3617,7 @@ async fn recorded_branch(
 /// share. Naming a branch is what picks that revision's other side, and it is
 /// answered from the branch's own metadata, so it is taken first and costs no
 /// read of the revision.
-async fn resolved_branch(
+pub(crate) async fn resolved_branch(
     repository: Arc<RepositoryContext>,
     revision: Hash,
     named: Option<(BranchId, Hash)>,
@@ -3767,7 +3760,7 @@ fn branch_target(suffix: &str, original_input: &str) -> Result<BranchTarget, Sta
 /// The latests a lookup on `branch` can anchor on, as `(remote, local)`.
 ///
 /// A remote that is throttled or can't be reached answers no latest, which the local latest covers.
-/// A remote that refuses the caller fails the lookup.
+/// A remote that refuses the caller fails the lookup, and so does a cancel of the call.
 async fn branch_latests(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
@@ -3776,7 +3769,7 @@ async fn branch_latests(
 ) -> Result<(Option<Hash>, Option<Hash>), StateError> {
     let remote_latest = if should_search_remote
         && let Some(remote) = absent_unless_refused::<_, _, StateError>(
-            repository.remote().await,
+            repository.remote_unless_cancelled().await,
             "connecting to the remote",
         )? {
         absent_unless_refused::<_, _, StateError>(
@@ -3793,7 +3786,7 @@ async fn branch_latests(
         absent_unless_sole_source(
             branch::load_latest(repository.clone(), branch).await,
             remote_latest,
-            branch::BranchError::is_slow_down,
+            slowed_or_cancelled,
             "loading branch latest",
         )?
     } else {
@@ -3905,11 +3898,11 @@ async fn resolve_revision_number(
 
     if should_search_remote
         && let Some(connection) = absent_unless_refused::<_, _, StateError>(
-            repository.remote().await,
+            repository.remote_unless_cancelled().await,
             "connecting to the remote",
         )?
         && let Some(revision_service) = absent_unless_refused::<_, _, StateError>(
-            connection.revision(repository.id).await,
+            connection.revision_unless_cancelled(repository.id).await,
             "connecting to the remote revision service",
         )?
         && let Some(response) = absent_unless_refused::<_, _, StateError>(
@@ -3949,7 +3942,7 @@ async fn resolve_revision_number(
         let found = absent_unless_sole_source(
             find::revision_by_number(repository.clone(), branch, head, revision_number).await,
             local_latest,
-            stops_resolution,
+            slowed_or_cancelled,
             "finding revision by number",
         )?;
         if let Some(found_revision) = found {
@@ -3960,7 +3953,7 @@ async fn resolve_revision_number(
         && let Some(head) = local_latest
         && let Some(found_revision) = absent_unless::<_, _, StateError>(
             find::revision_by_number(repository.clone(), branch, head, revision_number).await,
-            stops_resolution,
+            slowed_or_cancelled,
             "finding revision by number",
         )?
     {
@@ -4034,6 +4027,7 @@ pub async fn resolve_in_branch(
 
 /// The branch a revision specifier that names no branch is taken on.
 #[derive(Clone, Copy, Debug)]
+#[lore_macro::test_pub]
 pub(crate) enum ImpliedBranch {
     /// The branch the instance is on.
     Current,
@@ -4052,6 +4046,7 @@ pub(crate) enum ImpliedBranch {
 ///
 /// The read of [`ImpliedBranch::Default`] is boxed: a cold path, taken only by
 /// another repository's specifier that names no branch.
+#[lore_macro::test_pub]
 pub(crate) async fn resolve_revision(
     repository: Arc<RepositoryContext>,
     signature: impl AsRef<str>,
