@@ -321,6 +321,20 @@ pub(crate) fn file(name: &str) -> Node {
     }
 }
 
+/// A link named `name` pinned at `revision`, exposing node `child` of the linked State.
+pub(crate) fn link(name: &str, revision: u8, child: NodeID) -> Node {
+    Node {
+        flags: NodeFlags::Link.bits(),
+        name_hash: hash::hash_string(name),
+        address: Address {
+            hash: Hash::from([revision; 32]),
+            ..Address::default()
+        },
+        child,
+        ..Default::default()
+    }
+}
+
 /// Adds `node` under `parent` as `name`.
 pub(crate) async fn add(
     state: &State,
@@ -1283,14 +1297,7 @@ async fn a_find_through_blocks_in_memory_counts_its_steps() {
 
 /// `find`'s answer, with the allocations it makes on this thread.
 async fn counting_allocations<T>(find: impl std::future::Future<Output = T>) -> (T, u64) {
-    struct StopCounting;
-    impl Drop for StopCounting {
-        fn drop(&mut self) {
-            lore_base::allocator::set_allocation_counting(false);
-        }
-    }
-    lore_base::allocator::set_allocation_counting(true);
-    let _stop = StopCounting;
+    let _counting = lore_base::allocator::count_allocations();
     let before = lore_base::allocator::thread_allocation_count();
     let answer = find.await;
     (

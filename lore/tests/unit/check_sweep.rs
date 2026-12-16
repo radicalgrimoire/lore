@@ -40,9 +40,13 @@ use lore_revision::interface::LoreEventCallbackConfig;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_transport::test_util::held_protocol::HeldProtocol;
 use lore_transport::test_util::held_protocol::register_scheme;
+use lore_transport::test_util::revision_server::Reply;
+use lore_transport::test_util::revision_server::ScriptedRevisionServer;
 
 use crate::call::test_support::recording_callback;
 use crate::call::test_support::without_log_lines;
+
+mod storage;
 
 /// How many times the sweep tries to stop the call at a site it has not stopped it at before it
 /// gives up: a wait counts only where it is pending, so a run can pass a site without waiting
@@ -1020,6 +1024,29 @@ async fn the_sweep_stops_revision_info_in_the_walk_of_a_moved_link() {
             ("lore-revision/src/revision/info.rs", 3),
             ("lore-revision/src/state/diff.rs", 4),
         ],
+    };
+    sweep(root.path(), swept).await;
+}
+
+/// The sweep stops revision info of the latest in the wait after a throttled answer to its query of
+/// the branch's remote latest, and the process carries on after each stop. The reconnect after the
+/// disconnected answer that follows, to a remote that answers, connects at once and is not a wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sweep_stops_revision_info_in_its_wait_after_a_throttled_answer() {
+    let root = TempDir::new("lore-check-sweep-revision-info-resend-");
+    instance_with_changes(root.path()).await;
+    let server = ScriptedRevisionServer::new(Default::default());
+    let revision = server.revision().await;
+    let protocol = HeldProtocol::holding_environment().serving_revision(move || revision.clone());
+    protocol.release();
+    name_the_remote(root.path(), Arc::new(protocol));
+    let swept = Swept {
+        call: |token, callback| {
+            server.script_gets([Reply::Throttled, Reply::Disconnected, Reply::Answered]);
+            online_revision_info(root.path(), token, "latest", callback)
+        },
+        events: RESOLVED_REVISION_INFO_EVENTS,
+        checks: &[("lore-transport/src/grpc/mod.rs", 1)],
     };
     sweep(root.path(), swept).await;
 }

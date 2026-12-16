@@ -44,7 +44,6 @@ use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::try_join;
-use tokio_stream::wrappers::UnboundedReceiverStream;
 use zerocopy::Immutable;
 
 use crate::branch;
@@ -101,6 +100,7 @@ use crate::state::StateData;
 use crate::state::StateError;
 use crate::store::KeyType;
 use crate::store::ReadConsistency;
+use crate::store::StoreError;
 use crate::util;
 use crate::util::path::RelativePath;
 use crate::util::serde::u8_as_bool;
@@ -1333,8 +1333,8 @@ pub async fn load_last_sync(
     }
 }
 
-/// The latest revision of `branch` on the remote. A failed branch query, other than a refusal, is
-/// reported as [`BranchNotFound`].
+/// The latest revision of `branch` on the remote. A failed branch query, other than a refusal or a
+/// cancel of the call, is reported as [`BranchNotFound`].
 pub async fn load_remote_latest(
     remote: Arc<Connection>,
     repository: RepositoryId,
@@ -1348,11 +1348,7 @@ pub async fn load_remote_latest(
         .await
         .map(|response| response.latest)
         .map_err(|err| {
-            forward_refusal_or(err, "querying the remote branch", |_err| {
-                BranchError::from(BranchNotFound {
-                    branch: branch.to_string(),
-                })
-            })
+            remote_lookup_failure(err, &branch.to_string(), "querying the remote branch")
         })
 }
 
@@ -1795,10 +1791,9 @@ async fn resolve_remote(
     repository: Arc<RepositoryContext>,
     branch: &str,
 ) -> Result<BranchStatus, BranchError> {
-    let remote = repository
-        .remote_unless_cancelled()
-        .await
-        .map_err(|err| remote_lookup_failure(err, branch))?;
+    let remote = repository.remote_unless_cancelled().await.map_err(|err| {
+        remote_lookup_failure(err, branch, "connecting to remote for branch lookup")
+    })?;
     let service = remote
         .revision_unless_cancelled(repository.id)
         .await
@@ -1811,25 +1806,26 @@ async fn resolve_remote(
     queried_status(response, branch)
 }
 
-/// `err`, the failed connect of a lookup of `branch` on the remote, as the lookup's failure. A
-/// refusal of the credentials and a cancel of the call pass on; any other failure is
-/// `BranchNotFound`, as the branch is unknown without the remote.
+/// `err`, the failure of a lookup of `branch` on the remote, with `context` on its trace, as the
+/// lookup's failure. A refusal of the credentials and a cancel of the call pass on; any other
+/// failure is `BranchNotFound`, as the branch is unknown without an answer of the remote.
 #[lore_macro::test_pub]
-fn remote_lookup_failure(err: ProtocolError, branch: &str) -> BranchError {
+fn remote_lookup_failure(err: ProtocolError, branch: &str, context: &str) -> BranchError {
     if refused_or_cancelled(&err) {
-        return err.forward("connecting to remote for branch lookup");
+        return err.forward(context);
     }
     BranchError::BranchNotFound(
         BranchNotFound {
             branch: branch.to_string(),
         }
-        .chain_err_from(err, "remote unavailable for branch lookup"),
+        .chain_err_from(err, context),
     )
 }
 
 /// The status of `branch` from the remote's `response` to a query for it. A branch the remote does
-/// not hold is `BranchNotFound`, a refusal of the credentials passes on, and any other failure is
-/// internal.
+/// not hold is `BranchNotFound`, a refusal of the credentials and a cancel of the call pass on, and
+/// any other failure is internal.
+#[lore_macro::test_pub]
 fn queried_status(
     response: Result<lore_transport::BranchQueryResponse, ProtocolError>,
     branch: &str,
@@ -1845,7 +1841,7 @@ fn queried_status(
         Err(ProtocolError::NotFound(_)) => Err(BranchError::from(BranchNotFound {
             branch: branch.to_string(),
         })),
-        Err(err) if is_refusal(&err) => Err(err.forward("querying branch on remote")),
+        Err(err) if refused_or_cancelled(&err) => Err(err.forward("querying branch on remote")),
         Err(err) => Err(BranchError::internal_with_context(
             err,
             "Failed to get information from remote",
@@ -1855,7 +1851,8 @@ fn queried_status(
 
 /// Default branch resolution: prefer local, fall back to remote. A name lookup that fails other
 /// than as not found fails the resolution, as a refusal or a failed read of the derived id's latest
-/// or metadata does ([`load_name_to_id`]).
+/// or metadata does ([`load_name_to_id`]). A cancel of the call fails it too, the read of a
+/// branch's latest included.
 ///
 /// `load_name_to_id` opportunistically writes the discovered name->id and
 /// metadata mappings to the local mutable store via `try_write_mutable_store`;
@@ -1876,10 +1873,9 @@ async fn resolve_default(
     )? {
         id
     } else {
-        let remote = repository
-            .remote_unless_cancelled()
-            .await
-            .map_err(|err| remote_lookup_failure(err, branch))?;
+        let remote = repository.remote_unless_cancelled().await.map_err(|err| {
+            remote_lookup_failure(err, branch, "connecting to remote for branch lookup")
+        })?;
         let response = remote
             .revision_unless_cancelled(repository.id)
             .await
@@ -1893,9 +1889,12 @@ async fn resolve_default(
         metadata_hash(repository.clone(), id).await,
         "loading the branch metadata hash",
     )? {
-        let latest = load_latest(repository.clone(), id)
-            .await
-            .unwrap_or_default();
+        let latest = absent_unless::<_, _, BranchError>(
+            load_latest(repository.clone(), id).await,
+            BranchError::is_cancelled,
+            "loading the branch latest",
+        )?
+        .unwrap_or_default();
         let deleted = check_local_deleted(repository.clone(), id, metadata, None).await;
         return Ok(BranchStatus {
             id,
@@ -5225,58 +5224,70 @@ async fn set_protect(
     Ok(())
 }
 
+/// The ids of the live branches of `repository`, those a name maps to, each as `Ok`, then, where
+/// the listing gave up part way, its error as the last item.
 pub async fn list(
     repository: Arc<RepositoryContext>,
-) -> Result<impl tokio_stream::Stream<Item = Context>, BranchError> {
+) -> Result<impl tokio_stream::Stream<Item = Result<Context, BranchError>>, BranchError> {
     let stream = repository
         .read_mutable_store()
         .list(repository.id, KeyType::BranchId, ReadConsistency::Strong)
         .await
         .forward::<BranchError>("Failed to list branches from store")?;
 
-    Ok(UnboundedReceiverStream::new(stream.channel()).map(|(_, id)| id.to_context()))
+    Ok(stream.map(|listed| {
+        listed
+            .map(|(_, id)| id.to_context())
+            .forward::<BranchError>("Failed to list branches from store")
+    }))
 }
 
 /// Removes the branches the mappings of `repository` name, as the teardown of a repository does:
 /// swaps each mapping from the id it holds to zero, whatever name the branch's metadata holds, and
-/// removes the latest and metadata keys of that id. A mapping that changed since the listing is
-/// left as it is. A write that fails is logged and the rest go on; a listing that fails removes
-/// nothing.
+/// removes the latest and metadata keys of that id, each mapping as the listing reads it. A
+/// mapping that changed since the listing is left as it is. A write that fails is logged and the
+/// rest go on; a listing that fails part way is logged, and the mappings it didn't reach are left.
 pub async fn purge_mapped_branches(repository: Arc<RepositoryContext>) {
-    let listed = match repository
-        .read_mutable_store()
-        .list(repository.id, KeyType::BranchId, ReadConsistency::Strong)
-        .await
+    let purged: Result<(), StoreError> = async {
+        let mut mappings = repository
+            .read_mutable_store()
+            .list(repository.id, KeyType::BranchId, ReadConsistency::Strong)
+            .await?;
+        loop {
+            let Some(mapping) = mappings.next().await else {
+                return Ok(());
+            };
+            let (key, id) = mapping?;
+            purge_mapped_branch(&repository, key, id).await;
+        }
+    }
+    .await;
+    if let Err(err) = purged {
+        lore_debug!(
+            "Failed to list the branch names of {}: {err}",
+            repository.id
+        );
+    }
+}
+
+/// Swaps the mapping `key` from `id` to zero and removes the latest and metadata keys of `id`,
+/// logging each write that fails.
+async fn purge_mapped_branch(repository: &Arc<RepositoryContext>, key: Hash, id: Hash) {
+    let branch = id.to_context();
+    if let Err(err) = record::swap_key::<BranchError>(
+        repository.clone(),
+        key,
+        KeyType::BranchId,
+        id,
+        Hash::default(),
+    )
+    .await
     {
-        Ok(listed) => listed,
-        Err(err) => {
-            lore_debug!(
-                "Failed to list the branch names of {}: {err}",
-                repository.id
-            );
-            return;
-        }
-    };
-    let mappings: Vec<(Hash, Hash)> = UnboundedReceiverStream::new(listed.channel())
-        .collect()
-        .await;
-    for (key, id) in mappings {
-        let branch = id.to_context();
-        if let Err(err) = record::swap_key::<BranchError>(
-            repository.clone(),
-            key,
-            KeyType::BranchId,
-            id,
-            Hash::default(),
-        )
-        .await
-        {
-            lore_debug!("Failed to release a name of branch {branch}: {err}");
-        }
-        for function in [LATEST, METADATA] {
-            if let Err(err) = mutable_delete(repository.clone(), function, branch).await {
-                lore_debug!("Failed to remove the {function} key of branch {branch}: {err}");
-            }
+        lore_debug!("Failed to release a name of branch {branch}: {err}");
+    }
+    for function in [LATEST, METADATA] {
+        if let Err(err) = mutable_delete(repository.clone(), function, branch).await {
+            lore_debug!("Failed to remove the {function} key of branch {branch}: {err}");
         }
     }
 }
@@ -5342,7 +5353,12 @@ pub async fn list_output(
     const MAX_TASKS: usize = 100;
     let mut tasks = JoinSet::new();
     let mut metadata_stream = list(repository.clone()).await?;
-    while let Some(id) = metadata_stream.next().await {
+    let listed = loop {
+        let id = match metadata_stream.next().await {
+            None => break Ok(()),
+            Some(Ok(id)) => id,
+            Some(Err(err)) => break Err(err),
+        };
         let repository = repository.clone();
         let count = count.clone();
         let active_ids = active_ids.clone();
@@ -5391,9 +5407,10 @@ pub async fn list_output(
         });
 
         let _ = lore_limit_drain_tasks!(tasks, MAX_TASKS, BranchError::internal("Task failed"));
-    }
+    };
 
     let _ = lore_drain_tasks!(tasks, BranchError::internal("Task failed"));
+    listed?;
 
     event::LoreEvent::BranchListEnd(LoreBranchListEndEventData {
         location: LoreBranchLocation::Local,
@@ -5408,7 +5425,7 @@ pub async fn list_output(
         })
         .send();
 
-        let all_metadata_stream = repository
+        let mut all_metadata = repository
             .read_mutable_store()
             .list(
                 repository.id,
@@ -5420,8 +5437,15 @@ pub async fn list_output(
 
         let archived_count = Arc::new(AtomicUsize::new(0));
         let mut archived_tasks = JoinSet::new();
-        let mut all_metadata = UnboundedReceiverStream::new(all_metadata_stream.channel());
-        while let Some((_key, value)) = all_metadata.next().await {
+        let listed = loop {
+            let value = match all_metadata.next().await {
+                None => break Ok(()),
+                Some(Ok((_key, value))) => value,
+                Some(Err(err)) => {
+                    break Err(err)
+                        .forward::<BranchError>("Failed to list branch metadata from store");
+                }
+            };
             let repository = repository.clone();
             let archived_count = archived_count.clone();
             let active_ids = active_ids.clone();
@@ -5477,9 +5501,10 @@ pub async fn list_output(
                 MAX_TASKS,
                 BranchError::internal("Task failed")
             );
-        }
+        };
 
         let _ = lore_drain_tasks!(archived_tasks, BranchError::internal("Task failed"));
+        listed?;
 
         event::LoreEvent::BranchListEnd(LoreBranchListEndEventData {
             location: LoreBranchLocation::Local,

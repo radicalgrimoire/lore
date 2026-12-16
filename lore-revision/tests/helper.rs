@@ -755,6 +755,21 @@ pub fn setup_test_execution() -> std::sync::Arc<lore_revision::interface::Execut
     test_execution_with(lore_revision::interface::LoreGlobalArgs::default())
 }
 
+/// A client execution that `cancellation` cancels.
+#[allow(dead_code)]
+pub fn cancellable_test_execution(
+    cancellation: lore_revision::runtime::Cancellation,
+) -> std::sync::Arc<lore_revision::interface::ExecutionContext> {
+    std::sync::Arc::new(
+        lore_revision::interface::ExecutionContext::new_client_with_user_id(
+            lore_revision::interface::LoreGlobalArgs::default(),
+            lore_revision::relay::EventDispatcher::no_dispatch(),
+            "test-user".to_string(),
+        )
+        .with_cancellation(cancellation),
+    )
+}
+
 /// An execution whose global arguments are `args`.
 pub fn test_execution_with(
     args: lore_revision::interface::LoreGlobalArgs,
@@ -1805,4 +1820,46 @@ pub fn verified_temp_dir(prefix: &str) -> lore_base::test_util::TempDir {
         lore_io::test_util::verified_scratch_base(std::path::Path::new(env!("CARGO_TARGET_TMPDIR")))
     });
     lore_base::test_util::TempDir::new_in(&BASE, prefix)
+}
+
+/// Stores at `address` in `partition` of `store` a fragment list of one hole declaring
+/// `size_content` bytes, in place of any content stored there.
+#[allow(dead_code)]
+pub async fn store_list_of_one_hole(
+    store: &std::sync::Arc<dyn lore_storage::ImmutableStore>,
+    partition: lore_storage::Partition,
+    address: lore_storage::Address,
+    size_content: u64,
+) {
+    use zerocopy::IntoBytes;
+
+    match store
+        .clone()
+        .obliterate(partition, address, std::sync::Arc::default())
+        .await
+    {
+        Ok(()) => {}
+        Err(err) if err.is_address_not_found() => {}
+        Err(err) => panic!("obliterating {address}: {err:?}"),
+    }
+    let hole = lore_storage::FragmentReference {
+        hash: lore_storage::Hash::default(),
+        offset_content: 0,
+    };
+    let payload = bytes::Bytes::copy_from_slice(hole.as_bytes());
+    store
+        .clone()
+        .put(
+            partition,
+            address,
+            lore_storage::Fragment {
+                flags: lore_storage::FragmentFlags::PayloadFragmented.bits(),
+                size_payload: payload.len() as u32,
+                size_content,
+            },
+            Some(payload),
+            false,
+        )
+        .await
+        .expect("storing a list of one hole");
 }
