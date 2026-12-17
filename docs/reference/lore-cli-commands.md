@@ -29,6 +29,7 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * [`lore repository list`↴](#lore-repository-list)
 * [`lore repository create`↴](#lore-repository-create)
 * [`lore repository clone`↴](#lore-repository-clone)
+* [`lore repository prefetch`↴](#lore-repository-prefetch)
 * [`lore repository delete`↴](#lore-repository-delete)
 * [`lore repository rename`↴](#lore-repository-rename)
 * [`lore repository verify`↴](#lore-repository-verify)
@@ -183,6 +184,7 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * [`lore scope info`↴](#lore-scope-info)
 * [`lore scope rename`↴](#lore-scope-rename)
 * [`lore scope archive`↴](#lore-scope-archive)
+* [`lore scope purge`↴](#lore-scope-purge)
 * [`lore service`↴](#lore-service)
 * [`lore service run`↴](#lore-service-run)
 * [`lore service start`↴](#lore-service-start)
@@ -296,6 +298,7 @@ Repository commands
 * `list` — List repositories
 * `create` — Create a repository in the given directory
 * `clone` — Clone a remote repository into the given path
+* `prefetch` — Fetch a revision's tree and file content into a local store ahead of demand
 * `delete` — Delete a repository
 * `rename` — Rename a repository
 * `verify` — Verify repository state consistency
@@ -455,6 +458,39 @@ cannot. A bare or virtual instance writes no files and reads them from the remot
 
 * `--max-capacity <fragments>` — Fragments the new instance's store holds before eviction removes some, defaults to 2000000. The periodic eviction pass treats a value below 1048576 as 1048576. Ignored over a shared store and with --no-tracking
 * `--max-size <bytes>` — Bytes the new instance's store holds before compaction reclaims space, defaults to 10 GiB. Ignored over a shared store and with --no-tracking
+
+## `lore repository prefetch`
+
+Fetch a revision's tree and file content into a local store ahead of demand
+
+Fetches into the store of the repository instance the command runs in, or with `--url`, into the shared store for that
+remote URL, which is created if it does not exist. The command returns when the prefetch ends. It fetches the paths a
+prefetch file names, or with `--all`, the content of every file of the revision. Either way it fetches what the
+revision's links mount. Inside an instance it keeps to the instance's view filter, and `--all` also fetches what the
+instance's layers mount. A prefetch file's path below a layer is fetched only in an SWFS instance that serves the
+revision, and is skipped elsewhere. A path the revision does not hold is skipped.
+
+An item that fails to fetch does not stop the prefetch. The first items that fail are each printed, and past a limit the
+rest are counted. An item that fails for a cause already printed, as a path below a link that failed to load, is counted
+and not printed. The command then exits with the error code of its highest-severity failure.
+
+**Usage:** `lore repository prefetch [OPTIONS] [file]`
+
+###### **Arguments:**
+
+* `<file>` — Path to a prefetch file, as `lore clone --prefetch` takes one: one repository-relative path per line, a
+  directory ending with `/`, `/` for the root
+
+###### **Options:**
+
+* `--all` — Fetch the content of every file of the revision instead of the paths a prefetch file names
+* `--url <url>` — URL of the repository to fetch, as `lore clone` takes it. Fetches into the shared store for that URL
+  instead of the store of the instance the command runs in
+* `--revision <revision>` — Revision to fetch. Defaults to the latest revision on the remote of the instance's current
+  branch, or of the repository's default branch with `--url`
+* `--branch <branch>` — Branch whose latest revision on the remote to fetch
+* `--shared-store-path <path>` — Directory holding the shared store to fetch into, instead of the default one for the
+  remote
 
 ## `lore repository delete`
 
@@ -2855,10 +2891,18 @@ Manage the scopes of the repository
 
 * `create` — Create a scope, and print its ID. The name `default` is reserved. With the ID of an archived scope,
   restore that scope under the name
-* `info` — Show a scope, named by its ID or by the name of a live scope
+* `info` — Show a scope, named by its ID or by the name of a live scope, with its live latest count: how many latest
+  entries, tombstones and pending marks the server's lock store holds for it, where the server has a causal lock store
 * `rename` — Rename a live scope. The default scope can't be renamed
 * `archive` — Archive a scope: its name stops naming it, and its branches keep working. The default scope can't be
   archived
+* `purge` — Purge a scope permanently: remove its record, its name and every latest entry, tombstone and pending mark
+  the server's lock store holds for it. Refused while a live branch is in the scope, which leaves the scope archived, as
+  a purge that is interrupted or fails part way does: purging it again finishes it. Once a purge has passed its check
+  for live branches, the scope can't be restored, and a purge whose scope another purge removed stops before it clears
+  or removes more. A scope already purged isn't found, and its ID can create a fresh scope with `lore scope create
+  --id`. Needs `owner` or `admin` on the repository, or `write` on a server without authentication. The default scope
+  can't be purged
 
 ## `lore scope create`
 
@@ -2878,7 +2922,8 @@ that scope under the name
 
 ## `lore scope info`
 
-Show a scope, named by its ID or by the name of a live scope
+Show a scope, named by its ID or by the name of a live scope, with its live latest count: how many latest entries,
+tombstones and pending marks the server's lock store holds for it, where the server has a causal lock store
 
 **Usage:** `lore scope info <id|name>`
 
@@ -2906,6 +2951,21 @@ Archive a scope: its name stops naming it, and its branches keep working. The de
 ###### **Arguments:**
 
 * `<id>` — ID of the scope
+
+## `lore scope purge`
+
+Purge a scope permanently: remove its record, its name and every latest entry, tombstone and pending mark the server's
+lock store holds for it. Refused while a live branch is in the scope, which leaves the scope archived, as a purge that
+is interrupted or fails part way does: purging it again finishes it. Once a purge has passed its check for live
+branches, the scope can't be restored, and a purge whose scope another purge removed stops before it clears or removes
+more. A scope already purged isn't found, and its ID can create a fresh scope with `lore scope create --id`. Needs
+`owner` or `admin` on the repository, or `write` on a server without authentication. The default scope can't be purged
+
+**Usage:** `lore scope purge <id|name>`
+
+###### **Arguments:**
+
+* `<id|name>` — ID of the scope, or name of a live scope
 
 ## `lore service`
 
@@ -3078,8 +3138,10 @@ Show information about the registry of shared stores
 
 ###### **Options:**
 
-* `--include-instances <INCLUDE_INSTANCES>` — Look up the instances using each shared store. A store another process
-  still holds after a 3-second wait is listed without them, with a warning
+* `--include-instances <INCLUDE_INSTANCES>` — Look up the instances using each shared store. A virtual instance is
+  listed with its VFS, `swfs` or `fuse`. If the Lore service runs the command, the listing also says whether the
+  instance is mounted. A store another process still holds after a 3-second wait is listed without its instances, with a
+  warning
 
   Possible values: `true`, `false`
 

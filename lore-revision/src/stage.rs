@@ -1058,9 +1058,15 @@ pub(crate) fn stage_filesystem_path_reaching<'a>(
         };
 
         // Without its children a missing directory is only located: deleting it would delete
-        // everything below it, where the caller stages only some of that.
+        // everything below it, where the caller stages only some of that. A missing mount locates
+        // nothing, so walks below it cross the link rather than start at the link's node.
         if options.no_children {
-            return Ok(if own { node_link } else { NodeLink::default() });
+            let located = own && !held.contains(NodeFlags::Link);
+            return Ok(if located {
+                node_link
+            } else {
+                NodeLink::default()
+            });
         }
 
         lore_debug!(
@@ -1879,7 +1885,8 @@ async fn tree_spelled_path(
 /// keeps. The case option so applies before it is known whether the path below the directory is
 /// held. Only the settling holds the record's merge lock, and it is skipped where another walk
 /// recorded the directory meanwhile, so the walks of a stage settle a directory once and list in
-/// parallel.
+/// parallel. A walk that reads the recorded listing another walk's settling left takes that
+/// settling ([`util::fs::ResolvedPrefixes::record_directory_spelling`]).
 async fn recorded_directory_spelling(
     operation: &InstanceOperationImpl,
     checked: &util::fs::ResolvedPrefixes,
@@ -1899,8 +1906,7 @@ async fn recorded_directory_spelling(
     }
     let spellings = listed_directory_spellings(operation, checked, parent, name).await?;
     if let Some(spelling) = held_spelling(&spellings, name, given) {
-        checked.record_directory_spelling(directory, spelling.clone());
-        return Ok(spelling);
+        return Ok(checked.record_directory_spelling(directory, spelling));
     }
     let _merging = checked.merging().await;
     if let Some(spelling) = recorded() {
@@ -2974,12 +2980,14 @@ async fn stage_delete_replaced(
         stats,
         link_tracker,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 /// Stages the deletion of the node `node_id` at `relative_path`, and of everything below a
 /// directory this call marks, with the stage's own `node_flags`. A link below that directory leaves
-/// the link registry; the caller drops the row of `node_id` itself where it is a link.
+/// the link registry; the caller drops the row of `node_id` itself where it is a link. Answers the
+/// node this call marked, `None` where its deletion was staged already.
 #[lore_macro::test_pub]
 pub(crate) async fn stage_delete(
     repository: Arc<RepositoryContext>,
@@ -2989,7 +2997,7 @@ pub(crate) async fn stage_delete(
     node_flags: NodeFlags,
     stats: Arc<StageStats>,
     link_tracker: Option<Arc<crate::link::LinkTracker>>,
-) -> Result<(), StageError> {
+) -> Result<Option<Node>, StageError> {
     let Some(node) = stage_delete_node(
         &repository,
         &state,
@@ -3001,7 +3009,7 @@ pub(crate) async fn stage_delete(
     )
     .await?
     else {
-        return Ok(());
+        return Ok(None);
     };
 
     // Note that links do not need to recurse into directory, as the subtree exist in
@@ -3043,7 +3051,7 @@ pub(crate) async fn stage_delete(
         }
     }
 
-    Ok(())
+    Ok(Some(node))
 }
 
 fn stage_delete_recurse(
@@ -3054,7 +3062,7 @@ fn stage_delete_recurse(
     node_flags: NodeFlags,
     stats: Arc<StageStats>,
     link_tracker: Option<Arc<crate::link::LinkTracker>>,
-) -> Pin<Box<dyn Future<Output = Result<(), StageError>> + Send>> {
+) -> Pin<Box<dyn Future<Output = Result<Option<Node>, StageError>> + Send>> {
     Box::pin(stage_delete(
         repository,
         state,
@@ -4987,8 +4995,10 @@ fn log_case_variants_refused(names: &str) {
 
 /// Whether the merge of `from` into `to`, another spelling of its name, meets a file of other
 /// content, as the provider's check before a merge answers it
-/// ([`InstanceOperationImpl::check_respelling`]); `false` where the check fails or the provider
+/// ([`InstanceReadOperation::check_respelling`]); `false` where the check fails or the provider
 /// checks nothing. A cold path, taken only once a merge failed, boxed by its caller.
+///
+/// [`InstanceReadOperation::check_respelling`]: crate::fs::filesystem_provider::InstanceReadOperation::check_respelling
 async fn hold_other_content(
     operation: &InstanceOperationImpl,
     from: &RelativePath,
@@ -8542,7 +8552,8 @@ async fn stage_realized_delete(
         stats,
         None, // TODO(vri): UCS-17955 - Merging and conflict resolution for links
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 /// Finds the changes between the working tree and `state_target` below `relative_path`, restores

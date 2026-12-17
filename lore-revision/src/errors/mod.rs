@@ -57,6 +57,7 @@ pub(crate) use lore_base::error::RevisionNotFound;
 pub(crate) use lore_base::error::SharedStoreNotFound;
 pub(crate) use lore_base::error::SlowDown;
 pub(crate) use lore_base::error::TokenNotFound;
+pub(crate) use lore_base::error::WouldBlock;
 pub(crate) use lore_base::error::WriteRequired;
 pub(crate) use lore_base::error::forward_refusal_or;
 pub(crate) use lore_base::error::is_refusal;
@@ -109,6 +110,14 @@ pub enum StateErrors {
     SharedStoreNotFound,
     TokenNotFound,
     MissingIdentity,
+}
+
+impl StateErrors {
+    /// Whether the store asked for less work or the request was cancelled: a failure no fallback
+    /// may answer.
+    pub fn is_slow_down_or_cancelled(&self) -> bool {
+        self.is_slow_down() || self.is_cancelled()
+    }
 }
 
 /// Reduces a fallible result to an optional value, holding back the failures

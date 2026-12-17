@@ -1,5 +1,6 @@
 import os
 import re
+import subprocess
 import sys
 import time
 import typing
@@ -21,6 +22,7 @@ from service_util import LORE_SERVICE_ENVIRONMENT, stop_lore_service
 from test_create_offline import UNREACHABLE_REMOTE_URL
 from test_repository_info import get_instance_id
 from test_utils import (
+    assert_shared_store_list_reports_a_mounted_instance,
     shared_stores_listed_outside_the_service,
     store_listing,
     unstaged_entries,
@@ -415,6 +417,51 @@ def test_swfs_clone_prefetches_the_files_a_recording_names(
     _repositories_match_files(original_repo, swfs_repo, [*warm, *cold])
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_swfs_instance_prefetch_command_fetches_the_files_a_recording_names(
+    new_lore_repo, background_lore_service, scratch_dir
+):
+    """`lore repository prefetch` run inside an SWFS instance fetches into the
+    instance's store the content of the files its recording names, and of no
+    other file, and has fetched it all when the command returns."""
+    original_repo: Lore = new_lore_repo(
+        environment_vars=LORE_SERVICE_ENVIRONMENT.copy()
+    )
+    size = 64 * 1024
+    warm = {f"warm/f{i}.bin": os.urandom(size) for i in range(8)}
+    cold = {f"cold/f{i}.bin": os.urandom(size) for i in range(8)}
+    original_repo.write_commit_push("test message", {**warm, **cold})
+
+    shared_store_path = str(scratch_dir("prefetch_command_scratch"))
+    original_repo.shared_store_create(original_repo.remote, shared_store_path)
+    shared_store_path = per_url_store_path(shared_store_path, original_repo.remote)
+    recording = scratch_dir("prefetch_recording", create=True) / "recording.txt"
+    recording.write_text("warm/\n" + "".join(f"{name}\n" for name in warm))
+    swfs_repo = original_repo.clone(vfs="swfs", use_shared_store=True)
+    cloned = _get_stores_size(shared_store_path)
+
+    done = subprocess.run(
+        [swfs_repo.lore_executable_path, "repository", "prefetch", str(recording)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=swfs_repo.sandboxed_env(),
+        cwd=swfs_repo.path,
+        timeout=180,
+    )
+
+    output = done.stdout + done.stderr
+    assert done.returncode == 0, output
+    assert "8 files" in output, output
+    assert "0 failed" in output, output
+    warmed = _get_stores_size(shared_store_path) - cloned
+    assert warmed >= len(warm) * size, f"the prefetch stored {warmed} bytes"
+    assert warmed < (len(warm) + len(cold)) * size, f"the prefetch stored {warmed} bytes"
+    _repositories_match_files(original_repo, swfs_repo, [*warm, *cold])
+
+
 def _repositories_match_files(
     expected_repo: Lore, actual_repo: Lore, files: typing.Iterable[str]
 ):
@@ -793,6 +840,24 @@ def test_shared_store_list_outside_the_service_lists_a_mounted_clone(
     stores, output = shared_stores_listed_outside_the_service(repo)
 
     assert store_listing(stores, swfs_repo) is not None, output
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="swfs is only available on Windows")
+@pytest.mark.swfs
+@pytest.mark.smoke
+def test_shared_store_list_reports_an_swfs_instance_beside_an_ordinary_one(
+    new_lore_repo, background_lore_service
+):
+    """A listing of the shared stores with their instances lists an SWFS instance
+    as mounted while a service runs, and the line of an ordinary instance over the
+    same store ends at its path. Once the service has stopped, the listing still
+    lists the SWFS instance with its VFS, and with an unknown mount state: only a
+    service holds the mounts."""
+    repo: Lore = new_lore_repo(environment_vars=LORE_SERVICE_ENVIRONMENT.copy())
+    repo.write_commit_push("initial", {"readme.txt": b"hello\n"})
+    swfs_repo = _swfs_clone(repo)
+
+    assert_shared_store_list_reports_a_mounted_instance(repo, swfs_repo, "swfs")
 
 
 def _swfs_create(new_lore_repo) -> Lore:

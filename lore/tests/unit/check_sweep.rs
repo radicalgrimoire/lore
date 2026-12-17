@@ -46,7 +46,10 @@ use lore_transport::test_util::revision_server::ScriptedRevisionServer;
 use crate::call::test_support::recording_callback;
 use crate::call::test_support::without_log_lines;
 
+mod flush_and_gc;
+mod revision_tree;
 mod storage;
+mod storage_open;
 
 /// How many times the sweep tries to stop the call at a site it has not stopped it at before it
 /// gives up: a wait counts only where it is pending, so a run can pass a site without waiting
@@ -104,8 +107,13 @@ async fn instance_with_changes(root: &std::path::Path) {
 
 /// Stages every change under `root` and commits it with `message`.
 async fn stage_and_commit(root: &std::path::Path, message: &str) {
+    stage_and_commit_with(globals_at(root), message).await;
+}
+
+/// [`stage_and_commit`] on the instance `globals` names, with `globals`.
+async fn stage_and_commit_with(globals: LoreGlobalArgs, message: &str) {
     let staged = lore::file::stage(
-        globals_at(root),
+        globals.clone(),
         lore::file::LoreFileStageArgs {
             paths: LoreArray::from(vec![LoreString::from_str(".")].into_boxed_slice()),
             case_change: 0,
@@ -116,7 +124,7 @@ async fn stage_and_commit(root: &std::path::Path, message: &str) {
     .await;
     assert_eq!(staged, 0, "stage the files");
     let committed = lore::revision::commit(
-        globals_at(root),
+        globals,
         lore::revision::LoreRevisionCommitArgs {
             message: message.into(),
             link: LoreString::default(),
@@ -186,10 +194,9 @@ async fn open_handle(root: &std::path::Path) -> LoreStore {
     }
 }
 
-/// The calls the process makes after a stop, each of which succeeds: a status with scan, the swept
-/// call with no token, which reports what it reports run to its end, a stage and commit of a
-/// changed file, a flush, and a close of `handle` and an open of another, which is returned.
-/// `round` gives the changed file its content.
+/// The calls the process makes after a stop, each of which succeeds: the swept call with no token,
+/// which reports what it reports run to its end, then the calls of [`carry_on_with`], committing
+/// with the globals of [`globals_at`]. `round` gives the changed file its content.
 async fn carry_on<Call, Fut>(
     root: &std::path::Path,
     swept: &Swept<Call>,
@@ -200,6 +207,30 @@ where
     Call: Fn(u32, LoreEventCallback) -> Fut,
     Fut: Future<Output = i32>,
 {
+    let (events, callback) = recording_callback();
+    assert_eq!((swept.call)(0, callback).await, 0, "the call with no token");
+    assert!(
+        reports_to_the_end(&events.lock().unwrap(), swept.events),
+        "the call after a stop reports what it reported before"
+    );
+    carry_on_with(
+        root,
+        globals_at(root),
+        handle,
+        &format!("after stop {round}"),
+    )
+    .await
+}
+
+/// Calls that succeed after a stop: a status with scan, a change of a file to `change` and its
+/// stage and commit with `commit`, a flush, and a close of `handle` and an open of another, which
+/// is returned.
+async fn carry_on_with(
+    root: &std::path::Path,
+    commit: LoreGlobalArgs,
+    handle: LoreStore,
+    change: &str,
+) -> LoreStore {
     let scanned = lore::repository::status(
         globals_at(root),
         lore::repository::LoreRepositoryStatusArgs {
@@ -216,15 +247,8 @@ where
     )
     .await;
     assert_eq!(scanned, 0, "the status with scan");
-    let (events, callback) = recording_callback();
-    assert_eq!((swept.call)(0, callback).await, 0, "the call with no token");
-    assert!(
-        reports_to_the_end(&events.lock().unwrap(), swept.events),
-        "the call after a stop reports what it reported before"
-    );
-    std::fs::write(root.join("dir0/file0.txt"), format!("after stop {round}"))
-        .expect("change a file");
-    stage_and_commit(root, &format!("after stop {round}")).await;
+    std::fs::write(root.join("dir0/file0.txt"), change).expect("change a file");
+    stage_and_commit_with(commit, change).await;
     let flushed = lore::repository::flush(
         globals_at(root),
         lore::repository::LoreRepositoryFlushArgs {},
@@ -551,8 +575,8 @@ async fn until(mut condition: impl FnMut() -> bool) -> bool {
     true
 }
 
-/// A call of `token` held where the sweep of its token found it waiting, at the first check or
-/// wait that waits, until the test cancels it.
+/// A call of `token` held where the sweep of its token found it, at the check or wait the sweep
+/// stops it at, until the test cancels it.
 struct Queued {
     sweep: Arc<lore_base::cancellation::test_util::Sweep>,
     call: Arc<Mutex<Option<lore_revision::runtime::Cancellation>>>,
@@ -562,11 +586,17 @@ struct Queued {
 impl Queued {
     /// Starts the sweep over the calls of `token`, before the call starts.
     fn sweep(token: u32) -> Self {
+        Self::sweep_from(token, 1)
+    }
+
+    /// [`Self::sweep`], finding the call at the `stop_at`th check or wait it counts, from one, in
+    /// place of the first.
+    fn sweep_from(token: u32, stop_at: usize) -> Self {
         let within = lore::cancel::find(token).expect("the token exists");
         let call = Arc::new(Mutex::new(None));
         let reached = Arc::new(tokio::sync::Notify::new());
         let (at, notify) = (call.clone(), reached.clone());
-        let sweep = start_sweep_with(&within, 1, move |cancellation| {
+        let sweep = start_sweep_with(&within, stop_at, move |cancellation| {
             *at.lock().unwrap() = Some(cancellation.clone());
             notify.notify_one();
         });
@@ -586,6 +616,11 @@ impl Queued {
 
     /// Cancels the call, which waits, and ends the sweep, answering the file it waits in.
     fn cancel(self) -> String {
+        self.cancel_at().0
+    }
+
+    /// [`Self::cancel`], answering the file and the line of the wait.
+    fn cancel_at(self) -> (String, u32) {
         self.call
             .lock()
             .unwrap()
@@ -593,11 +628,8 @@ impl Queued {
             .expect("the sweep found the call")
             .cancel();
         end_sweep(&self.sweep);
-        self.sweep
-            .stopped_at()
-            .expect("the call waits")
-            .file()
-            .replace('\\', "/")
+        let site = self.sweep.stopped_at().expect("the call waits");
+        (site.file().replace('\\', "/"), site.line())
     }
 }
 

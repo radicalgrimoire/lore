@@ -20,6 +20,7 @@ use std::pin::Pin;
 use std::str;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 
 use bytes::Bytes;
@@ -27,6 +28,7 @@ use dashmap::DashMap;
 use dashmap::Entry;
 use futures::FutureExt;
 use futures::StreamExt;
+use futures::TryFutureExt;
 use lore_base::lore_spawn;
 use lore_base::text::fold_eq;
 use lore_base::types::BranchMetadata;
@@ -2281,23 +2283,50 @@ fn scope_id(value: &[u8]) -> Option<scope::ScopeId> {
     Some(scope::ScopeId::from(value)).filter(|scope| !scope.is_zero())
 }
 
-/// The scope of `branch` in `repository`, as [`scope`] reads it from the branch's metadata, whose
-/// key is read from the mutable store of `repository`. `None` where the branch has no metadata.
-/// Every call reads the metadata.
+/// The scope of `branch` in `repository`, as [`scope_and_liveness_of`] reads it. `None` where the
+/// branch has no metadata. Every call reads the metadata.
 ///
 /// # Errors
 ///
 /// A failed or corrupt read, and a metadata blob the immutable store doesn't hold.
-pub async fn scope_of(
+pub fn scope_of(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
-) -> Result<Option<scope::ScopeId>, BranchError> {
+) -> impl Future<Output = Result<Option<scope::ScopeId>, BranchError>> {
+    scope_and_liveness_of(repository, branch).map_ok(|probed| probed.map(|probed| probed.scope))
+}
+
+/// The scope of `branch` in `repository`, as [`scope`] reads it from the branch's metadata, whose
+/// key is read from the mutable store of `repository`, and whether the metadata says the branch is
+/// live ([`is_archived`]). `None` where the branch has no metadata. Every call reads the metadata.
+///
+/// # Errors
+///
+/// A failed or corrupt read, and a metadata blob the immutable store doesn't hold.
+async fn scope_and_liveness_of(
+    repository: Arc<RepositoryContext>,
+    branch: BranchId,
+) -> Result<Option<InheritedScope>, BranchError> {
     let repository_id = repository.id;
     let Some(hash) = mutable_value(repository.clone(), METADATA, branch).await? else {
         return Ok(None);
     };
     let metadata = load_metadata(repository, hash).await?;
-    scope(&metadata, repository_id).map(Some)
+    Ok(Some(InheritedScope {
+        scope: scope(&metadata, repository_id)?,
+        from_live_branch: !is_archived(&metadata),
+    }))
+}
+
+/// The scope a new branch inherits from its stack ([`inherited_scope`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InheritedScope {
+    /// The scope.
+    pub scope: scope::ScopeId,
+    /// Whether the branch of the stack the scope is taken from is live. A purge is refused while
+    /// a live branch is in the scope, apart from a create while the purge runs. For a stack
+    /// with no branch the server holds, the scope is the default scope, which no branch gives.
+    pub from_live_branch: bool,
 }
 
 /// The number of branches of a stack, parent first, that [`inherited_scope`] and
@@ -2305,11 +2334,11 @@ pub async fn scope_of(
 pub const INHERITED_SCOPE_PROBES: usize = 64;
 
 /// The scope a new branch of `repository` with `stack` inherits: that of the first branch of the
-/// stack, parent first, that has metadata, live or archived ([`scope_of`]), as
-/// [`first_scope_in_stack`] walks the stack. A stacked branch's stack is its parent's stack with
-/// the parent in front, so a branch that reaches the server before its parent takes the scope of
-/// its nearest ancestor the server holds. Each branch without metadata costs one read, so
-/// [`INHERITED_SCOPE_PROBES`] caps the reads a client's stack can make.
+/// stack, parent first, that has metadata, live or archived ([`scope_and_liveness_of`]), as
+/// [`first_scope_in_stack`] walks the stack, and whether that branch is live. A stacked branch's
+/// stack is its parent's stack with the parent in front, so a branch that reaches the server before
+/// its parent takes the scope of its nearest ancestor the server holds. Each branch without
+/// metadata costs one read, so [`INHERITED_SCOPE_PROBES`] caps the reads a client's stack can make.
 ///
 /// # Errors
 ///
@@ -2317,10 +2346,13 @@ pub const INHERITED_SCOPE_PROBES: usize = 64;
 pub fn inherited_scope(
     repository: Arc<RepositoryContext>,
     stack: &[BranchPoint],
-) -> impl Future<Output = Result<scope::ScopeId, BranchError>> + '_ {
-    let repository_id = repository.id;
-    first_scope_in_stack(repository_id, stack, move |branch| {
-        scope_of(repository.clone(), branch)
+) -> impl Future<Output = Result<InheritedScope, BranchError>> + '_ {
+    let default = InheritedScope {
+        scope: scope::default_scope_id(repository.id),
+        from_live_branch: false,
+    };
+    first_scope_in_stack(stack, default, move |branch| {
+        scope_and_liveness_of(repository.clone(), branch)
     })
 }
 
@@ -2340,8 +2372,8 @@ pub fn local_inherited_scope(
     repository: Arc<RepositoryContext>,
     stack: &[BranchPoint],
 ) -> impl Future<Output = Result<scope::ScopeId, BranchError>> + '_ {
-    let repository_id = repository.id;
-    first_scope_in_stack(repository_id, stack, move |branch| {
+    let default = scope::default_scope_id(repository.id);
+    first_scope_in_stack(stack, default, move |branch| {
         local_known_scope(repository.clone(), branch)
     })
 }
@@ -2364,27 +2396,26 @@ async fn local_known_scope(
 }
 
 /// The first scope `probe` answers for a branch of `stack`, parent first, among the first
-/// [`INHERITED_SCOPE_PROBES`], and the default scope of `repository` where it answers none of
-/// those.
+/// [`INHERITED_SCOPE_PROBES`], and `default` where it answers none of those.
 ///
 /// # Errors
 ///
 /// The first error `probe` answers.
-async fn first_scope_in_stack<Probe, Probed>(
-    repository: RepositoryId,
+async fn first_scope_in_stack<Scope, Probe, Probed>(
     stack: &[BranchPoint],
+    default: Scope,
     mut probe: Probe,
-) -> Result<scope::ScopeId, BranchError>
+) -> Result<Scope, BranchError>
 where
     Probe: FnMut(BranchId) -> Probed,
-    Probed: Future<Output = Result<Option<scope::ScopeId>, BranchError>>,
+    Probed: Future<Output = Result<Option<Scope>, BranchError>>,
 {
     for point in stack.iter().take(INHERITED_SCOPE_PROBES) {
         if let Some(scope) = probe(point.branch).await? {
             return Ok(scope);
         }
     }
-    Ok(scope::default_scope_id(repository))
+    Ok(default)
 }
 
 /// Records `scope` in `metadata` under [`SCOPE`], the default scope included, and removes the key
@@ -2507,7 +2538,7 @@ pub fn create(
             creator,
             created,
             stack,
-            CreateScope::Inherited(None),
+            CreateScope::Inherited,
             dry_run,
             create_linked,
         ),
@@ -2521,17 +2552,46 @@ pub fn create(
 pub enum CreateScope {
     /// A scope the create names, which a restore records as a new branch does.
     Named(Option<scope::ScopeId>),
-    /// The scope a new branch inherits. A restore keeps the scope the branch holds.
-    Inherited(Option<scope::ScopeId>),
+    /// The scope a new branch inherits, recorded as none. A restore keeps the scope the branch
+    /// holds.
+    Inherited,
+    /// The scope a new branch inherits on the server, which holds the scopes
+    /// ([`inherited_scope`]). A restore keeps the scope the branch holds. A create fails with
+    /// [`NotFound`] where the scope a restore keeps, or the scope a new branch inherits from an
+    /// archived branch, isn't known ([`scope::is_known`]), as a purge leaves it. A scope a purge
+    /// has marked and not yet removed is known, so it passes the check.
+    InheritedKnown(InheritedScope),
 }
 
 impl CreateScope {
-    /// The scope the record of a new branch holds.
-    fn recorded(self) -> Option<scope::ScopeId> {
+    /// The scope the record of a new branch of `repository` holds, `None` for the default scope.
+    fn recorded(self, repository: RepositoryId) -> Option<scope::ScopeId> {
         match self {
-            Self::Named(scope) | Self::Inherited(scope) => scope,
+            Self::Named(scope) => scope,
+            Self::Inherited => None,
+            Self::InheritedKnown(inherited) => {
+                (inherited.scope != scope::default_scope_id(repository)).then_some(inherited.scope)
+            }
         }
     }
+}
+
+/// Fails with [`NotFound`] naming scope `id` of `repository` where the scope isn't known
+/// ([`scope::is_known`]), as a purge leaves it. A scope a purge has marked and not yet removed is
+/// known, so it passes. The default scope answers with no read.
+async fn refuse_purged_scope(
+    repository: Arc<RepositoryContext>,
+    id: scope::ScopeId,
+) -> Result<(), BranchError> {
+    if scope::is_known(repository, id)
+        .await
+        .forward_any::<BranchError>("checking that the branch's scope isn't purged")?
+    {
+        return Ok(());
+    }
+    let mut err = BranchError::from(NotFound);
+    err.push_context(format!("scope {id}"));
+    Err(err)
 }
 
 /// A branch [`create_at`] made, and where it left the instance.
@@ -2559,7 +2619,10 @@ pub struct CreatedBranch {
 ///
 /// The record holds the scope `scope` gives the new branch, as `create_record` records it. A
 /// restore records a scope the create names ([`CreateScope::Named`]), and keeps the scope the
-/// branch holds otherwise.
+/// branch holds otherwise. With [`CreateScope::InheritedKnown`], a restore whose kept scope is
+/// purged, and a new branch that inherits a purged scope from an archived branch, fail with
+/// [`NotFound`] before anything is written ([`refuse_purged_scope`]); a scope a purge has marked
+/// and not yet removed passes.
 ///
 /// A name that isn't valid, or a zero `branch`, fails with [`InvalidArguments`] before anything is
 /// written. In step 3, a parent that is zero, the branch itself, or a personal branch, or a zero
@@ -2598,6 +2661,11 @@ pub async fn create_at(
             staged: None,
             restored: true,
         });
+    }
+    if let CreateScope::InheritedKnown(inherited) = scope
+        && !inherited.from_live_branch
+    {
+        refuse_purged_scope(repository.clone(), inherited.scope).await?;
     }
 
     let name_expected = name_claim_expected(repository.clone(), name, BranchId::default()).await?;
@@ -2750,7 +2818,7 @@ pub async fn create_at(
             creator,
             created,
             stack,
-            scope.recorded(),
+            scope.recorded(repository.id),
             head,
             BranchLatestStatus::Divergent,
             name_expected,
@@ -2908,7 +2976,10 @@ async fn has_value(
 /// landed, and is left for a later restore or archive to settle. A dry run makes the checks alone,
 /// and stores nothing.
 ///
-/// The first swap records a scope `scope` names ([`CreateScope::Named`]) as the branch's.
+/// The first swap records a scope `scope` names ([`CreateScope::Named`]) as the branch's. With
+/// [`CreateScope::InheritedKnown`], a restore whose kept scope is purged fails with [`NotFound`]
+/// before it writes anything ([`refuse_purged_scope`]); a scope a purge has marked and not yet
+/// removed passes.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn, clippy::too_many_arguments)]
@@ -2939,6 +3010,13 @@ fn restore_existing_branch(
                 return Err(BranchError::from(BranchAlreadyExists {
                     branch: branch.to_string(),
                 }));
+            }
+            if matches!(scope, CreateScope::InheritedKnown(_)) {
+                refuse_purged_scope(
+                    repository.clone(),
+                    self::scope(&plan.metadata, repository.id)?,
+                )
+                .await?;
             }
             if dry_run {
                 return Ok(true);
@@ -6097,20 +6175,56 @@ async fn diff3_stack(
 /// Two branches resolve in two steps.
 /// `find_common_ancestor_from_branch_points` reads the stacks for the branch
 /// both sides descend from and the revision on it each side branched at, and
-/// answers from those. `search_common_ancestor_from_merges` then improves on that
-/// answer where a merge has already carried one branch into the other, which the
-/// branch points cannot show.
+/// answers a candidate from those. `search_common_ancestor_from_merges` then walks
+/// both histories down to the candidate, and answers the newest revision both
+/// walks reach:
 ///
-/// Exhausting the searches is not fatal. Both branch points sit on the branch the
-/// stacks share, so the older of the two is always available as an answer, and it
-/// is used - with a warning - rather than refusing a diff the caller has no way
-/// to repair. Stacks that share no branch at all are fatal, with
-/// `BranchError::InvalidArguments`: every branch descends from the default
-/// branch, so that is an invalid branch configuration rather than a history the
-/// search failed on.
+/// * the candidate, where both walks reach it;
+/// * a newer revision, where a merge has already carried one branch into the
+///   other, which the branch points cannot show;
+/// * a revision numbered at or below the candidate, where both walks stop on it.
 ///
-/// A branch resolved against itself has no branch points to fall back on, and
-/// fails with `BranchError::Divergent` when its two revisions share no history.
+/// With one exception, described below, the base is a revision both walks
+/// reached, so both histories hold it. A committed revision is numbered above
+/// each of its parents. So where the walks read both histories and reach no
+/// revision in common, at most one side's history holds the candidate. If one
+/// side's history holds it, that side made changes on its way to the
+/// candidate that the other side does not have. With the candidate as the base,
+/// the other side appears to have undone those changes, and a merge could revert
+/// them. The resolve therefore fails with `BranchError::Divergent`. The refused
+/// candidates include the older of two branch points, which
+/// `find_common_ancestor_from_branch_points` answers where it finds no revision
+/// the two share.
+///
+/// Stacks that share no branch are first extended by `complete_stack`. Stacks that
+/// still share none fail with `BranchError::InvalidArguments`. Every branch
+/// descends from the default branch, so such stacks are an invalid branch
+/// configuration, not a history the search failed on.
+///
+/// Two revisions of one branch take as their candidate the revision where their
+/// history lines meet, where `find_common_revision_in_history_lines` finds one.
+/// Otherwise the candidate is the branch's branch point. Where the branch has no
+/// branch point either, there is no candidate, and the walks search the whole of
+/// both histories.
+///
+/// The exception is a side whose revision is a state numbered 0 that has a
+/// parent. A walk stops on a state numbered 0 and does not read its parents, so
+/// the walk from such a side leaves that side's history unread.
+/// [`State::reparent_onto`] and a merge give a staged state the number 0, and a
+/// link's pin can be a staged state. Where the walks reach no revision in common,
+/// the resolve keeps the candidate as the base if each side either reached the
+/// candidate or its revision is such a state. It fails as above if neither holds
+/// for a side, or if there is no candidate.
+///
+/// A revision committed on a staged state has a state numbered 0 in its history.
+/// A link merge committed over a change staged inside the link leaves one. A walk
+/// from that revision stops on the state numbered 0, or, where the revision is
+/// numbered at or below the candidate, on the revision itself: a commit numbers a
+/// revision one above its highest-numbered parent, and a staged parent counts as
+/// 0. Either way the walk does not read the history below the state numbered 0,
+/// and does not excuse that side. Where the walks reach no revision in common and
+/// no other walk of that side reaches the candidate, the resolve fails, although
+/// that history can hold the candidate.
 ///
 /// Never returns the zero revision.
 pub fn resolve_diff3_base(
@@ -6134,7 +6248,12 @@ pub fn resolve_diff3_base(
 
 /// [`resolve_diff3_base`], also answering what the search for the base proved about merges
 /// between the two branches: [`revision::MergesAcross::NoneAboveBase`] where the branches differ
-/// and no merge in the repository joins them above the base.
+/// and no merge in the repository joins them above the base. Where either history holds a state
+/// numbered 0 that has a parent, `NoneAboveBase` can be answered without proof. Where one of the
+/// two revisions is such a state, that answer is on purpose: with it, a 3-way diff skips, for each
+/// conflict in the repository, the check of whether either side's change was already merged into
+/// the other. That check compares revision numbers, and would read a side's change last made in a
+/// state numbered 0 as merged wherever it finds a merge from that side.
 pub async fn resolve_diff3_base_and_merges(
     repository: Arc<RepositoryContext>,
     source_branch: BranchId,
@@ -6146,11 +6265,11 @@ pub async fn resolve_diff3_base_and_merges(
         "Resolve diff base between source branch {source_branch} revision {source_revision} and target branch {target_branch} revision {target_revision}"
     );
 
-    let common_ancestor = if source_branch != target_branch {
+    let candidate = if source_branch != target_branch {
         let mut source_stack = diff3_stack(&repository, source_branch, "source").await?;
         let mut target_stack = diff3_stack(&repository, target_branch, "target").await?;
         let mut completed = false;
-        let common_ancestor = loop {
+        let candidate = loop {
             let found = find_common_ancestor_from_branch_points(
                 repository.clone(),
                 source_branch,
@@ -6171,7 +6290,7 @@ pub async fn resolve_diff3_base_and_merges(
             .await?;
             completed = true;
         };
-        let Some(common_ancestor) = common_ancestor else {
+        let Some(candidate) = candidate else {
             return Err(InvalidArguments {
                 reason: format!(
                     "source branch {source_branch} and target branch {target_branch} have no common branch in their branch stacks"
@@ -6180,15 +6299,15 @@ pub async fn resolve_diff3_base_and_merges(
             .into());
         };
 
-        lore_debug!("Branch points give common ancestor {common_ancestor}");
+        lore_debug!("Branch points give base candidate {candidate}");
 
-        common_ancestor
+        candidate
     } else {
         let branch_point = diff3_stack(&repository, source_branch, "source")
             .await?
             .first()
             .map(|parent| parent.revision);
-        let common_ancestor = Box::pin(find_common_revision_in_history_lines(
+        let candidate = Box::pin(find_common_revision_in_history_lines(
             repository.clone(),
             source_revision,
             target_revision,
@@ -6197,9 +6316,9 @@ pub async fn resolve_diff3_base_and_merges(
         .or(branch_point)
         .unwrap_or_default();
 
-        lore_debug!("History lines give common ancestor {common_ancestor}");
+        lore_debug!("History lines give base candidate {candidate}");
 
-        common_ancestor
+        candidate
     };
 
     // Boxed: a cold path, run once a diff, whose walks would otherwise make every caller's future
@@ -6210,10 +6329,25 @@ pub async fn resolve_diff3_base_and_merges(
         source_revision,
         target_branch,
         target_revision,
-        common_ancestor,
+        candidate,
     ))
     .await?;
-    let base_revision = search.found.unwrap_or(common_ancestor);
+    let base_revision = match search.found {
+        Some(found) => found,
+        None if search.floor_unrefuted && !candidate.is_zero() => candidate,
+        None => {
+            return Err(BranchError::from(Divergent)).forward_with::<BranchError, _>(|| {
+                let above_candidate = if candidate.is_zero() {
+                    String::new()
+                } else {
+                    format!(" at or above candidate {candidate}")
+                };
+                format!(
+                    "resolving the diff base of branch {source_branch} revision {source_revision} and branch {target_branch} revision {target_revision}, which share no revision{above_candidate}"
+                )
+            });
+        }
+    };
     // A branch's own history merges into itself, so the search proves nothing between a branch
     // and itself.
     let merges = if search.none_above_floor && source_branch != target_branch {
@@ -6225,13 +6359,6 @@ pub async fn resolve_diff3_base_and_merges(
     lore_debug!(
         "Resolved diff base {base_revision} for source branch {source_branch} revision {source_revision} and target branch {target_branch} revision {target_revision}"
     );
-
-    if base_revision.is_zero() {
-        lore_warn!(
-            "Found no common ancestor between branch {source_branch} revision {source_revision} and branch {target_branch} revision {target_revision}"
-        );
-        return Err(BranchError::from(Divergent));
-    }
 
     Ok((base_revision, merges))
 }
@@ -6351,8 +6478,7 @@ struct SharedBranchPoint {
     target_point: Hash,
 }
 
-/// Best common ancestor of two branches, for use as the base of a 3-way diff and
-/// as the floor of the search for a better one.
+/// Candidate for the common ancestor of two branches, from their branch points.
 ///
 /// The branch stacks name the branch both sides descend from and the revision on
 /// it each side branched at, matched on branch id alone. From those two points:
@@ -6364,10 +6490,11 @@ struct SharedBranchPoint {
 ///   only meet further down, so both lines are followed past the lower point;
 /// * failing that, within the search depth, the lower branch point is returned.
 ///
-/// The last case is a best guess rather than a proven ancestor, which is the
-/// right trade: the two points are tens of thousands of revisions apart on a busy
-/// default branch, and the branches were created from that point whatever a
-/// rewrite has since done to the line it sits on.
+/// The last case is a guess, not a proven ancestor. The two points can be further
+/// apart on one line than the search depth, which happens on a busy default
+/// branch. The lower point is then the ancestor. The line under one of the points
+/// can also have been rewritten. The lower point can then be in only one of the
+/// two histories.
 ///
 /// `None` only when the stacks name no branch in common. Every branch is created
 /// from another, so that is an invalid branch configuration rather than a history
@@ -6475,7 +6602,7 @@ async fn find_common_ancestor_from_branch_points(
     }
 
     lore_warn!(
-        "Found no revision shared by branch point {newer_point} -> {newer_number} and branch point {older_point} -> {older_number} on common branch {}, using {older_point} -> {older_number} as the common ancestor",
+        "Found no revision shared by branch point {newer_point} -> {newer_number} and branch point {older_point} -> {older_number} on common branch {}, using {older_point} -> {older_number} as the base candidate",
         shared.branch
     );
 
@@ -6811,8 +6938,8 @@ struct AncestorWalk {
     /// caller's floor, so a search that finds nothing stays distinguishable from
     /// one that finds the floor.
     common: RwLock<Option<(u64, Hash)>>,
-    /// Revision the walks stop at, from the caller's base revision. Zero
-    /// searches the whole history.
+    /// Revision the walks stop at, the caller's candidate. Zero searches the
+    /// whole history.
     floor_revision: Hash,
     /// Revision number of [`Self::floor_revision`], which the walks may not go
     /// below.
@@ -6820,19 +6947,33 @@ struct AncestorWalk {
     /// First read failure that cut a walk short, kept so the search can report
     /// an incomplete history rather than an absent common ancestor.
     failure: RwLock<Option<StateError>>,
+    /// The source's and the target's revisions, in that order: where the walk
+    /// [`search_common_ancestor_from_merges`] spawns for each side starts, as
+    /// opposed to the walks spawned for a merge's other parent.
+    starts: [Hash; 2],
+    /// One flag for each side, source first. A side's flag is set where its
+    /// revision in [`Self::starts`] is a state numbered 0 that has a parent and
+    /// the side's walk stops there, unless another walk reached that revision
+    /// first. The walks then met there, and the search does not read the flag.
+    /// The walk does not read that state's parents, so the history below the
+    /// state is unread. [`State::reparent_onto`] and a merge give a staged state
+    /// the number 0.
+    started_on_staged: [AtomicBool; 2],
     /// The permits of the walks' pagers to request pages ahead, as [`find::lines_ahead`] gives
     /// them.
     lines_ahead: Arc<Semaphore>,
 }
 
 impl AncestorWalk {
-    fn new(floor_revision: Hash, floor_revision_number: u64) -> Self {
+    fn new(floor_revision: Hash, floor_revision_number: u64, starts: [Hash; 2]) -> Self {
         Self {
             visited: DashMap::new(),
             common: RwLock::new(None),
             floor_revision,
             floor_revision_number,
             failure: RwLock::new(None),
+            starts,
+            started_on_staged: [AtomicBool::new(false), AtomicBool::new(false)],
             lines_ahead: find::lines_ahead(),
         }
     }
@@ -6851,6 +6992,21 @@ impl AncestorWalk {
                 std::cmp::max(found_revision_number, self.floor_revision_number)
             }
             None => self.floor_revision_number,
+        }
+    }
+
+    /// If `revision` is the side's revision in [`Self::starts`], and its `state` is numbered 0 and
+    /// has a parent, sets the side's flag in [`Self::started_on_staged`]: the target's when
+    /// `is_target` is true, and the source's otherwise. Called where a walk stops on `state`
+    /// without reading its parents. A state with no parent has no history below it to leave
+    /// unread.
+    fn record_start_on_staged(&self, revision: Hash, state: &State, is_target: bool) {
+        let side = usize::from(is_target);
+        if revision == self.starts[side]
+            && state.revision_number() == 0
+            && !(state.parent_self().is_zero() && state.parent_other().is_zero())
+        {
+            self.started_on_staged[side].store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -6952,6 +7108,7 @@ async fn find_ancestor_walker(
         }
 
         if state_revision_number <= walk.prune_at_or_below().await {
+            walk.record_start_on_staged(revision, &state, is_target);
             break;
         }
 
@@ -6998,13 +7155,20 @@ fn find_ancestor_walker_recurse(
 struct MergeSearch {
     /// The newest revision both walks reached, where they reached one.
     found: Option<Hash>,
-    /// Whether the walks read both histories down to the floor, and found no revision both reach
-    /// numbered other than the floor is. A revision is numbered above each of its parents, so
-    /// each revision either side made since the floor is numbered above it, and a merge that took
-    /// one into the other would leave it on both histories. Neither side holds one, so no merge in
-    /// this repository joins them above the floor, which the base is then numbered as. It proves
-    /// nothing of the repositories links mount.
+    /// Whether no read failed, the floor's state was read, and the newest revision both walks
+    /// reached, if any, has the floor's number. A committed revision is numbered above each of its
+    /// parents, so each revision either side made since the floor is numbered above it, and a
+    /// merge that took one into the other would leave it on both histories. Neither side holds
+    /// one, so no merge in this repository joins them above the floor, whose number the base then
+    /// has. That proof does not hold where either history holds a state numbered 0 that has a
+    /// parent: a walk does not read below such a state, and a revision committed on one can be
+    /// numbered at or below the floor. It proves nothing of the repositories links mount.
     none_above_floor: bool,
+    /// Whether the walks found no revision in common, and each side either reached the floor or
+    /// started on a state numbered 0 that has a parent. A walk does not read the parents of
+    /// such a state, so the floor can be in the unread history below it. Where this is set,
+    /// `none_above_floor` is no proof that no merge joins the histories.
+    floor_unrefuted: bool,
 }
 
 /// Walk both branches' histories backwards for the newest revision reachable
@@ -7014,16 +7178,18 @@ struct MergeSearch {
 /// is what lets this improve on a branch point: a merge that already carried one
 /// branch into the other leaves a revision newer than where they parted.
 ///
-/// `base_revision` is a floor, not an answer: the walks stop there and prune any
-/// revision at or below its revision number. Pass `Hash::default()` to search
-/// with no floor.
+/// `floor_revision` is a floor, not an answer: the walks stop there and prune any
+/// revision at or below its revision number. A walk therefore stops on a state
+/// numbered 0 and does not read its parents. The answer's `floor_unrefuted` says
+/// whether, with no revision in common, each side either reached the floor or
+/// started on such a state. Pass `Hash::default()` to search with no floor.
 ///
-/// Answers the newest revision both walks reached, which is at or below the floor
-/// where they reach nothing newer, or none where they never met, so the caller keeps
-/// its own base, and whether they proved that no merge joins the two histories above
-/// the floor. Returns `Err` when a revision state could not be read and no common
-/// ancestor was found, so a transient read failure is never reported as an absent
-/// common ancestor.
+/// Answers the newest revision both walks reached. Where none is numbered above
+/// the floor, that revision is the floor or another revision numbered at or below
+/// it. Answers none where the walks never met. Also answers whether the walks
+/// proved that no merge joins the two histories above the floor. Returns `Err`
+/// when a revision state could not be read and no common ancestor was found, so a
+/// transient read failure is never reported as an absent common ancestor.
 #[lore_macro::test_pub]
 async fn search_common_ancestor_from_merges(
     repository: Arc<RepositoryContext>,
@@ -7031,17 +7197,17 @@ async fn search_common_ancestor_from_merges(
     source_revision: Hash,
     target_branch: BranchId,
     target_revision: Hash,
-    base_revision: Hash,
+    floor_revision: Hash,
 ) -> Result<MergeSearch, BranchError> {
     let mut tasks = JoinSet::new();
 
-    let floor = match State::deserialize(repository.clone(), base_revision).await {
+    let floor = match State::deserialize(repository.clone(), floor_revision).await {
         Ok(state) => Some(state.revision_number()),
         Err(err) => {
             // Leaves the search unbounded, which still answers correctly but walks
             // both histories to their root revisions.
             lore_warn!(
-                "Could not read base revision {base_revision} to bound the common ancestor search: {err}"
+                "Could not read floor revision {floor_revision} to bound the common ancestor search: {err}"
             );
             None
         }
@@ -7049,10 +7215,14 @@ async fn search_common_ancestor_from_merges(
     let floor_revision_number = floor.unwrap_or(0);
 
     lore_debug!(
-        "Find common ancestor from merges of source branch {source_branch} revision {source_revision} and target branch {target_branch} revision {target_revision}, above base revision {base_revision} -> {floor_revision_number}"
+        "Find common ancestor from merges of source branch {source_branch} revision {source_revision} and target branch {target_branch} revision {target_revision}, above floor revision {floor_revision} -> {floor_revision_number}"
     );
 
-    let walk = Arc::new(AncestorWalk::new(base_revision, floor_revision_number));
+    let walk = Arc::new(AncestorWalk::new(
+        floor_revision,
+        floor_revision_number,
+        [source_revision, target_revision],
+    ));
 
     lore_spawn!(tasks, {
         let repository = repository.clone();
@@ -7090,6 +7260,16 @@ async fn search_common_ancestor_from_merges(
     // anything.
     let none_above_floor = failure.is_none()
         && floor.is_some_and(|floor| found.is_none_or(|(number, _)| number == floor));
+    let floor_unrefuted = found.is_none() && {
+        let reached = walk
+            .visited
+            .get(&floor_revision)
+            .map_or([false; 2], |visit| [visit.source, visit.target]);
+        walk.started_on_staged
+            .iter()
+            .zip(reached)
+            .all(|(started, reached)| reached || started.load(std::sync::atomic::Ordering::Relaxed))
+    };
 
     let found = match (found, failure) {
         (Some((revision_number, revision)), failure) => {
@@ -7110,7 +7290,7 @@ async fn search_common_ancestor_from_merges(
         }
         (None, None) => {
             lore_debug!(
-                "Walk found no common ancestor newer than revision {base_revision} -> {floor_revision_number}, keeping it as base"
+                "Walks found no common ancestor down to revision {floor_revision} -> {floor_revision_number}"
             );
 
             None
@@ -7119,6 +7299,7 @@ async fn search_common_ancestor_from_merges(
     Ok(MergeSearch {
         found,
         none_above_floor,
+        floor_unrefuted,
     })
 }
 
