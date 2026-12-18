@@ -55,6 +55,7 @@ use tokio::task::JoinSet;
 
 mod advance;
 mod carry;
+mod merge_source;
 mod push;
 mod races;
 mod repin;
@@ -391,7 +392,7 @@ pub(crate) async fn write_branch_revision(
 }
 
 /// Write a merge revision, carrying the revision merged in as its other parent.
-async fn write_merge_revision(
+pub(crate) async fn write_merge_revision(
     repository: &Arc<RepositoryContext>,
     parent_self: Hash,
     parent_other: Hash,
@@ -7204,6 +7205,49 @@ async fn store_latest_keeps_a_status_stored_after_its_swap() {
                 .expect("loads the status"),
             Some(committed)
         );
+    })
+    .await;
+}
+
+/// A latest whose swap succeeds is stored when the write of the latest history after it fails.
+#[tokio::test]
+async fn store_latest_succeeds_when_the_latest_history_write_fails() {
+    with_execution(async {
+        let branch = branch_id(3);
+        let refused = Arc::new(Mutex::new(None::<Hash>));
+        let stores = crate::paged_remote::hooked_client_stores({
+            let refused = refused.clone();
+            move |call, key, _key_type| {
+                if call == StoreCall::Store
+                    && *refused.lock().expect("the refused key") == Some(key)
+                {
+                    return Err(StoreError::from(Disconnected));
+                }
+                Ok(())
+            }
+        })
+        .await;
+        let writer = stores.writer.clone();
+        *refused.lock().expect("the refused key") =
+            Some(mutable_key(writer.salt(), LATEST_HISTORY, writer.id, branch).0);
+
+        let stored = store_latest(
+            writer.clone(),
+            branch,
+            Hash::default(),
+            revision(4),
+            BranchLatestStatus::Divergent,
+        )
+        .await;
+
+        assert!(stored.is_ok(), "got {stored:?}");
+        assert_eq!(
+            mutable_value(writer.clone(), LATEST_HISTORY, branch)
+                .await
+                .expect("loads the history"),
+            None
+        );
+        assert_eq!(load_latest(writer, branch).await.ok(), Some(revision(4)));
     })
     .await;
 }

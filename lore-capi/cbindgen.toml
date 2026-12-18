@@ -126,6 +126,7 @@ include = [
     "LoreRevisionTreeCloseArgs",
     "LoreRevisionTreeResolvePathArgs",
     "LoreRevisionTreeListChildrenArgs",
+    "LoreRevisionTreeLinkListArgs",
     "LoreRevisionTreeNodeInfoArgs",
     "LoreRevisionTreeInfoArgs",
     "LoreRevisionTreeNodePathArgs",
@@ -149,6 +150,8 @@ include = [
     "LoreRevisionGraphBranchSyncArgs",
     "LoreRevisionGraphBranchPushOptions",
     "LoreRevisionGraphBranchPushArgs",
+    "LoreRevisionGraphRevisionFindKeyArgs",
+    "LoreRevisionGraphRevisionFindValueArgs",
 ]
 
 [export.rename]
@@ -638,6 +641,7 @@ include = [
 "LoreRevisionTreeCommitCompleteEventData" = "lore_revision_tree_commit_complete_event_data_t"
 "LoreRevisionTreeCloseCompleteEventData" = "lore_revision_tree_close_complete_event_data_t"
 "LoreRevisionTreeListChildrenBeginEventData" = "lore_revision_tree_list_children_begin_event_data_t"
+"LoreRevisionTreeLinkEventData" = "lore_revision_tree_link_event_data_t"
 "LoreRevisionGraphBranchEventData" = "lore_revision_graph_branch_event_data_t"
 "LoreRevisionGraphInstanceEventData" = "lore_revision_graph_instance_event_data_t"
 "LoreRevisionGraphRevisionEventData" = "lore_revision_graph_revision_event_data_t"
@@ -658,6 +662,7 @@ include = [
 "LoreRevisionTreeCloseArgs" = "lore_revision_tree_close_args_t"
 "LoreRevisionTreeResolvePathArgs" = "lore_revision_tree_resolve_path_args_t"
 "LoreRevisionTreeListChildrenArgs" = "lore_revision_tree_list_children_args_t"
+"LoreRevisionTreeLinkListArgs" = "lore_revision_tree_link_list_args_t"
 "LoreRevisionTreeNodeInfoArgs" = "lore_revision_tree_node_info_args_t"
 "LoreRevisionTreeInfoArgs" = "lore_revision_tree_info_args_t"
 "LoreRevisionTreeNodePathArgs" = "lore_revision_tree_node_path_args_t"
@@ -698,6 +703,8 @@ include = [
 "LoreRevisionGraphBranchSyncArgs" = "lore_revision_graph_branch_sync_args_t"
 "LoreRevisionGraphBranchPushOptions" = "lore_revision_graph_branch_push_options_t"
 "LoreRevisionGraphBranchPushArgs" = "lore_revision_graph_branch_push_args_t"
+"LoreRevisionGraphRevisionFindKeyArgs" = "lore_revision_graph_revision_find_key_args_t"
+"LoreRevisionGraphRevisionFindValueArgs" = "lore_revision_graph_revision_find_value_args_t"
 "LoreString" = "lore_string_t"
 "LoreArray_instance_id" = "lore_instance_id_array_t"
 "LoreStringArray" = "lore_string_array_t"

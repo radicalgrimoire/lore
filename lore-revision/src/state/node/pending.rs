@@ -32,7 +32,7 @@ impl State {
     /// `root` marked its ancestors. Answers how many nodes it marked, `root` included, where a node
     /// staged for deletion and every node below it are marked but not counted, as the C API
     /// delete's check of an added subtree passes such a subtree over, or `None` where `root` no
-    /// longer stands there.
+    /// longer stands there. Notes in `links` every link node it marks, `root` included.
     ///
     /// `root` is detached under its parent's lock and queued in the same poll. The nodes below it
     /// are marked top-down, each run of a chain lying in one block under one write lock of it,
@@ -51,6 +51,7 @@ impl State {
         root: NodeID,
         parent: NodeID,
         name_hash: u64,
+        links: &mut Vec<NodeID>,
     ) -> Result<Option<u64>, StateError> {
         if !self
             .detach_child::<Discard>(repository.clone(), root, Detach::At(parent, name_hash))
@@ -69,6 +70,9 @@ impl State {
                 None => self.block(repository.clone(), block_index).await?,
             };
             let node = block.node(Node::index(root));
+            if node.is_link() {
+                links.push(root);
+            }
             let head = if node.is_directory() {
                 node.child
             } else {
@@ -123,7 +127,9 @@ impl State {
                         // though a delete that failed part way may have left it.
                         let counted = counting && !node.is_staged_delete();
                         count += u64::from(counted);
-                        if node.is_directory() && node.child.is_valid_node_id() {
+                        if node.is_link() {
+                            links.push(at);
+                        } else if node.is_directory() && node.child.is_valid_node_id() {
                             chains.push((at, node.child, counted));
                         }
                         at = node.sibling;
@@ -248,6 +254,20 @@ impl Drop for Popped<'_> {
             for &root in &self.roots {
                 self.queue.push(root);
             }
+        }
+    }
+}
+
+/// The accessors a `test-util` build adds to the pending queue, for tests.
+#[cfg(feature = "test-util")]
+mod test_util {
+    use super::State;
+
+    impl State {
+        /// For tests: how many detached roots the pending queue holds, which a C API commit takes
+        /// out of it all at once when it starts to free them ([`State::node_free_pending`]).
+        pub fn pending_roots_for_tests(&self) -> usize {
+            self.pending.get().map_or(0, |queue| queue.len())
         }
     }
 }

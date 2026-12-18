@@ -5,13 +5,19 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use futures::FutureExt;
+use lore_base::error::Cancelled;
+use lore_base::error::Disconnected;
+use lore_base::error::Maintenance;
+use lore_base::error::NotConnected;
 use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_base::types::ZeroHeapAlloc;
+use lore_error_set::prelude::*;
 use lore_revision::change::FileAction;
 use lore_revision::filter::FilterMode;
 use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
+use lore_revision::immutable::ImmutableError;
 use lore_revision::immutable::WriteToImmutable;
 use lore_revision::instance::InstanceId;
 use lore_revision::link::LinkFlags;
@@ -21,6 +27,7 @@ use lore_revision::node::*;
 use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryWriteToken;
 use lore_revision::state::allow_all_repositories;
+use lore_revision::state::state_data_read_failure;
 use lore_revision::util::path::RelativePath;
 use lore_revision::util::path::RelativePathBuf;
 use lore_storage::hash;
@@ -756,6 +763,51 @@ async fn loading_a_node_block_leaves_no_task_holding_the_repository() {
     assert_eq!(
         holders, 1,
         "a task the block load started holds the repository"
+    );
+}
+
+/// A save whose read of the node block address list fails answers that failure once the block
+/// write it started has run: the write reads the block's name table, which a block loaded alone
+/// lacks.
+#[tokio::test]
+async fn a_save_whose_address_list_read_fails_joins_its_block_writes() {
+    let backing = null_repository().await;
+    let token = RepositoryWriteToken::in_memory(&InMemoryMarker);
+    let first = State::new();
+    add_dirty_node(&first, backing.clone(), ROOT_NODE, "a.txt", NodeFlags::File).await;
+    let stored = first
+        .serialize(backing.clone(), &token)
+        .await
+        .expect("the State serializes");
+
+    let (store, repository) = holding_repository(&backing).await;
+    let loader = State::deserialize(repository.clone(), stored)
+        .await
+        .expect("the State loads");
+    let block = loader.block(repository.clone(), 0).await.expect("block 0");
+    assert!(
+        !block.is_nametable_deserialized(),
+        "a block loaded alone lacks its name table"
+    );
+    let state = State::deserialize(repository.clone(), stored)
+        .await
+        .expect("the State loads");
+    let tree = state.tree(repository.clone()).await.expect("the tree");
+    store.refuse(tree.hash_node);
+    state.block_modified_for_tests(block.clone(), 0);
+
+    let failed = state
+        .serialize(repository.clone(), &token)
+        .await
+        .expect_err("the address list read fails");
+
+    assert!(
+        failed.is_address_not_found(),
+        "the address list read's answer: {failed}"
+    );
+    assert!(
+        block.is_nametable_deserialized(),
+        "the block write ran before the save answered"
     );
 }
 
@@ -1914,6 +1966,47 @@ async fn reading_the_link_list_leaves_it_editable() {
         Hash::from([2u8; 32]),
         "the untouched link must keep its signature"
     );
+}
+
+/// One removal takes every row its selector selects out of the registry, of several repositories,
+/// and leaves the others in their order; selecting rows the registry doesn't hold changes nothing.
+#[tokio::test]
+async fn a_removal_takes_every_row_it_selects_out_of_the_link_list() {
+    let repository = null_repository().await;
+    let state = State::new();
+    for (link, node) in [(1, 2), (2, 3), (1, 4), (3, 5)] {
+        state
+            .link_add(
+                repository.clone(),
+                link_id(link),
+                BranchId::default(),
+                Hash::from([link; 32]),
+                node,
+                LinkFlags::NoFlags,
+            )
+            .await
+            .expect("adding a link");
+    }
+
+    state
+        .link_remove_if_present(repository.clone(), |row| {
+            row.registers(link_id(1), 2) || row.registers(link_id(3), 5)
+        })
+        .await
+        .expect("removing the rows");
+    state
+        .link_remove_if_present(repository.clone(), |row| row.registers(link_id(2), 4))
+        .await
+        .expect("removing a row the registry doesn't hold");
+
+    let rows: Vec<(RepositoryId, NodeID)> = state
+        .link_list(repository)
+        .await
+        .expect("reading the registry")
+        .iter()
+        .map(|row| (row.repository(), row.local_node()))
+        .collect();
+    assert_eq!(rows, vec![(link_id(2), 3), (link_id(1), 4)]);
 }
 
 /// Replacing the row of a link the registry doesn't hold fails as not found, and leaves the
@@ -5040,7 +5133,11 @@ async fn a_remote_list_check_writes_the_fragment_as_an_entry_without_its_payload
         .await
         .expect("the local metadata");
 
-    assert!(lists, "the remote lists the address");
+    assert_eq!(
+        lists.expect("the remote answers"),
+        Some(true),
+        "the remote lists the address"
+    );
     assert_eq!(
         (
             held.match_made,
@@ -5051,6 +5148,41 @@ async fn a_remote_list_check_writes_the_fragment_as_an_entry_without_its_payload
             FragmentFlags::PayloadStoredDurable.bits()
         )
     );
+}
+
+/// A cancelled call asks the remote nothing, and answers that it cannot tell whether the remote
+/// holds an address as a list, rather than that the remote does not.
+#[tokio::test]
+async fn a_cancelled_remote_list_check_answers_nothing() {
+    use lore_base::error::Disconnected;
+    use lore_revision::repository::RemoteState;
+    use lore_revision::runtime::Cancellation;
+    use lore_revision::test_util::context_with_state;
+    use lore_revision::util::request_tracker::StoreRequestTracker;
+    use lore_transport::ProtocolError;
+
+    let repository =
+        context_with_state(RemoteState::Failed(ProtocolError::from(Disconnected))).await;
+    let address = Address::zero_context_hash(hash::hash_slice(b"a list the remote holds"));
+    let cancellation = Cancellation::new();
+    cancellation.cancel();
+    let cancelled = Arc::new(
+        lore_revision::interface::ExecutionContext::new_client(
+            lore_revision::interface::LoreGlobalArgs::default(),
+            lore_revision::relay::EventDispatcher::no_dispatch(),
+        )
+        .with_cancellation(cancellation),
+    );
+    let tracker = StoreRequestTracker::default();
+    let lists = LORE_CONTEXT
+        .scope(
+            cancelled,
+            lore_revision::state::remote_lists_fragments(&repository, address, &tracker),
+        )
+        .await;
+
+    assert_eq!(lists.expect("a cancelled check fails nothing"), None);
+    assert_eq!(tracker.lookups(), 0);
 }
 
 /// A link whose revision cannot be opened answers for nothing in its mount, so a mount holding a
@@ -5495,4 +5627,22 @@ async fn a_collection_refuses_revision_metadata_holding_a_key_twice() {
             }
         })
         .await;
+}
+
+/// A read of a revision's state data that is cancelled, or finds the remote disconnected, not
+/// connected or in maintenance, fails with that variant.
+#[test]
+fn a_state_data_read_failure_keeps_cancel_and_remote_availability() {
+    for read in [
+        ImmutableError::from(Cancelled),
+        ImmutableError::from(Disconnected),
+        ImmutableError::from(NotConnected {
+            reason: String::from("offline"),
+        }),
+        ImmutableError::from(Maintenance),
+    ] {
+        let code = read.ffi_code();
+        let failure = state_data_read_failure(read);
+        assert_eq!(failure.ffi_code(), code, "{failure:?}");
+    }
 }

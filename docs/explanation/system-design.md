@@ -1189,7 +1189,11 @@ without dereferencing the table at all. Keeping names out of the node lets node 
 small and uniform regardless of file-name length.
 
 A directory's hash covers each child's name exactly as stored, so a rename that changes only case
-changes it, while lookups match children by the name hash alone.
+changes it, while lookups match children by the name hash alone. A directory therefore holds at
+most one node of each lower-case name hash, not counting a node marked deleted. A push refuses a
+revision holding two in a directory it adds or changes, and in the root. A stage fails rather than
+settle an entry on disk against either node where the entry's directory, whatever the entry's
+spelling, holds two nodes of its name not marked deleted.
 
 Fixed-size everywhere is the design driver. A node block can be mmapped from disk straight into
 memory and used without parsing or copying; node-to-node navigation is a 32-bit index lookup;
@@ -1841,7 +1845,7 @@ refused unless forced.
 
 A file becomes marked dirty in one of three ways.
 
-The first is *notification*. A `file dirty` operation marks one or more paths as modified, classifying the action from the current filesystem state - modify if the file exists and is in the committed revision, add if it exists and is not, delete if it is missing but was in the revision. Move and copy variants record their actions without filesystem checks: the caller has already decided what happened. A move onto a path another node holds marks that node deleted, or stages its deletion where it holds a staged change, as a staged move does. Marking a path costs a flag update on the staged anchor and a short walk up to the root, and a directory moved or replaced marks what it holds as well.
+The first is *notification*. A `file dirty` operation marks one or more paths as modified, classifying the action from the current filesystem state - modify if the file exists and is in the committed revision, add if it exists and is not, delete if it is missing but was in the revision. Move and copy variants record their actions without filesystem checks: the caller has already decided what happened. A move onto a path another node holds marks that node deleted, or stages its deletion where it holds a staged change, as a staged move does. A copy onto a name the directory holds, in any spelling, fails, unless the node there is marked deleted. Marking a path costs a flag update on the staged anchor and a short walk up to the root, and a directory moved or replaced marks what it holds as well.
 
 The second is *scanning*. A status scan walks the working tree, compares each file
 against the committed revision, and updates the dirty set inline - marking modified
@@ -1928,6 +1932,13 @@ to dirty+staged (user has marked it for the next revision), to clean (committed)
 Unstaging a still-modified file leaves it in the dirty set; restoring it from the
 committed revision clears both.
 
+A reset never discards staged content, in the parent or in a link at any depth: it refuses,
+naming the staged path, until the path is unstaged or committed. A merge, cherry-pick or revert
+in progress inside a link counts as staged content there. Everything else under the paths it
+names goes back to the committed revision: unstaged edits, dirty markers, dirty adds, and a
+link's own staged change, such as a pin, a row, an add, a removal or a remount, of a link
+holding no staged content.
+
 #### 15.6 Dirty across operations
 
 Dirty state outlives most operations that touch the working tree. Sync to a new
@@ -1936,7 +1947,11 @@ Branch switches preserve them by default; a forced switch that explicitly drops 
 changes also drops dirty state. Merging, cherry-picking, and reverting preserve dirty
 via additive flag updates. The principle is that the dirty set represents user work
 that has not been committed; nothing short of an explicit reset or successfully
-committing should discard it.
+committing should discard it. That holds inside a link too: a reset clears the markers it covers
+in the linked staged state and settles the link's pin, which goes back to the revision the state
+is built on, the committed pin or a staged `link update`'s pin, once nothing staged or dirty is
+left there. An add inside a link that a reset names, or an unstage leaves, stays on disk
+untracked, as the pin would otherwise hold it.
 
 Committing is the natural clearing point. A committed file is no longer dirty against
 the new committed revision, and its flags are cleared. Files that were dirty but not
@@ -2727,10 +2742,11 @@ A parent may link one repository at several paths, each mount exposing another f
 it. The mounts share one pin, branch and flags:
 `link add` of a repository the parent already links takes the pin of its other mounts, and
 `link update` and a commit through any one mount move every mount together, as unstaging
-an update does in the top-level repository. A stage, an unstage or a dirty walk through several
-mounts works on one state of the repository per parent, and pins it at each mount holding a
-change and each mount already on its uncommitted revision; the others keep the committed pin
-until the commit moves them. A commit that fails before it stores the parent's latest moves
+an update does in the top-level repository. A stage, an unstage, a reset or a dirty walk through
+several mounts works on one state of the repository per parent, and pins it at each mount holding
+a change and each mount already on its uncommitted revision; the others keep the committed pin
+until the commit moves them. A linked staged state left holding nothing staged or dirty returns its
+mounts to the revision it is built on: the committed pin, or a staged `link update`'s pin. A commit that fails before it stores the parent's latest moves
 each linked branch it moved back, so a push publishes only revisions a parent pins.
 
 A branch create also reaches nested links, so the repositories those link to get the

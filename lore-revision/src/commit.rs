@@ -87,6 +87,8 @@ use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
 use crate::repository::verify::verify_state_for_commit;
 use crate::revision::sync;
+use crate::runtime::check_cancelled;
+use crate::runtime::no_cancel;
 use crate::state;
 use crate::state::LinkMergeEntry;
 use crate::state::LinkPinAgreement;
@@ -2091,6 +2093,10 @@ async fn layer_commit_root(
 /// parent. `missing` says what the commit makes of a staged path the working tree no longer holds
 /// ([`MissingPaths`]), and `left_out` names the directories whose dirty-only moves a prune before
 /// this one left out ([`Gone::left_out`]).
+///
+/// It frees the slots left detached or in flight ([`State::node_sweep_detached`]) once
+/// [`commit_files_and_rehash`] has freed the nodes staged for deletion and before it serializes the
+/// committed state: nothing else frees such a slot, and a save writes it as it is.
 #[allow(clippy::too_many_arguments)]
 async fn commit_staged_revision(
     operation: &Arc<InstanceOperationImpl>,
@@ -2155,13 +2161,6 @@ async fn commit_staged_revision(
     });
     let carried = gone.clone().filter(|_| left.is_some());
 
-    // Per-operation tracker for background fragment uploads. Write-producing
-    // calls below dispatch leader tasks into it; await_all drains every
-    // outstanding task before returning — on success AND on any error path.
-    // This is the graceful-drain pattern: if an intermediate step fails, we
-    // still wait for spawned leaders to terminate before propagating the
-    // error so no task outlives this function holding references to scope-
-    // bound resources.
     let tracker = immutable::commit_write_tracker(reporting.per_fragment);
 
     let work_tracker = tracker.clone();
@@ -2244,8 +2243,6 @@ async fn commit_staged_revision(
         )
         .await?;
 
-        // Before the save, with the discards done, as nothing else frees a slot left detached or
-        // in flight (C15).
         state_staged
             .node_sweep_detached(&repository)
             .await
@@ -2271,10 +2268,6 @@ async fn commit_staged_revision(
         }
     }
 
-    // ALWAYS drain the tracker, regardless of whether the work above
-    // succeeded. Dropping the tracker while leaders are still running would
-    // abort them (JoinSet drop); instead we let them finish (or fail) so the
-    // caller never observes a half-committed state.
     let drain_result = tracker.await_all().await;
 
     // Original work errors take precedence; tracker drain errors surface only
@@ -7530,11 +7523,6 @@ async fn commit_link(
         .await
         .unwrap_or_default();
 
-    // Graceful-drain pattern mirroring commit_staged_revision: run all
-    // write-producing work under `work_tracker`, then ALWAYS drain so leaders
-    // never outlive this function. Only on drain success AND branch-pointer
-    // success do we emit the event. `Ok(None)` signals the "unchanged link"
-    // case — no new revision, no event.
     let work_tracker = link_tracker.clone();
     let work_result: Result<Option<Hash>, CommitError> = {
         let moves = link_commits.clone();
@@ -7653,9 +7641,6 @@ async fn commit_link(
         .await
     };
 
-    // ALWAYS drain. Dropping the tracker with live leaders would abort them
-    // via JoinSet::drop; we let them terminate first so callers never observe
-    // a half-committed link state.
     let drain_result = link_tracker.await_all().await;
 
     let signature_opt = match work_result {
@@ -9625,7 +9610,9 @@ fn string_key_is_unset(metadata: &Metadata, key: &str) -> bool {
 /// `parent_self`, the revision the tree was loaded from, becomes the new revision's first
 /// parent, and the branch tip must still be on it: the check runs before anything is written
 /// so a caller fails fast, and the pointer write compares against the same observed value so a
-/// tip that advances during the freeze fails too.
+/// tip that advances during the freeze fails too. A `BranchNotFound` from the read, a branch the
+/// store doesn't hold, is read as a branch with no latest; any other error of the read rejects
+/// the commit with that error.
 ///
 /// A non-zero `parent_other` becomes the second parent of a merge revision, whose tree holds the
 /// result of merging ([`reject_unusable_second_parent`]). Every change the delta records is then
@@ -9634,7 +9621,8 @@ fn string_key_is_unset(metadata: &Metadata, key: &str) -> bool {
 /// still records its second parent.
 ///
 /// The freeze cannot be undone, so it is snapshotted instead: the staged state is
-/// serialized just before it begins, and an error from there on returns that
+/// serialized to the local store just before it begins ([`State::serialize_local`]), which leaves
+/// what it wrote for the commit's own save to write again, and an error from there on returns that
 /// signature as [`InMemoryCommitFailure::restore_from`] for the caller to rebuild
 /// the tree from with [`State::deserialize`]. A restored state is a replacement, not
 /// a repair — the part-frozen one is dropped whole. Blocks written before the failure
@@ -9643,22 +9631,37 @@ fn string_key_is_unset(metadata: &Metadata, key: &str) -> bool {
 ///
 /// The snapshot is taken after the rejections, which leave the tree untouched and need
 /// none, and before `set_parent_self`, which already belongs to the commit rather than
-/// to the state the caller built. The state is marked dirty on either side of it: a
-/// clean state serializes to its existing signature without writing, so a
-/// metadata-only commit on a handle at the zero revision would snapshot to a zero hash
-/// — indistinguishable from "the freeze never started" — and the freeze's own writes
-/// re-dirty the state only when it has something to do.
+/// to the state the caller built. The state is marked dirty before the snapshot, as a
+/// clean state serializes to its existing signature without writing, so a metadata-only
+/// commit on a handle at the zero revision would snapshot to a zero hash.
 ///
-/// The write tracker is drained on every path, including failure, since dropping it
-/// with leaders still running aborts them. The tip is published last, and only once
-/// every payload is durable: an unreferenced revision is an orphan the
-/// content-addressed store tolerates and a retry reproduces, where a tip pointing at
-/// payloads that never landed is not.
+/// Between the last rejection and the snapshot, it frees the subtrees a C API delete
+/// detached and every slot a dropped or failed call left detached or in flight
+/// ([`State::node_sweep_detached`]), so a rejection before them frees nothing and the
+/// snapshot holds no slot left to free. A sweep that fails is a rejection: its only error
+/// comes before its frees, so it frees nothing. A failed snapshot then refuses the commit
+/// with those slots freed, which changes nothing a caller reaches: a pending node
+/// already reads as freed, and no caller holds a detached one.
+///
+/// The write tracker's tasks are detached, so the commit drains it on every path,
+/// failure included, before it returns. The tip is published last, and only once the
+/// drain has succeeded, so every payload is durable: an unreferenced revision is an
+/// orphan the content-addressed store tolerates and a retry reproduces, where a tip
+/// pointing at payloads that never landed is not.
+///
+/// A cancel of the call stops the commit while it reads the branch from the remote, while
+/// [`verify_state_for_commit`] walks the staged directories, and at a check right after the
+/// metadata is stamped: it returns `Cancelled` as a rejection, with the tree as it was and nothing
+/// written but what its reads fetch from the remote into the local store. From that check to its
+/// end it holds a `no_cancel` guard, so no check, in shared code included, stops it part way: it
+/// frees, snapshots, freezes and publishes as with no cancel. The detached subtrees it frees, the
+/// staged changes and the blocks they dirty, written twice, the snapshot to the local store only,
+/// bound that stretch.
 pub async fn commit_in_memory_revision(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
     state_staged: Arc<State>,
-    metadata: Metadata,
+    mut metadata: Metadata,
     parent_self: Hash,
     parent_other: Hash,
     branch: BranchId,
@@ -9667,9 +9670,15 @@ pub async fn commit_in_memory_revision(
         .await
         .map_err(InMemoryCommitFailure::rejected)?;
 
-    let observed_tip = branch::load_latest(repository.clone(), branch)
-        .await
-        .unwrap_or_default();
+    let observed_tip = match branch::load_latest(repository.clone(), branch).await {
+        Ok(tip) => tip,
+        Err(error) if error.is_branch_not_found() => Hash::default(),
+        Err(error) => {
+            return Err(error)
+                .forward::<CommitError>("Failed to read the branch's latest revision")
+                .map_err(InMemoryCommitFailure::rejected);
+        }
+    };
     if !observed_tip.is_zero() && observed_tip != parent_self {
         lore_debug!(
             "Branch {branch} is at {observed_tip}, not at the loaded revision {parent_self}"
@@ -9693,17 +9702,13 @@ pub async fn commit_in_memory_revision(
         .await
         .map_err(InMemoryCommitFailure::rejected)?;
 
-    let mut metadata = metadata;
     stamp_commit_metadata(repository.clone(), &mut metadata, branch)
         .await
         .map_err(InMemoryCommitFailure::rejected)?;
 
-    // The subtrees C API deletes detached, and every slot a dropped or failed call left detached
-    // or in flight, freed after the last refusal and before the snapshot (C15): a commit refused
-    // frees nothing, and the snapshot holds no slot left to free. A drain that fails before its
-    // frees frees nothing, and its frees find every block its walk held; a snapshot that fails
-    // after it refuses the commit with them freed, which takes nothing a caller reaches, as a
-    // pending node reads as a freed one already, and no caller holds a detached one.
+    check_cancelled().map_err(InMemoryCommitFailure::rejected)?;
+    let _tail = no_cancel();
+
     state_staged
         .node_sweep_detached(&repository)
         .await
@@ -9712,7 +9717,7 @@ pub async fn commit_in_memory_revision(
 
     state_staged.mark_dirty();
     let restore_from = state_staged
-        .serialize(repository.clone(), token)
+        .serialize_local(repository.clone(), token)
         .await
         .forward::<CommitError>("Failed to snapshot the staged state")
         .map_err(InMemoryCommitFailure::rejected)?;
@@ -9720,7 +9725,6 @@ pub async fn commit_in_memory_revision(
         !restore_from.is_zero(),
         "the snapshot must be a real state, or a post-freeze failure has nothing to restore from"
     );
-    state_staged.mark_dirty();
 
     state_staged.set_parent_self(parent_self);
     state_staged.set_parent_other(parent_other);

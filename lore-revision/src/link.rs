@@ -26,6 +26,7 @@ use crate::fs::filesystem_provider::InstanceOperationImpl;
 use crate::fs::filesystem_provider::with_operation;
 use crate::fs::realize::VerifiedChanges;
 use crate::interface::LoreFileAction;
+use crate::interface::LoreNodeStagedAction;
 use crate::interface::LoreNodeType;
 use crate::interface::LoreString;
 use crate::lore::Address;
@@ -312,6 +313,16 @@ impl LinkTracker {
         self.links.iter().any(|entry| *entry.value())
     }
 
+    /// Marks as needing rehashing each tracked link whose state holds changes not yet serialized,
+    /// for a walk that changes the states it tracks without reporting each change.
+    pub fn mark_changed_states(&self) {
+        for mut entry in self.links.iter_mut() {
+            if entry.key().link_state.is_dirty() {
+                *entry.value_mut() = true;
+            }
+        }
+    }
+
     /// All tracked link contexts, regardless of whether they were marked as
     /// modified. Used to resolve parent states when folding a nested change up
     /// through intermediate links that were crossed but not directly modified.
@@ -482,10 +493,7 @@ pub(crate) async fn skip_denied<T, E: ErrorSet + FfiError, P: std::fmt::Display 
     match read.await {
         Ok(value) => Ok(Some(value)),
         Err(err) if is_refusal(&err) => {
-            lore_debug!(
-                "Skipping the link at {}, as linked repository {id} refuses access: {err}",
-                display()
-            );
+            lore_debug!("Skipping a link, as its linked repository refuses access");
             record_access(id, false);
             Ok(None)
         }
@@ -1748,6 +1756,7 @@ pub struct LinkPinRealizeTarget {
 }
 
 /// A link pin move read against the two revisions it moves between.
+#[lore_macro::test_pub]
 pub(crate) struct ResolvedLinkPin {
     link_path: RelativePath,
     new_signature: Hash,
@@ -1962,7 +1971,7 @@ pub(crate) async fn repin_repository(
 /// ids of each, and every mount keeps the node it exposes.
 ///
 /// With `realize_in`, the working tree takes the move of each mount in the view through that
-/// operation, verified at every mount before any is written, where the caller can read the
+/// operation, verified at every mount before any is realized, where the caller can read the
 /// repository.
 #[lore_macro::test_pub]
 pub(crate) async fn repin_staged_mounts(
@@ -2068,23 +2077,44 @@ pub(crate) async fn shares_mounted_node(
     link: LinkReference,
     pins: &[Hash],
 ) -> Result<bool, StateError> {
+    Ok(!mounts_sharing_node(repository, state, links, link, pins)
+        .await?
+        .is_empty())
+}
+
+/// The link nodes of the other mounts [`shares_mounted_node`] looks for.
+pub(crate) async fn mounts_sharing_node(
+    repository: &Arc<RepositoryContext>,
+    state: &State,
+    links: &[LinkReference],
+    link: LinkReference,
+    pins: &[Hash],
+) -> Result<Vec<NodeID>, StateError> {
     let mounted = async |node| {
         state
             .node(repository.clone(), node)
             .await
             .map(|node| node.child)
     };
-    let others = links.iter().filter(|other| {
-        other.repository() == link.repository()
-            && pins.contains(&other.signature())
-            && other.local_node() != link.local_node()
-    });
-    let (child, others) = futures::future::try_join(
+    let others: Vec<NodeID> = links
+        .iter()
+        .filter(|other| {
+            other.repository() == link.repository()
+                && pins.contains(&other.signature())
+                && other.local_node() != link.local_node()
+        })
+        .map(LinkReference::local_node)
+        .collect();
+    let (child, mounts) = futures::future::try_join(
         mounted(link.local_node()),
-        futures::future::try_join_all(others.map(|other| mounted(other.local_node()))),
+        futures::future::try_join_all(others.iter().map(|&other| mounted(other))),
     )
     .await?;
-    Ok(others.contains(&child))
+    Ok(others
+        .into_iter()
+        .zip(mounts)
+        .filter_map(|(other, mounted)| (mounted == child).then_some(other))
+        .collect())
 }
 
 /// The mounts of `walked`, link nodes of `parent_state` mounting `linked`, below which `linked`
@@ -2289,6 +2319,111 @@ pub async fn settle_linked_staged_state(
         }
     }
     Ok(mounts)
+}
+
+/// Staged content a reset would discard, at the path the working tree holds it at.
+#[lore_macro::test_pub]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StagedContent {
+    /// A node staged in its own right.
+    Node(RelativePath),
+    /// The mount of a link a merge, cherry-pick or revert is in progress in.
+    Merge(RelativePath),
+}
+
+/// Whether a reset walk leaves out `path` of `repository`, as the view drops it there, past which
+/// nothing is reset: a forced walk leaves out nothing.
+pub(crate) fn walk_skips(
+    repository: &RepositoryContext,
+    path: &RelativePath,
+    is_directory: bool,
+) -> bool {
+    !execution_context().globals().force()
+        && repository
+            .filter
+            .excludes_tree(path, is_directory, FilterMode::View)
+}
+
+/// The first node staged in its own right below `node` of `state`, a state of `repository` the
+/// working tree holds at `path`, then inside the staged links below it, by mount path, or the
+/// mount of one a merge, cherry-pick or revert is in progress in ([`staged_content_in_link`]),
+/// `depth` links below the top. A node the walk leaves out ([`walk_skips`]) counts only inside a
+/// link: putting a link back detaches its staged state whatever the view leaves out.
+#[lore_macro::test_pub]
+pub(crate) async fn staged_content_below(
+    tracker: &LinkTracker,
+    (repository, state): (&Arc<RepositoryContext>, &Arc<State>),
+    (node, path): (NodeID, &RelativePath),
+    depth: usize,
+) -> Result<Option<StagedContent>, StateError> {
+    let (mut links, mut found) = (Vec::new(), Vec::new());
+    state
+        .staged_content_or_links(repository.clone(), node, &mut links, &mut found)
+        .await?;
+    let path_of = async |found| -> Result<RelativePath, StateError> {
+        Ok(state
+            .node_path_below(repository.clone(), found, node)
+            .await?
+            .filter(|below| !below.is_empty())
+            .map_or_else(|| path.clone(), |below| path.join(below.as_str())))
+    };
+    for found in found {
+        let found_path = path_of(found).await?;
+        let is_directory = state.node(repository.clone(), found).await?.is_directory();
+        if depth > 0 || !walk_skips(repository, &found_path, is_directory) {
+            return Ok(Some(StagedContent::Node(found_path)));
+        }
+    }
+    let mut mounts = Vec::with_capacity(links.len());
+    for link in links {
+        mounts.push((path_of(link).await?, link));
+    }
+    mounts.sort_unstable_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+    mounts.dedup_by_key(|(_, link)| *link);
+    let found = try_join_links(
+        mounts
+            .iter()
+            .map(|(mount, link)| {
+                staged_content_in_link(tracker, (repository, state), *link, mount, depth)
+            })
+            .collect(),
+    )
+    .await?;
+    Ok(found.into_iter().flatten().next())
+}
+
+/// The first node staged in its own right inside the link `link` of `state`, mounted at `mount`,
+/// in the staged state its mounts share ([`LinkTracker::track`]), or the merge, cherry-pick or
+/// revert in progress there. A link staged for its own change alone holds none, and nothing is
+/// read past [`state::MAX_LINK_DEPTH`] links nor of a repository the caller cannot read.
+pub(crate) async fn staged_content_in_link(
+    tracker: &LinkTracker,
+    (repository, state): (&Arc<RepositoryContext>, &Arc<State>),
+    link: NodeID,
+    mount: &RelativePath,
+    depth: usize,
+) -> Result<Option<StagedContent>, StateError> {
+    let pin = state.node(repository.clone(), link).await?.linked_node();
+    if depth >= state::MAX_LINK_DEPTH || !repository.can_read_link(pin.repository) {
+        return Ok(None);
+    }
+    let read = async {
+        let linked_state = tracker
+            .track((repository, state), link, pin.repository, pin.revision)
+            .await?;
+        if linked_state.is_merge_or_cherry_pick_or_revert() {
+            return Ok(Some(StagedContent::Merge(mount.clone())));
+        }
+        let linked_repository = repository.to_link_context(pin.repository).await;
+        Box::pin(staged_content_below(
+            tracker,
+            (&linked_repository, &linked_state),
+            (pin.node, mount),
+            depth + 1,
+        ))
+        .await
+    };
+    Ok(skip_denied((pin.repository, mount), read).await?.flatten())
 }
 
 /// One level of a resolved link chain: a parent repository and the link node
@@ -2686,7 +2821,7 @@ impl ResolvedLinkChain {
 
 /// Whether `row`, a row of a link registry, names no live link node: `node`, its local node, is not
 /// a link node mounting the repository the row names, or is discarded or staged for deletion.
-pub(crate) fn is_stale_row(row: &LinkReference, node: &Node) -> bool {
+pub fn is_stale_row(row: &LinkReference, node: &Node) -> bool {
     !node.is_link()
         || node.is_discarded()
         || node.is_staged_delete()
@@ -2822,49 +2957,136 @@ async fn drain_promoted_moves(
         .forward::<LinkError>("Failed to stage the move of a directory holding a link")
 }
 
-/// Reserialize every link modified during a `stage`/`unstage` walk, folding
-/// each linked repository's new revision into its parent's pin. Processes
-/// innermost-first and closes over ancestors (if C changed, B must reserialize
-/// so A's pin updates). The mounts of a repository in one parent share its state, which is
-/// reserialized once and pinned at each mount [`sharing_mounts`] selects. `mark_staged` re-marks
-/// the walked link nodes on stage; unstage manages its own staged flags.
+/// The mounts of one repository in one parent, which share its state, as [`settle_mounts`]
+/// settled them.
+struct SettledMounts {
+    parent_repository: Arc<RepositoryContext>,
+    parent_state: Arc<State>,
+    parent_repository_id: RepositoryId,
+    linked: LinkedState,
+    content: LinkedStagedContent,
+    /// The walked mounts holding a change.
+    holding: Vec<NodeID>,
+    /// The walked mounts and the mounts the settle moved, sorted.
+    settled: Vec<NodeID>,
+}
+
+/// Settles the links a stage changed ([`drained_contexts`], [`settle_mounts`]), marking the walked
+/// mounts holding a change staged.
 pub async fn drain_link_tracker(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
     state: Arc<State>,
     link_tracker: &LinkTracker,
-    mark_staged: bool,
 ) -> Result<(), StateError> {
-    if !link_tracker.has_modifications() {
+    let Some((contexts, all_contexts)) = drained_contexts(&repository, link_tracker) else {
         return Ok(());
+    };
+    for mounts in group_mounts(&contexts) {
+        let settled = settle_mounts((&repository, &state), &all_contexts, &mounts, token).await?;
+        for link_node in settled.holding {
+            settled
+                .parent_state
+                .node_mark(
+                    &settled.parent_repository,
+                    link_node,
+                    Mark::staged(NodeFlags::Staged, true),
+                )
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Settles the links an unstage or a reset changed ([`drained_contexts`], [`settle_mounts`]),
+/// unstaging each mount left as `state_current`, the current revision, holds it, with nothing
+/// staged below it ([`unstages_settled_mount`]).
+pub async fn drain_link_tracker_unstaging(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    state: Arc<State>,
+    link_tracker: &LinkTracker,
+    state_current: &Arc<State>,
+) -> Result<(), StateError> {
+    let Some((contexts, all_contexts)) = drained_contexts(&repository, link_tracker) else {
+        return Ok(());
+    };
+    // Read once a state settles holding nothing staged, which alone leaves a mount to unstage.
+    let committed = tokio::sync::OnceCell::new();
+    for mounts in group_mounts(&contexts) {
+        let settled = settle_mounts((&repository, &state), &all_contexts, &mounts, token).await?;
+        if settled.content == LinkedStagedContent::Staged {
+            continue;
+        }
+        let committed = committed
+            .get_or_try_init(|| committed_links(&repository, state_current, contexts.iter().rev()))
+            .await?;
+        let (parent_repository, parent_state) = (&settled.parent_repository, &settled.parent_state);
+        for &link_node in &settled.settled {
+            let Some(committed) = committed.get(&(settled.parent_repository_id, link_node)) else {
+                continue;
+            };
+            if unstages_settled_mount(
+                (parent_repository, parent_state),
+                link_node,
+                &settled.linked,
+                committed,
+            )
+            .await?
+            {
+                parent_state
+                    .node_clear(parent_repository, link_node, Clear::Staged)
+                    .await?;
+                let parent = parent_state
+                    .node(parent_repository.clone(), link_node)
+                    .await?
+                    .parent;
+                state::clear_propagation(
+                    parent_state,
+                    parent_repository,
+                    parent,
+                    NodeFlags::Staged.bits(),
+                )
+                .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The links to settle after a `stage`, `unstage` or `reset` walk, innermost first: every link the
+/// walk modified, and every tracked link around one (if C changed, B must settle so A's pin
+/// updates), each with every mount of it, which share its state; with every link tracked. `None`
+/// where the walk modified none.
+fn drained_contexts(
+    repository: &RepositoryContext,
+    link_tracker: &LinkTracker,
+) -> Option<(Vec<LinkContext>, Vec<LinkContext>)> {
+    if !link_tracker.has_modifications() {
+        return None;
     }
 
     let all_contexts = link_tracker.all_links();
 
-    // Modified links plus their transitive ancestors, each with every mount of it, which share
-    // its state.
-    let mut selected: Vec<LinkContext> = link_tracker.get_links_needing_rehash();
+    let mut contexts: Vec<LinkContext> = link_tracker.get_links_needing_rehash();
     let mut i = 0;
-    while i < selected.len() {
-        let parent_repo_id = selected[i].parent_repository_id;
+    while i < contexts.len() {
+        let parent_repo_id = contexts[i].parent_repository_id;
         if parent_repo_id != repository.id {
             for parent_ctx in all_contexts
                 .iter()
                 .filter(|other| other.link_repository_id == parent_repo_id)
             {
-                if !selected.contains(parent_ctx) {
-                    selected.push(parent_ctx.clone());
+                if !contexts.contains(parent_ctx) {
+                    contexts.push(parent_ctx.clone());
                 }
             }
         }
         i += 1;
     }
 
-    let mut contexts = selected;
-
-    // Order deepest-nested first so each child is reserialized before the
-    // parent whose pin folds it in. Depth is the length of the ancestor chain,
-    // following `parent_repository_id` up to the top-level repo.
+    // Depth is the length of the ancestor chain, following `parent_repository_id` up to the
+    // top-level repo.
     let depth_of = |ctx: &LinkContext| -> usize {
         let mut depth = 0usize;
         let mut parent_id = ctx.parent_repository_id;
@@ -2881,93 +3103,190 @@ pub async fn drain_link_tracker(
         }
         depth
     };
-    // Descending depth: deepest-nested links reserialize before their parents.
+    // Descending depth: deepest-nested links reserialize before the parents whose pins fold them in.
     contexts.sort_by_key(|ctx| std::cmp::Reverse(depth_of(ctx)));
+    Some((contexts, all_contexts))
+}
 
-    for (_, mounts) in group_by(&contexts, |ctx| {
+/// `contexts` grouped by the mounts of one repository in one parent, which share its state.
+fn group_mounts(contexts: &[LinkContext]) -> impl Iterator<Item = Vec<&LinkContext>> {
+    group_by(contexts, |ctx| {
         (
             ctx.parent_repository_id,
             ctx.link_repository_id,
             Arc::as_ptr(&ctx.link_state) as usize,
         )
-    }) {
-        let link_context = mounts[0];
-        // The parent state holding this link's pin: the top-level state, or the
-        // tracked child state of the context mounting this one's parent.
-        let (parent_state, parent_repository) =
-            if link_context.parent_repository_id == repository.id {
-                (state.clone(), repository.clone())
-            } else if let Some(parent_ctx) = all_contexts
-                .iter()
-                .find(|other| other.link_repository_id == link_context.parent_repository_id)
-            {
-                let parent_repository = repository
-                    .to_link_context(parent_ctx.link_repository_id)
-                    .await;
-                (parent_ctx.link_state.clone(), parent_repository)
-            } else {
-                (state.clone(), repository.clone())
-            };
+    })
+    .into_iter()
+    .map(|(_, mounts)| mounts)
+}
 
-        let staged_ref = parent_state
-            .link_find(
-                parent_repository.clone(),
-                link_context.link_repository_id,
-                link_context.link_node_id,
-            )
-            .await?;
-
-        let linked_state = &link_context.link_state;
-        let parent_signature = linked_state.committed_revision();
-        lore_debug!("Setting link parent to {}", parent_signature);
-
-        let linked_repository = parent_repository
-            .to_link_context(link_context.link_repository_id)
+/// Settles `mounts`, the mounts of one repository in one parent, which share its state, once
+/// ([`settle_linked_staged_state`]) at each mount [`sharing_mounts`] selects: a state holding
+/// nothing staged or dirty puts them back at the revision it is built on. The parent is `state`,
+/// a state of `repository`, or the tracked state of the link of `all_contexts` mounting it.
+async fn settle_mounts(
+    (repository, state): (&Arc<RepositoryContext>, &Arc<State>),
+    all_contexts: &[LinkContext],
+    mounts: &[&LinkContext],
+    token: &RepositoryWriteToken,
+) -> Result<SettledMounts, StateError> {
+    let link_context = mounts[0];
+    // The parent state holding this link's pin: the top-level state, or the
+    // tracked child state of the context mounting this one's parent.
+    let (parent_state, parent_repository) = if link_context.parent_repository_id == repository.id {
+        (state.clone(), repository.clone())
+    } else if let Some(parent_ctx) = all_contexts
+        .iter()
+        .find(|other| other.link_repository_id == link_context.parent_repository_id)
+    {
+        let parent_repository = repository
+            .to_link_context(parent_ctx.link_repository_id)
             .await;
-        let holding = mounts_holding_changes(
-            (&parent_repository, &parent_state),
-            (&linked_repository, linked_state),
-            &mounts
-                .iter()
-                .map(|ctx| ctx.link_node_id)
-                .collect::<Vec<_>>(),
-        )
-        .await?;
-        let only = sharing_mounts(linked_state, &holding);
-        linked_state.reparent_onto(parent_signature);
-        let new_signature = linked_state.serialize(linked_repository, token).await?;
-        let moved = repin_staged_mounts(
-            &parent_state,
-            &parent_repository,
+        (parent_ctx.link_state.clone(), parent_repository)
+    } else {
+        (state.clone(), repository.clone())
+    };
+
+    let staged_ref = parent_state
+        .link_find(
+            parent_repository.clone(),
             link_context.link_repository_id,
-            staged_ref.branch,
-            new_signature,
-            only,
-            None,
+            link_context.link_node_id,
         )
         .await?;
 
-        lore_debug!(
-            "Updating link nodes {moved:?} of repository {}: old_hash={}, new_hash={}",
-            link_context.link_repository_id,
-            staged_ref.signature,
-            new_signature
-        );
+    let linked_state = &link_context.link_state;
+    lore_debug!(
+        "Setting link parent to {}",
+        linked_state.committed_revision()
+    );
 
-        if mark_staged {
-            for link_node in holding {
-                parent_state
-                    .node_mark(
-                        &parent_repository,
-                        link_node,
-                        Mark::staged(NodeFlags::Staged, true),
-                    )
-                    .await?;
-            }
+    let linked_repository = parent_repository
+        .to_link_context(link_context.link_repository_id)
+        .await;
+    let walked: Vec<NodeID> = mounts.iter().map(|ctx| ctx.link_node_id).collect();
+    let holding = mounts_holding_changes(
+        (&parent_repository, &parent_state),
+        (&linked_repository, linked_state),
+        &walked,
+    )
+    .await?;
+    let linked = (linked_repository, linked_state.clone());
+    let content = LinkedStagedContent::of(linked_state, &linked.0).await;
+    let moved = settle_linked_staged_state(
+        &parent_state,
+        parent_repository.clone(),
+        sharing_mounts(linked_state, &holding),
+        staged_ref.branch,
+        &linked,
+        content,
+        token,
+    )
+    .await?;
+
+    lore_debug!(
+        "Updating link nodes {moved:?} of repository {}: old_hash={}",
+        link_context.link_repository_id,
+        staged_ref.signature,
+    );
+
+    let mut settled = walked;
+    settled.extend(moved);
+    settled.sort_unstable();
+    settled.dedup();
+    Ok(SettledMounts {
+        parent_repository,
+        parent_state,
+        parent_repository_id: link_context.parent_repository_id,
+        linked,
+        content,
+        holding,
+        settled,
+    })
+}
+
+/// The row and node `state_current`, the current revision, holds for each link of `contexts`,
+/// outermost first, keyed by the holding repository and the node; a nested link's are read from
+/// the committed pin of the link around it.
+async fn committed_links<'a>(
+    repository: &Arc<RepositoryContext>,
+    state_current: &Arc<State>,
+    contexts: impl Iterator<Item = &'a LinkContext> + Clone,
+) -> Result<HashMap<(RepositoryId, NodeID), (LinkReference, Node)>, StateError> {
+    let mut holders: HashMap<RepositoryId, LinkedState> = HashMap::new();
+    holders.insert(repository.id, (repository.clone(), state_current.clone()));
+    let mut committed = HashMap::new();
+    for context in contexts.clone() {
+        let Some((holder, holder_state)) = holders.get(&context.parent_repository_id).cloned()
+        else {
+            continue;
+        };
+        let Some(row) = holder_state
+            .link_find_if_present(
+                holder.clone(),
+                context.link_repository_id,
+                context.link_node_id,
+            )
+            .await?
+        else {
+            continue;
+        };
+        let node = holder_state
+            .node(holder.clone(), context.link_node_id)
+            .await?;
+        let holds_links = contexts
+            .clone()
+            .any(|other| other.parent_repository_id == context.link_repository_id);
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            holders.entry(context.link_repository_id)
+            && holds_links
+        {
+            let linked = holder.to_link_context(context.link_repository_id).await;
+            let linked_state = State::deserialize(linked.clone(), row.signature).await?;
+            entry.insert((linked, linked_state));
         }
+        committed.insert(
+            (context.parent_repository_id, context.link_node_id),
+            (row, node),
+        );
     }
+    Ok(committed)
+}
 
-    Ok(())
+/// Whether the mount `link_node`, settled at `linked`, is back as `committed`, the current
+/// revision's row and node, holds nothing staged, and so is staged for nothing.
+async fn unstages_settled_mount(
+    (parent_repository, parent_state): (&Arc<RepositoryContext>, &State),
+    link_node: NodeID,
+    (linked_repository, linked_state): &LinkedState,
+    (committed_row, committed_node): &(LinkReference, Node),
+) -> Result<bool, StateError> {
+    let node = parent_state
+        .node(parent_repository.clone(), link_node)
+        .await?;
+    if !node.is_staged()
+        || node.staged_action() != LoreNodeStagedAction::None
+        || node.is_staged_merge()
+        || node.child != committed_node.child
+        || linked_state.committed_revision() != committed_row.signature
+        || linked_state.is_merge_or_cherry_pick_or_revert()
+    {
+        return Ok(false);
+    }
+    let row = parent_state
+        .link_find(
+            parent_repository.clone(),
+            committed_row.repository,
+            link_node,
+        )
+        .await?;
+    if (row.branch, row.flags) != (committed_row.branch, committed_row.flags) {
+        return Ok(false);
+    }
+    Ok(!linked_state
+        .node_has_staged_children(linked_repository.clone(), node.child)
+        .await?)
 }
 
 /// Force-realizes specific file paths from a linked repository state at the
@@ -3074,13 +3393,13 @@ pub(crate) async fn staged_link_node(
     Ok(Some((node, path)))
 }
 
-/// Returns the absolute path of every staged link node (add, delete, or
-/// update) across both states' link registries.
+/// Returns the path of every staged link node (add, delete, or update) across both states' link
+/// registries, with the repository it links.
 pub async fn list_staged_node_paths(
     state_current: &Arc<State>,
     state_staged: &Arc<State>,
     repository: Arc<RepositoryContext>,
-) -> Result<Vec<String>, LinkError> {
+) -> Result<Vec<(RelativePath, RepositoryId)>, LinkError> {
     let staged_links = state_staged
         .link_list(repository.clone())
         .await
@@ -3101,8 +3420,8 @@ pub async fn list_staged_node_paths(
         else {
             continue;
         };
-        let absolute = repository.require_path()?.join(&path);
-        paths.push(absolute.to_string_lossy().into_owned());
+        let Ok(path) = RelativePath::from_str(&path);
+        paths.push((path, link_reference.repository));
     }
     Ok(paths)
 }
@@ -3189,19 +3508,19 @@ async fn links_at_paths(
     Ok(pins)
 }
 
-/// Reports only links present in both revisions whose pin moved. A link added
-/// or removed between them already reaches a consumer as a single Add/Delete
-/// from the content walk.
+/// The links present in both revisions at one path that move only their branch, which leaves their
+/// link node as it is. A walk under [`crate::state::DiffFlags::NotesLinkNodes`] reports every other
+/// change of a link on its link node.
 ///
 /// Links are matched by path, not node id: node ids are not stable across
 /// revisions.
-pub async fn diff_link_pins(
+pub async fn diff_link_branches(
     repository: Arc<RepositoryContext>,
     state_from: &Arc<State>,
     state_to: &Arc<State>,
 ) -> Result<Vec<LinkPinChange>, LinkError> {
     let (from_pins, to_pins) = pins_of_both(repository, state_from, state_to).await?;
-    Ok(link_pin_changes(&from_pins, &to_pins))
+    Ok(link_branch_changes(&from_pins, &to_pins))
 }
 
 /// Whether a link of `state_from`'s registry differs from `state_to`'s, per
@@ -3260,28 +3579,90 @@ async fn pins_of_both(
     )
 }
 
-/// [`diff_link_pins`] over the pins [`link_pins_by_path`] returned.
-pub fn link_pin_changes(from_pins: &[LinkAtPath], to_pins: &[LinkAtPath]) -> Vec<LinkPinChange> {
+/// [`diff_link_branches`] over the pins [`link_pins_by_path`] returned.
+pub fn link_branch_changes(from_pins: &[LinkAtPath], to_pins: &[LinkAtPath]) -> Vec<LinkPinChange> {
+    let from_pins = by_path(from_pins);
     to_pins
         .iter()
         .filter_map(|to| {
-            let from_reference = &from_pins
-                .iter()
-                .find(|from| from.path == to.path)?
-                .reference;
-            let to_reference = &to.reference;
-            (from_reference.signature() != to_reference.signature()
-                || from_reference.branch() != to_reference.branch())
-            .then(|| LinkPinChange {
-                link_path: to.path.clone(),
-                link_repository: to_reference.repository(),
-                revision_from: from_reference.signature(),
-                revision_to: to_reference.signature(),
-                tracking_from: from_reference.is_tracking(),
-                tracking_to: to_reference.is_tracking(),
-            })
+            let from = from_pins
+                .get(to.path.as_str())
+                .filter(|from| moves_only_branch(from, to))?;
+            Some(pin_change(from, to))
         })
         .collect()
+}
+
+/// The links of a 3-way diff where either side moves only its branch from the base, which leaves
+/// the link node as it is, settled as a merge settles their rows.
+#[derive(Debug, Default)]
+pub struct LinkBranchSettlement {
+    /// The source's moves onto links the target leaves as the base holds them.
+    pub stands: Vec<LinkPinChange>,
+    /// The source's and the target's changes of each link both change otherwise.
+    pub conflicts: Vec<(LinkPinChange, LinkPinChange)>,
+}
+
+/// Settles the links of one repository on all three sides where either side moves only its branch
+/// from `base_pins`, whichever side it is: the source's move stands where the target leaves the
+/// link as it was, and the two conflict where both change it otherwise. A link only the target
+/// changes, or both change alike, is left out. Any other change of a link changes its node, which
+/// the walk settles.
+pub fn settle_link_branch_changes(
+    base_pins: &[LinkAtPath],
+    source_pins: &[LinkAtPath],
+    target_pins: &[LinkAtPath],
+) -> LinkBranchSettlement {
+    let (base_pins, target_pins) = (by_path(base_pins), by_path(target_pins));
+    let mut settlement = LinkBranchSettlement::default();
+    for source in source_pins {
+        let path = source.path.as_str();
+        let (Some(&base), Some(&target)) = (base_pins.get(path), target_pins.get(path)) else {
+            continue;
+        };
+        let repository = source.reference.repository();
+        if base.reference.repository() != repository
+            || target.reference.repository() != repository
+            || !(moves_only_branch(base, source) || moves_only_branch(base, target))
+        {
+            continue;
+        }
+        if target.same_link(base) {
+            if moves_only_branch(base, source) {
+                settlement.stands.push(pin_change(base, source));
+            }
+        } else if !source.same_link(base) && !source.same_link(target) {
+            settlement
+                .conflicts
+                .push((pin_change(base, source), pin_change(base, target)));
+        }
+    }
+    settlement
+}
+
+fn by_path(pins: &[LinkAtPath]) -> HashMap<&str, &LinkAtPath> {
+    pins.iter().map(|pin| (pin.path.as_str(), pin)).collect()
+}
+
+/// Whether `to` moves only its branch from `from`, which leaves its link node as it is.
+fn moves_only_branch(from: &LinkAtPath, to: &LinkAtPath) -> bool {
+    let (from_row, to_row) = (&from.reference, &to.reference);
+    from_row.repository() == to_row.repository()
+        && from_row.signature() == to_row.signature()
+        && from.mount_source == to.mount_source
+        && from_row.branch() != to_row.branch()
+}
+
+fn pin_change(from: &LinkAtPath, to: &LinkAtPath) -> LinkPinChange {
+    let (from_row, to_row) = (&from.reference, &to.reference);
+    LinkPinChange {
+        link_path: to.path.clone(),
+        link_repository: to_row.repository(),
+        revision_from: from_row.signature(),
+        revision_to: to_row.signature(),
+        tracking_from: from_row.is_tracking(),
+        tracking_to: to_row.is_tracking(),
+    }
 }
 
 /// Repositories of the links that differ between `from_pins` and `to_pins`: a
@@ -3584,7 +3965,9 @@ async fn link_pin_diff(
 }
 
 /// Verifies the working tree against the changes the pin move makes, refusing where a local
-/// modification would be overwritten, and returns the changes with what the check settled.
+/// modification would be overwritten, and returns the changes with what the check settled. Where
+/// `carries_modes` is set, gives each file already holding its new content the change's
+/// executable bit once every change of this mount has passed.
 async fn verify_link_pin_diff(
     operation: &Arc<InstanceOperationImpl>,
     link_context: Arc<RepositoryContext>,
@@ -3645,8 +4028,9 @@ async fn realize_link_pin_diff(
 }
 
 /// Realizes each of `pins`, a pin move of the linked repository its context names, verifying the
-/// working tree at every mount before it writes to any, so a local modification at one leaves
-/// every mount as it was.
+/// working tree at every mount before it realizes any, so a local modification at one leaves the
+/// content of every mount as it was. A mount whose verify passed can keep the executable bits it
+/// set ([`verify_resolved_link_pins`]).
 pub(crate) async fn realize_resolved_link_pins_in_operation(
     operation: &Arc<InstanceOperationImpl>,
     repository: Arc<RepositoryContext>,
@@ -3658,7 +4042,11 @@ pub(crate) async fn realize_resolved_link_pins_in_operation(
 
 /// The changes that realize each of `pins` in the working tree, verified against it at every
 /// mount. Of the working tree this writes only the executable bit of a file already holding its
-/// new content. Where the provider holds its state, there is nothing to verify.
+/// new content, at a mount once that mount's changes pass, so a mount whose verify passed can keep
+/// the bits it set where another refuses. Takes the mounts in order, at most
+/// [`MAX_CONCURRENT_LINK_TASKS`] at once, and none after the first it reaches in that order whose
+/// verify failed, and returns that failure once the verify of every mount taken has run to its end
+/// ([`try_join_links`]). Where the provider holds its state, there is nothing to verify.
 pub(crate) async fn verify_resolved_link_pins(
     operation: &Arc<InstanceOperationImpl>,
     pins: &[(Arc<RepositoryContext>, ResolvedLinkPin)],
@@ -3666,23 +4054,30 @@ pub(crate) async fn verify_resolved_link_pins(
     if operation.holds_state() {
         return Ok(Vec::new());
     }
-    futures::future::try_join_all(pins.iter().map(async |(link_context, pin)| {
-        let diff = link_pin_diff(link_context, pin).await?;
-        verify_link_pin_diff(
-            operation,
-            link_context.clone(),
-            pin.new_signature,
-            diff,
-            true,
-        )
-        .await
-    }))
+    try_join_links(
+        pins.iter()
+            .map(async |(link_context, pin)| {
+                let diff = link_pin_diff(link_context, pin).await?;
+                verify_link_pin_diff(
+                    operation,
+                    link_context.clone(),
+                    pin.new_signature,
+                    diff,
+                    true,
+                )
+                .await
+            })
+            .collect(),
+    )
     .await
 }
 
 /// Realizes `pins` with `verified`, the changes [`verify_resolved_link_pins`] verified, in the
-/// working tree. Where the provider holds its state, serves each link at its new pin instead
-/// ([`serve_resolved_link_pin`]).
+/// working tree. Takes the mounts in order, at most [`MAX_CONCURRENT_LINK_TASKS`] at once, and none
+/// after the first it reaches in that order whose realize failed, and returns that failure once the
+/// realize of every mount taken has run to its end ([`try_join_links`]). Where the provider holds
+/// its state, serves each link at its new pin instead ([`serve_resolved_link_pin`]).
+#[lore_macro::test_pub]
 pub(crate) async fn apply_verified_link_pins(
     operation: &Arc<InstanceOperationImpl>,
     repository: Arc<RepositoryContext>,
@@ -3695,10 +4090,11 @@ pub(crate) async fn apply_verified_link_pins(
         }
         return Ok(());
     }
-    futures::future::try_join_all(
+    try_join_links(
         verified
             .into_iter()
-            .map(|changes| apply_link_pin_changes(operation, repository.clone(), changes)),
+            .map(|changes| apply_link_pin_changes(operation, repository.clone(), changes))
+            .collect(),
     )
     .await?;
     Ok(())
@@ -5689,8 +6085,10 @@ pub async fn link_has_content_divergence(
     current_branch: BranchId,
     current_revision: Hash,
 ) -> bool {
+    // Diff over the full tree. A view-scoped diff finds no divergence where every incoming change
+    // is out of view.
     let diff = Box::pin(crate::branch::diff3_collect(
-        link_context.clone(),
+        link_context.to_full_tree_context(),
         source_branch,
         source_revision,
         current_branch,
