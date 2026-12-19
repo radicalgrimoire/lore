@@ -10,14 +10,17 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::task::Poll;
 use std::time::Duration;
 
+use bytes::Bytes;
 use lore_base::error::AddressNotFound;
 use lore_base::error::BranchNotFound;
 use lore_base::lore_spawn;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::test_util::TempDir;
 use lore_base::types::BranchId;
+use lore_base::types::Context;
 use lore_base::types::Hash;
 use lore_revision::branch;
 use lore_revision::filter::Filter;
@@ -27,6 +30,8 @@ use lore_revision::fs::filesystem_provider::InstanceOperationImpl;
 use lore_revision::fs::filesystem_provider::test_util::PathCall;
 use lore_revision::fs::filesystem_provider::test_util::PathHook;
 use lore_revision::fs::os::OsFilesystem;
+use lore_revision::instance::InstanceId;
+use lore_revision::instance::instance_key;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::node::BLOCK_NODE_COUNT;
 use lore_revision::node::Node;
@@ -34,7 +39,8 @@ use lore_revision::node::NodeBlock;
 use lore_revision::node::NodeFlags;
 use lore_revision::node::ROOT_NODE;
 use lore_revision::repository::RepositoryContext;
-use lore_revision::repository::RepositoryMetadata;
+use lore_revision::repository::SALT_LORE;
+use lore_revision::repository::SharedStoreToUseConfig;
 use lore_revision::repository::clone::*;
 use lore_revision::repository::prefetch::StopWhen;
 use lore_revision::stage::stage_single_node;
@@ -42,10 +48,13 @@ use lore_revision::state::State;
 use lore_revision::test_util::DiscoveryStep;
 use lore_revision::test_util::step_discovery;
 use lore_revision::util::path::RelativePath;
+use lore_storage::KeyType;
 use lore_storage::StoreError;
+use lore_storage::WriteOptions;
 use lore_storage::hash::hash_string;
 use lore_storage::test_util::HookedStore;
 use lore_storage::test_util::StoreCall;
+use lore_storage::test_util::answered;
 use lore_storage::test_util::fail_packfile_syncs;
 use lore_storage::test_util::packfile_sync_failures_left;
 use zerocopy::FromZeros;
@@ -56,6 +65,10 @@ use crate::fs::filesystem_provider::setup_test_execution;
 use crate::fs::filesystem_provider::test_execution_with;
 use crate::helper::RepositoryContextCreationArgsExt;
 use crate::helper::default_repository_creation_args;
+use crate::immutable::serving::Serving;
+use crate::immutable::serving::ServingStorage;
+use crate::immutable::serving::serving_remote;
+use crate::instance::registry_tests::store_registration_key;
 use crate::repository::flush_tests::context_with_unflushed_writes;
 use crate::repository::flush_tests::disk_stores;
 use crate::repository::flush_tests::load_from_disk;
@@ -64,6 +77,7 @@ use crate::repository::test_helpers::file_node;
 use crate::repository::test_helpers::stored_as_list;
 use crate::repository::test_helpers::working_tree_repository;
 use crate::repository::test_helpers::working_tree_repository_filtered;
+use crate::repository::test_helpers::working_tree_repository_over;
 
 async fn create_operation() -> (TempDir, Arc<InstanceOperationImpl>) {
     let temp = TempDir::new("lore-clone-temp-path-");
@@ -1681,6 +1695,241 @@ async fn a_clone_leaves_a_name_another_branch_holds() {
         .await;
 }
 
+/// An execution whose global arguments are `args`, for a call already cancelled.
+pub(crate) fn cancelled_execution(
+    args: LoreGlobalArgs,
+) -> Arc<lore_revision::interface::ExecutionContext> {
+    let cancellation = lore_revision::runtime::Cancellation::new();
+    cancellation.cancel();
+    Arc::new(
+        lore_revision::interface::ExecutionContext::new_client_with_user_id(
+            args,
+            lore_revision::relay::EventDispatcher::no_dispatch(),
+            "test-user".to_string(),
+        )
+        .with_cancellation(cancellation),
+    )
+}
+
+/// Where a cancel of the call stops the comparison with the file at the path, the write fails with
+/// `Cancelled`, with `force` too, and leaves the file as it is: the file holds content of the
+/// node's size that differs from it, and no store holds the node's content, so the comparison
+/// hashes the file.
+#[tokio::test]
+async fn a_write_whose_compare_is_cancelled_fails_as_cancelled_and_keeps_the_file() {
+    LORE_CONTEXT
+        .scope(
+            cancelled_execution(LoreGlobalArgs {
+                force: 1,
+                ..LoreGlobalArgs::default()
+            }),
+            async {
+                let temp = TempDir::new("clone-cancelled-compare-");
+                let held: Vec<u8> = (0..256 * 1024u32).map(|index| index as u8).collect();
+                std::fs::write(temp.path().join("held.bin"), &held).expect("write the held file");
+                let mut node_content = held.clone();
+                node_content[0] ^= 0xff;
+                let repository = working_tree_repository(temp.path()).await;
+                apply_clone_settings(&repository, &CloneOptions::default());
+                let writes = Arc::new(FileWriteContext {
+                    operation: repository
+                        .file_system()
+                        .begin_operation()
+                        .await
+                        .expect("Starting test operation"),
+                    options: Arc::default(),
+                    stats: Arc::default(),
+                });
+                let permit = Arc::new(tokio::sync::Semaphore::new(1))
+                    .acquire_owned()
+                    .await
+                    .expect("a write permit");
+
+                let written = clone_file(
+                    writes,
+                    repository,
+                    file_node(&node_content),
+                    relative_path("held.bin"),
+                    permit,
+                )
+                .await;
+
+                assert!(
+                    written.as_ref().is_err_and(CloneError::is_cancelled),
+                    "{written:?}"
+                );
+                assert_eq!(
+                    std::fs::read(temp.path().join("held.bin")).expect("read the held file"),
+                    held
+                );
+            },
+        )
+        .await;
+}
+
+/// A write of a file taken from the channel that fails with `Cancelled`, as a cancel of the call
+/// stops it between the fragments of its content, stops the files taken: a file sent once that
+/// write has ended is not written, and the cancel is answered.
+#[tokio::test]
+async fn a_write_that_fails_as_cancelled_stops_the_files_taken_from_the_channel() {
+    LORE_CONTEXT
+        .scope(cancelled_execution(LoreGlobalArgs::default()), async {
+            let temp = TempDir::new("clone-cancelled-write-stops-");
+            let repository = working_tree_repository(temp.path()).await;
+            apply_clone_settings(&repository, &CloneOptions::default());
+            let content: Vec<u8> = (0..1024u32).map(|index| index as u8).collect();
+            let first = stored_as_list(&repository, &content, 256).await;
+            let second = stored_as_list(&repository, &content[..512], 256).await;
+            let stats = Arc::new(CloneStats::default());
+            let ctx = CloneContext {
+                operation: repository
+                    .file_system()
+                    .begin_operation()
+                    .await
+                    .expect("Starting test operation"),
+                repository: repository.clone(),
+                state: State::new(),
+                options: Arc::default(),
+                stats: stats.clone(),
+                modified_times: Arc::default(),
+            };
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let consumer = lore_spawn!(clone_execute(rx, ctx));
+            tx.send(CloneWorkItem {
+                repository: repository.clone(),
+                node: first,
+                repository_path: relative_path("first.bin"),
+            })
+            .await
+            .expect("send the first file");
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while stats.complete.file_count.load(Ordering::Acquire) == 0
+                    || stats.file_inflight_count.load(Ordering::Acquire) > 0
+                {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the first file's write ends");
+            let _sent = tx
+                .send(CloneWorkItem {
+                    repository: repository.clone(),
+                    node: second,
+                    repository_path: relative_path("second.bin"),
+                })
+                .await;
+            drop(tx);
+
+            let result = consumer.await.expect("the consumer joins");
+
+            assert!(
+                result.as_ref().is_err_and(CloneError::is_cancelled),
+                "{result:?}"
+            );
+            assert_eq!(stats.complete.file_count.load(Ordering::Acquire), 1);
+            assert!(!temp.path().join("second.bin").exists());
+        })
+        .await;
+}
+
+/// A write that failed with `Cancelled` is kept as the failure without a warning, and answered as
+/// cancelled, where a write that failed otherwise is warned of.
+#[tokio::test]
+async fn a_write_that_failed_as_cancelled_is_kept_without_a_warning() {
+    let modified_times = lore_revision::state::RecordedModifiedTimes::default();
+    let mut failure = None;
+
+    let ((cancelled, failed), warnings) = crate::helper::warned(async {
+        (
+            record_write(
+                Ok(Err(CloneError::from(lore_base::error::Cancelled))),
+                &modified_times,
+                &mut failure,
+            ),
+            record_write(
+                Ok(Err(CloneError::internal("the write fails"))),
+                &modified_times,
+                &mut None,
+            ),
+        )
+    })
+    .await;
+
+    assert!(cancelled);
+    assert!(!failed);
+    assert!(failure.is_some_and(|err| err.is_cancelled()));
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+}
+
+/// Recording the cloned branch, where a cancel of the call ends the read of the branch's local
+/// latest, fails with `Cancelled` and records no latest for the branch: the local store cannot
+/// read the branch's metadata, so the read asks the remote, whose answer the cancel ends.
+#[tokio::test]
+async fn a_cancelled_read_of_the_local_latest_records_no_latest_of_the_cloned_branch() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let id = lore_revision::lore::RepositoryId::from(uuid::Uuid::now_v7());
+            let remote = lore_transport::Connection::detached_revision(
+                Vec::new(),
+                Ok(()),
+                id,
+                Arc::new(crate::refusal::RefusingRevision::answering(
+                    crate::refusal::BranchQueryAnswer::Cancelled,
+                )),
+            );
+            let (immutable, mutable) = lore_revision::repository::create_client_memory_stores()
+                .await
+                .expect("in-memory stores should be creatable");
+            let mutable: Arc<dyn lore_storage::MutableStore> = HookedStore::wrap(
+                mutable,
+                |call, _key, key_type| {
+                    if call == StoreCall::Load
+                        && key_type == lore_storage::store_types::KeyType::BranchMetadata
+                    {
+                        return Err(StoreError::internal(
+                            "the local store cannot read branch metadata",
+                        ));
+                    }
+                    Ok(())
+                },
+                None,
+            );
+            let repository = Arc::new(
+                RepositoryContext::new_with_state(
+                    None,
+                    immutable,
+                    mutable,
+                    id,
+                    lore_revision::instance::InstanceId::default(),
+                    lore_revision::repository::RemoteState::Connected(remote),
+                    Arc::default(),
+                    None,
+                )
+                .with_write_token(crate::helper::in_memory::token()),
+            );
+            let cloned = BranchId::from([2; 16]);
+
+            let stored = store_cloned_branch(
+                repository.clone(),
+                cloned,
+                "cloned".to_string(),
+                Hash::from([5; 32]),
+                Hash::from([3; 32]),
+            )
+            .await;
+
+            assert!(
+                stored.as_ref().is_err_and(CloneError::is_cancelled),
+                "{stored:?}"
+            );
+            assert_eq!(
+                branch::load_latest_local(repository, cloned).await.ok(),
+                None
+            );
+        })
+        .await;
+}
+
 /// Copies the directory `from` to `to`, files and directories alike.
 fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
     std::fs::create_dir_all(to).expect("make the copy");
@@ -2176,13 +2425,13 @@ async fn clone_failing_after_holding_back(
             let result = clone_into(
                 repository.clone(),
                 lore_transport::Connection::detached(Vec::new()),
-                RepositoryMetadata::default(),
+                BranchId::default(),
                 prefetched_branch,
                 root.path(),
                 None,
                 None,
                 None,
-                CloneOptions::default(),
+                Arc::new(CloneOptions::default()),
                 &mut repository_path_guard,
                 &mut dot_directory_guard,
             )
@@ -2264,6 +2513,288 @@ async fn a_clone_whose_state_load_fails_writes_what_it_held_back_before_returnin
     }
 }
 
+/// The options of cloning over a shared store.
+fn cloning_over_a_shared_store() -> CloneOptions {
+    CloneOptions {
+        shared_store_options: Some(SharedStoreToUseConfig {
+            use_shared_store: Some(true),
+            ..SharedStoreToUseConfig::default()
+        }),
+        ..CloneOptions::default()
+    }
+}
+
+/// Cloning over a shared store that fails once it has started to remove the store's lost instance
+/// registrations returns only once that removal has ended: the lost registration is gone. Cloning
+/// is refused a dependency set onto a provider holding its state before it awaits anything, so on
+/// one thread the removal first runs as cloning waits for it.
+#[tokio::test]
+async fn cloning_that_fails_returns_once_its_removal_of_lost_registrations_has_ended() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let root = TempDir::new("clone-fails-while-pruning-");
+            let repository = working_tree_repository_over(
+                root.path(),
+                Filter::default(),
+                Some(Arc::new(TestFilesystemProvider::holding_state())),
+            )
+            .await;
+            let lost = InstanceId::generate();
+            store_registration_key(
+                &repository.mutable_store,
+                repository.id,
+                lost,
+                Hash::hash_buffer(b"a registration blob the store doesn't hold"),
+            )
+            .await;
+            let mut repository_path_guard = RepositoryCloneGuard::new(root.path(), false);
+            let mut dot_directory_guard = RepositoryCloneGuard::new(root.path(), false);
+
+            let result = clone_into(
+                repository.clone(),
+                lore_transport::Connection::detached(Vec::new()),
+                BranchId::default(),
+                Ok(Some(branch::BranchStatus {
+                    latest: Hash::from_u64(0x5EED),
+                    metadata: Hash::from_u64(0x5EEE),
+                    ..branch::BranchStatus::default()
+                })),
+                root.path(),
+                None,
+                None,
+                None,
+                Arc::new(CloneOptions {
+                    root_files: vec!["a.txt".to_string()],
+                    ..cloning_over_a_shared_store()
+                }),
+                &mut repository_path_guard,
+                &mut dot_directory_guard,
+            )
+            .await;
+
+            assert!(
+                result.as_ref().is_err_and(CloneError::is_invalid_arguments),
+                "cloning is refused, {result:?}"
+            );
+            let (key, key_type) = instance_key(SALT_LORE, lost);
+            let registration = repository
+                .mutable_store
+                .clone()
+                .load(repository.id, key, key_type)
+                .await
+                .unwrap_or_default();
+            assert!(
+                registration.is_zero(),
+                "the removal of lost registrations ran to its end before cloning returned"
+            );
+        })
+        .await;
+}
+
+/// Runs cloning of `revision` into a new instance, where the branch's metadata is a blob of the
+/// instance that is not metadata, from a remote that serves what `source` stores and holds the
+/// first get of the revision's state until this function sees that get asked. Returns the outcome
+/// of cloning and the remote.
+async fn clone_with_invalid_metadata(
+    source: &Arc<RepositoryContext>,
+    revision: Hash,
+) -> (Result<(), CloneError>, Arc<ServingStorage>) {
+    let released = Arc::new(tokio::sync::Notify::new());
+    let remote = serving_remote(source, Serving::holding(revision, released.clone()));
+    let root = TempDir::new("clone-metadata-fails-");
+    let repository = working_tree_repository(root.path()).await;
+    let not_metadata = lore_revision::immutable::write(
+        repository.clone(),
+        Context::default(),
+        Bytes::from_static(b"not the metadata of a branch"),
+        WriteOptions::default().no_remote_write(),
+    )
+    .await
+    .expect("the blob is stored")
+    .hash;
+    let mut repository_path_guard = RepositoryCloneGuard::new(root.path(), false);
+    let mut dot_directory_guard = RepositoryCloneGuard::new(root.path(), false);
+    let mut cloning = Box::pin(clone_into(
+        repository,
+        lore_transport::Connection::detached(vec![remote.clone()]),
+        BranchId::default(),
+        Ok(Some(branch::BranchStatus {
+            latest: revision,
+            metadata: not_metadata,
+            ..branch::BranchStatus::default()
+        })),
+        root.path(),
+        None,
+        None,
+        None,
+        Arc::new(CloneOptions::default()),
+        &mut repository_path_guard,
+        &mut dot_directory_guard,
+    ));
+    let state_asked = || remote.asked().iter().any(|asked| asked.hash == revision);
+
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Poll::Ready(result) = futures::poll!(cloning.as_mut()) {
+                return result;
+            }
+            if state_asked() {
+                released.notify_one();
+                return cloning.as_mut().await;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cloning returns");
+    (result, remote)
+}
+
+/// Cloning whose load of the branch's metadata fails while its load of the revision's state waits
+/// for the remote returns only once the state's load has ended: the remote has served the state's
+/// get by the time cloning returns.
+#[tokio::test]
+async fn cloning_whose_metadata_load_fails_returns_once_its_state_load_has_ended() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let source_root = TempDir::new("clone-metadata-fails-source-");
+            let source = working_tree_repository(source_root.path()).await;
+            let state = State::new();
+            state
+                .node_add(
+                    source.clone(),
+                    ROOT_NODE,
+                    file_node(b"cloned"),
+                    "cloned.txt",
+                )
+                .await
+                .expect("the file is added");
+            let revision = state
+                .serialize(
+                    source.clone(),
+                    source.try_write_token().expect("a write token"),
+                )
+                .await
+                .expect("the revision's state is stored");
+
+            let (result, remote) = clone_with_invalid_metadata(&source, revision).await;
+
+            assert!(
+                result.as_ref().is_err_and(CloneError::is_internal),
+                "cloning fails at the metadata, which isn't metadata, {result:?}"
+            );
+            let state_get = remote
+                .asked()
+                .into_iter()
+                .find(|asked| asked.hash == revision);
+            assert!(
+                state_get.is_some_and(|address| remote.bytes_of(address) > 0),
+                "the state's load ran to its end before cloning returned"
+            );
+        })
+        .await;
+}
+
+/// Cloning whose loads of the revision's state and of the branch's metadata both fail reports the
+/// state's failure, though the metadata's load failed first: the remote holds no state.
+#[tokio::test]
+async fn cloning_whose_state_and_metadata_loads_fail_reports_the_state_load_failure() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let source_root = TempDir::new("clone-state-and-metadata-fail-source-");
+            let source = working_tree_repository(source_root.path()).await;
+
+            let (result, _) = clone_with_invalid_metadata(&source, Hash::from_u64(0x5EED)).await;
+
+            assert!(
+                result.as_ref().is_err_and(CloneError::is_not_found),
+                "cloning reports the state's failure, {result:?}"
+            );
+        })
+        .await;
+}
+
+/// Cloning over a shared store whose file operation fails to start returns only once its removal
+/// of the store's lost instance registrations has ended. The removal is held once it has removed
+/// the lost registration until cloning has flushed the instance's stores, and has flushed them in
+/// its turn by the time cloning returns.
+#[tokio::test]
+async fn cloning_that_fails_to_start_returns_once_its_removal_of_lost_registrations_has_ended() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let root = TempDir::new("clone-fails-to-start-while-pruning-");
+            let armed = Arc::new(AtomicBool::new(false));
+            let flushes = Arc::new(AtomicUsize::new(0));
+            let flushed = Arc::new(tokio::sync::Notify::new());
+            let (immutable, mutable) = lore_revision::repository::create_client_memory_stores()
+                .await
+                .expect("in-memory stores should be creatable");
+            let holding = (armed.clone(), flushed.clone());
+            let counting = (armed.clone(), flushes.clone(), flushed.clone());
+            let mutable: Arc<dyn lore_storage::MutableStore> = HookedStore::wrap_flushing(
+                mutable,
+                |_, _, _| Ok(()),
+                answered(move |_, _, call, _, key_type| {
+                    let (armed, flushed) = holding.clone();
+                    async move {
+                        if armed.load(Ordering::Acquire)
+                            && call == StoreCall::CompareAndSwap
+                            && key_type == KeyType::Instance
+                        {
+                            flushed.notified().await;
+                        }
+                        Ok(())
+                    }
+                }),
+                move || {
+                    let (armed, flushes, flushed) = &counting;
+                    if armed.load(Ordering::Acquire) {
+                        flushes.fetch_add(1, Ordering::AcqRel);
+                        flushed.notify_one();
+                    }
+                },
+            );
+            let repository = Arc::new(
+                RepositoryContext::new(
+                    default_repository_creation_args(immutable, mutable)
+                        .with_path(root.path())
+                        .with_filesystem_provider(
+                            Arc::new(TestFilesystemProvider::failing_begin()),
+                        ),
+                )
+                .with_write_token(
+                    lore_revision::repository::RepositoryWriteToken::acquire(root.path()).await,
+                ),
+            );
+            store_registration_key(
+                &repository.mutable_store,
+                repository.id,
+                InstanceId::generate(),
+                Hash::hash_buffer(b"a registration blob the store doesn't hold"),
+            )
+            .await;
+
+            let (result, _, _) = clone_with_failing_start(
+                &repository,
+                root.path(),
+                cloning_over_a_shared_store(),
+                || armed.store(true, Ordering::Release),
+            )
+            .await;
+            let flushed_on_return = flushes.load(Ordering::Acquire);
+
+            assert!(
+                result.as_ref().is_err_and(CloneError::is_internal),
+                "cloning returns the error of its file operation's start, {result:?}"
+            );
+            assert_eq!(
+                flushed_on_return, 2,
+                "cloning flushed, and then the removal it waited for flushed"
+            );
+        })
+        .await;
+}
+
 /// What [`clone_failing_to_start`] observes.
 struct FailedStart {
     /// The clone's outcome.
@@ -2282,16 +2813,18 @@ fn failing_start_branch() -> BranchId {
     BranchId::from([2; 16])
 }
 
-/// Runs a clone, from the point it has opened its instance `repository` at `root`, of a branch
-/// whose metadata, with the name `cloned`, and revision are in the instance's stores, where the
-/// clone's file operation fails to start. `before_clone` runs once the branch is written and before
-/// the clone starts. Returns the clone's outcome and the branch's metadata and revision as written.
+/// Runs cloning with `options`, from the point it has opened its instance `repository` at `root`,
+/// of a branch whose metadata, with the name `cloned`, and revision are in the instance's stores,
+/// where the file operation of cloning fails to start. `before_clone` runs once the branch is
+/// written and before cloning starts. Returns the outcome of cloning and the branch's metadata and
+/// revision as written.
 ///
-/// Nothing the clone awaits before its file operation fails yields on in-memory stores, so on a
-/// test running on one thread the task that records the branch runs only once the clone awaits it.
+/// Nothing cloning awaits before its file operation fails yields on in-memory stores, so on a test
+/// running on one thread the task that records the branch runs only once cloning awaits it.
 async fn clone_with_failing_start(
     repository: &Arc<RepositoryContext>,
     root: &Path,
+    options: CloneOptions,
     before_clone: impl FnOnce(),
 ) -> (Result<(), CloneError>, Hash, Hash) {
     let mut metadata = lore_revision::metadata::Metadata::new();
@@ -2329,10 +2862,7 @@ async fn clone_with_failing_start(
     let result = clone_into(
         repository.clone(),
         lore_transport::Connection::detached(Vec::new()),
-        RepositoryMetadata {
-            default_branch: failing_start_branch(),
-            ..RepositoryMetadata::default()
-        },
+        failing_start_branch(),
         Ok(Some(branch::BranchStatus {
             id: failing_start_branch(),
             latest: revision,
@@ -2343,7 +2873,7 @@ async fn clone_with_failing_start(
         None,
         None,
         None,
-        CloneOptions::default(),
+        Arc::new(options),
         &mut repository_path_guard,
         &mut dot_directory_guard,
     )
@@ -2403,7 +2933,7 @@ async fn clone_failing_to_start(store_fails: bool) -> FailedStart {
             );
 
             let (result, metadata, revision) =
-                clone_with_failing_start(&repository, root.path(), || {
+                clone_with_failing_start(&repository, root.path(), CloneOptions::default(), || {
                     failing.store(store_fails, Ordering::Release);
                 })
                 .await;
@@ -2471,7 +3001,8 @@ async fn a_clone_whose_file_operation_fails_to_start_writes_its_branch_to_disk()
             let id = repository.id;
 
             let (result, metadata, revision) =
-                clone_with_failing_start(&repository, root.path(), || {}).await;
+                clone_with_failing_start(&repository, root.path(), CloneOptions::default(), || {})
+                    .await;
             drop(repository);
 
             assert!(

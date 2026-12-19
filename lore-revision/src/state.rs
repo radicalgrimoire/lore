@@ -1188,7 +1188,7 @@ impl StateNodeChildrenIterator {
     }
 
     /// An iterator over `parent_node_id`'s children, with the parent's record, read with the
-    /// head the walk begins at and its change count (H10), for a caller that inspects the
+    /// head the walk begins at and its change count, for a caller that inspects the
     /// parent too; [`Self::new`] reads them the same way, keeping only the walk. A walk begun
     /// at the head of a record read earlier, its count read fresh, would miss what was prepended
     /// between. `parent_node_id` names a directory: there is no empty walk for an invalid id, as
@@ -1404,7 +1404,7 @@ pub struct State {
     /// How many times a sweep's scan or a pending drain freed a slot
     /// ([`Self::node_sweep_detached`], [`Self::node_free_pending`]): a chain mark, lookup index
     /// entry or absence proof records it when taken, and answers stale once it moved, as a freed
-    /// slot may have been taken again since (C15).
+    /// slot may have been taken again since (the contract's Sweeps).
     reclaims: AtomicU32,
     /// How many children a hierarchy walk left out as moved since it collected them
     /// ([`Self::walk_moves`])
@@ -1544,6 +1544,25 @@ pub(crate) enum LinkPinAgreement {
 }
 
 impl LinkReference {
+    /// The row registering the link of `repository` at `local_node`, pinned at `signature` on the
+    /// stored `branch` with `flags` ([`LinkFlags`]).
+    pub fn new(
+        repository: RepositoryId,
+        branch: BranchId,
+        signature: Hash,
+        local_node: NodeID,
+        flags: u32,
+    ) -> Self {
+        Self {
+            repository,
+            branch,
+            signature,
+            local_node,
+            flags,
+            unused: 0,
+        }
+    }
+
     pub fn resolve_branch(&self, parent_branch: BranchId) -> BranchId {
         if self.branch.is_zero() {
             parent_branch
@@ -1913,7 +1932,7 @@ struct StateRuntime {
     rehash_node_names: bool,
     /// The node blocks a sweep scans, a bit per block index: every block loaded or registered
     /// since the last sweep, every block noted and not in memory then, and every block registered
-    /// then, which may flag itself again before a save releases it (C15).
+    /// then, which may flag itself again before a save releases it.
     unswept: Vec<u64>,
 }
 
@@ -2095,9 +2114,9 @@ impl ChainMark {
     /// Whether the directory's count stands where the mark and the holder's own prepends
     /// ([`Self::count_own_prepend`]) put it, with no sweep of `state`, the mark's State, freeing a
     /// slot since: every child ahead of the mark's head is then one the holder prepended, since
-    /// every other change linking a child into a chain a listing reaches is counted (C5). The mark
-    /// holds its block, so the block stays the one `state` holds at its index, and the count read
-    /// is the directory's. Two Acquire loads, no lock.
+    /// every other change linking a child into a chain a listing reaches is counted (the contract's
+    /// Counts and logs). The mark holds its block, so the block stays the one `state` holds at its
+    /// index, and the count read is the directory's. Two Acquire loads, no lock.
     pub fn unchanged(&self, state: &State) -> bool {
         self.reclaims == state.reclaims()
             && self.block.chain_changes(Node::index(self.parent)) == self.changes
@@ -2305,7 +2324,7 @@ impl State {
     /// A C API delete checks a subtree for a tracked node below an added directory only while it
     /// is set, and then walks every directory of it. Neither rests on the staged marks of the
     /// directories above an added node, which a climb that failed or was dropped leaves incomplete
-    /// (C12): unset, no subtree can hold one whatever those marks.
+    /// (the contract's Cancellation): unset, no subtree can hold one whatever those marks.
     pub fn may_hold_tracked_below_added(&self) -> bool {
         self.tracked_below_added.load(Ordering::Relaxed)
     }
@@ -2959,7 +2978,7 @@ impl State {
 
     /// Threads each block of `block_dirty` that freed a slot while full, which no grab reaches
     /// until then, onto the tree's unused chain right behind its head, under the unused permit,
-    /// so no retire or push moves the head meanwhile, and none is written over (H4).
+    /// so no retire or push moves the head meanwhile, and none is written over.
     ///
     /// The head never moves for it: grabs take only the head's slots, so a block behind the head
     /// never fills, and a full head never ends up behind another block, where no grab retires it
@@ -2979,7 +2998,7 @@ impl State {
     /// that block, once a discard or a slot's release freed one and a save threaded it behind the
     /// new head: the block, full on the chain, frees a slot later and is threaded again. The
     /// grab's head read has to span a retire, a free and a save; no save runs beside writers
-    /// (the Serialize tier is exclusive), so it is latent, as H4 is. Closing it would take every
+    /// (Persistence), so it is latent, as an edit lost to a save is. Closing it would take every
     /// grab re-checking, under its block's lock, that the block is still the head, a cost on the
     /// grab's fast path a latent race does not justify.
     ///
@@ -3228,7 +3247,7 @@ impl State {
     /// `serialize` returns the previous signature having written none of the edits.
     ///
     /// A block an edit marked since the save took its image stays dirty: that edit found it
-    /// dirty already and registered nothing, so only this keeps it in a save (H4). The dirty
+    /// dirty already and registered nothing, so only this keeps it in a save. The dirty
     /// flag is then the membership test, so the registrations are filtered on it: a block
     /// still dirty was either registered while this call ran or edited since its image, and
     /// either way it still needs writing. The State, its flag cleared when its data was
@@ -4476,7 +4495,7 @@ impl State {
     }
 
     /// Whether this tree holds a live node of `node_type` at `id`: one in use and not `Discarded`.
-    pub(crate) async fn holds_node(
+    pub async fn holds_node(
         &self,
         repository: &Arc<RepositoryContext>,
         id: NodeID,
@@ -5019,9 +5038,10 @@ impl State {
 
     /// Registers `block`, which turned dirty, for the next save, and marks the State dirty with
     /// it: a save of a State not dirty writes nothing, so a block registered under a clean State
-    /// would go into no save (C14). A block registered already, as its registered bit says, is
-    /// not registered twice, and takes no runtime lock. Only the State's own code registers a node
-    /// block: every writer outside it goes through the node operations, which do.
+    /// would go into no save (the contract's Persistence). A block registered already, as its
+    /// registered bit says, is not registered twice, and takes no runtime lock. Only the State's
+    /// own code registers a node block: every writer outside it goes through the node operations,
+    /// which do.
     pub(in crate::state) fn block_modified(&self, block: Arc<NodeBlock>, index: usize) {
         if block.claim_registration() {
             lore_trace!("Node block {index} marked dirty");
@@ -5318,10 +5338,10 @@ impl State {
     /// directory's count moved by [`REATTACH_CHANGES`], read at the walk's end, so a
     /// reattach during the walk counts: since the mark, for a walk stopping at the
     /// mark's head, as a reattach puts a node at the head, the mark's head among
-    /// them, in front of children prepended since (H9); since the walk's start, for
-    /// a walk covering the whole chain, where only a restart can pass over a node. A
+    /// them, in front of children prepended since; since the walk's start, for a
+    /// walk covering the whole chain, where only a restart can pass over a node. A
     /// mark of another State's directory is stale, as is one of a node no longer a
-    /// directory, and one taken before a sweep freed a slot (C15).
+    /// directory, and one taken before a sweep freed a slot (the contract's Sweeps).
     pub async fn find_subnode_added_since(
         &self,
         repository: Arc<RepositoryContext>,
@@ -7419,6 +7439,68 @@ impl State {
             Ok(())
         })
         .await
+    }
+
+    /// Registers each of `rows`, replacing the row of its repository and local node where the
+    /// registry holds one, in one edit under one hold of the lock, the rows `rows` adds appended in
+    /// order. A batch that would take the registry past [`MAX_LINK_COUNT`] links is refused as
+    /// [`Oversized`], registering none. Every repository of `rows` is noted for the next save to
+    /// check its rows agree ([`Self::check_link_rows_agree`]).
+    ///
+    /// One edit for the batch: [`Self::link_add`] per row reads every row of the registry for each.
+    pub async fn link_register(
+        &self,
+        repository: Arc<RepositoryContext>,
+        rows: &[LinkReference],
+    ) -> Result<(), StateError> {
+        let loaded = match self.unedited_link_list(repository) {
+            Some(read) => read.await?,
+            None => Vec::new(),
+        };
+        let mut keys: Vec<(RepositoryId, NodeID, usize)> = rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| (row.repository, row.local_node, index))
+            .collect();
+        keys.sort_unstable();
+        let mut replaced = vec![false; rows.len()];
+
+        let mut runtime = self.runtime_write();
+        let runtime = &mut *runtime;
+        let link_list = runtime.link_list.get_or_insert(loaded);
+        let mut replacements = Vec::new();
+        for (at, link) in link_list.iter().enumerate() {
+            if let Ok(found) = keys.binary_search_by(|&(repository, local_node, _)| {
+                (repository, local_node).cmp(&(link.repository, link.local_node))
+            }) {
+                let index = keys[found].2;
+                replacements.push((at, index));
+                replaced[index] = true;
+            }
+        }
+        let added = replaced.iter().filter(|replaced| !**replaced).count();
+        if link_list.len() + added > MAX_LINK_COUNT {
+            return Err(StateError::from(Oversized {
+                context: format!("link count limit reached: {MAX_LINK_COUNT}"),
+            }));
+        }
+        for (at, index) in replacements {
+            link_list[at] = rows[index];
+        }
+        link_list.extend(
+            rows.iter()
+                .zip(&replaced)
+                .filter(|(_, replaced)| !**replaced)
+                .map(|(row, _)| *row),
+        );
+        for (index, &(linked, ..)) in keys.iter().enumerate() {
+            if (index == 0 || keys[index - 1].0 != linked)
+                && !runtime.link_touched.contains(&linked)
+            {
+                runtime.link_touched.push(linked);
+            }
+        }
+        Ok(())
     }
 
     pub async fn link_update(
@@ -12307,13 +12389,15 @@ impl RecordedModifiedTimes {
 /// Name of the file stamped to read the working copy's own clock.
 const MODIFIED_TIME_PROBE: &str = "mtime-probe";
 
-/// The time after which [`wait_until_settled`] starts no further probe of the filesystem's clock.
+/// The time after which [`wait_until_settled`] gives up, once a probe of the filesystem's clock
+/// has returned.
 ///
 /// A filesystem whose stamps do not advance — one keeping a clock coarser than the tick the
 /// wait assumes, one handing out a single time for the whole run, or one failing every probe —
 /// would otherwise hold the operation open indefinitely. Giving up leaves the recorded times
 /// unable to tell a following write apart, the same position a working copy that cannot be
 /// stamped at all is in.
+#[lore_macro::test_pub]
 const MODIFIED_TIME_SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// The path of the file stamped to read the working copy's clock, `None` when the working copy
@@ -12422,9 +12506,10 @@ pub(crate) async fn time_before_next_write(dir: Option<&std::path::Path>) -> u64
 /// A file carrying the stamp the filesystem is still handing out can be written again without
 /// that stamp changing, so a time recorded for it cannot tell the two states apart. Holding
 /// the operation open until the filesystem has moved past every time it recorded leaves all
-/// of them able to, at the cost of at most the tick the filesystem is currently in — and no
-/// probe starts after [`MODIFIED_TIME_SETTLE_LIMIT`], so the wait ends at most one probe past it.
-/// The probe in flight at the limit is awaited: the IO driver carries out a dropped write, which
+/// of them able to, at the cost of at most the tick the filesystem is currently in — and the
+/// wait probes until a probe returns after [`MODIFIED_TIME_SETTLE_LIMIT`] has passed
+/// ([`poll_until_settled`]), so it watches the clock for the whole limit and no longer. The
+/// probe in flight at the limit is awaited: the IO driver carries out a dropped write, which
 /// could land after the probe is removed.
 ///
 /// A probe that failed says nothing about the clock — least of all that it has moved on — so
@@ -12437,26 +12522,45 @@ pub(crate) async fn time_before_next_write(dir: Option<&std::path::Path>) -> u64
 /// Answers whether the filesystem stamped later than `mtime_max`, `false` where the limit ended
 /// the wait first.
 pub async fn wait_until_settled(dir: &std::path::Path, mtime_max: u64) -> bool {
-    const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
     let path = dir.join(MODIFIED_TIME_PROBE);
     let deadline = tokio::time::Instant::now() + MODIFIED_TIME_SETTLE_LIMIT;
-    let settled = loop {
-        if tokio::time::Instant::now() >= deadline {
-            break false;
-        }
-        if stamp_probe(&path)
-            .await
-            .is_some_and(|stamp| stamp > mtime_max)
-        {
-            break true;
-        }
-        if deadline.saturating_duration_since(tokio::time::Instant::now()) <= POLL_INTERVAL {
-            break false;
-        }
-        tokio::time::sleep(POLL_INTERVAL).await;
-    };
+    let settled = poll_until_settled(deadline, mtime_max, || stamp_probe(&path)).await;
     let _ = lore_io::IoDriver::global().remove_file(&path).await;
     settled
+}
+
+/// Calls `probe` every millisecond until it answers a stamp later than `mtime_max`, or until a
+/// probe has returned after `deadline`: `false` where that probe was not later either. Every
+/// call probes at least once, and a probe that answers `None` is asked again.
+///
+/// Not an `async fn`, whose future would hold a copy of each argument beside its capture.
+#[lore_macro::test_pub]
+pub(crate) fn poll_until_settled<P, F>(
+    deadline: tokio::time::Instant,
+    mtime_max: u64,
+    mut probe: P,
+) -> impl std::future::Future<Output = bool>
+where
+    P: FnMut() -> F,
+    F: std::future::Future<Output = Option<u64>>,
+{
+    const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
+    async move {
+        loop {
+            if probe().await.is_some_and(|stamp| stamp > mtime_max) {
+                return true;
+            }
+            // Scoped, so `now` is not held across the sleep, which would grow the wait's future.
+            let next_poll = {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                tokio::time::sleep_until((now + POLL_INTERVAL).min(deadline))
+            };
+            next_poll.await;
+        }
+    }
 }
 
 /// The key a file's modification time is stored under in the mutable store.
@@ -13080,8 +13184,8 @@ pub fn collect_new_fragments(
 /// The addresses of the fragments `state_to` holds that `state_from` does not, that
 /// `collection` keeps, sorted and deduplicated.
 ///
-/// `tracker` counts the store lookups of the collection's walks, and the reads of metadata blobs
-/// named by changed file metadata blocks.
+/// `tracker` counts the store lookups of the collection's walks, and the reads of the file metadata
+/// blobs [`collect_new_node_metadata_fragments`] collects.
 ///
 /// Fails as [`InvalidArguments`] where a directory `state_to` adds or changes against
 /// `state_from`, or the root, holds two children of one name hash ([`folded_pair`]).
@@ -13151,9 +13255,10 @@ pub async fn collect_fragments(
             tracker
                 .time_step(CollectStep::FromNodeBlocks, async move {
                     // Blocks are never fragmented, safe to not call collect_new_addresses
-                    let mut addresses = collect_node_blocks(repository, state).await?;
+                    let by_index = collect_node_blocks(repository, state).await?;
+                    let mut addresses = by_index.clone();
                     addresses.sort_unstable();
-                    Ok(addresses)
+                    Ok((by_index, addresses))
                 })
                 .await
         }
@@ -13167,9 +13272,10 @@ pub async fn collect_fragments(
             tracker
                 .time_step(CollectStep::ToNodeBlocks, async move {
                     // Blocks are never fragmented, safe to not call collect_new_addresses
-                    let mut addresses = collect_node_blocks(repository, state).await?;
+                    let by_index = collect_node_blocks(repository, state).await?;
+                    let mut addresses = by_index.clone();
                     addresses.sort_unstable();
-                    Ok(addresses)
+                    Ok((by_index, addresses))
                 })
                 .await
         }
@@ -13219,7 +13325,13 @@ pub async fn collect_fragments(
                 .time_step(
                     CollectStep::NewFiles,
                     collect_new_file_addresses(
-                        repository, state_from, state_to, collection, tracker, &lists,
+                        repository,
+                        state_from,
+                        state_to,
+                        collection,
+                        tracker,
+                        &lists,
+                        Arc::new(NewFileDirectories::default()),
                     ),
                 )
                 .await
@@ -13253,26 +13365,26 @@ pub async fn collect_fragments(
     // Get the diff of the node blocks addresses
     let from_block_address = from_block_address.await;
     let to_block_address = to_block_address.await;
-    let from_block_address = match from_block_address
+    let (from_block_by_index, from_block_address) = match from_block_address
         .internal("Task failure")
         .map_err(StateError::from)
         .flatten()
     {
-        Ok(address) => address,
+        Ok(addresses) => addresses,
         Err(err) => {
             failure = failure.or(Some(err));
-            vec![]
+            (vec![], vec![])
         }
     };
-    let to_block_address = match to_block_address
+    let (to_block_by_index, to_block_address) = match to_block_address
         .internal("Task failure")
         .map_err(StateError::from)
         .flatten()
     {
-        Ok(address) => address,
+        Ok(addresses) => addresses,
         Err(err) => {
             failure = failure.or(Some(err));
-            vec![]
+            (vec![], vec![])
         }
     };
     let from_len = from_block_address.len();
@@ -13417,24 +13529,30 @@ pub async fn collect_fragments(
                     continue;
                 }
 
-                let from_block_address = from_file_metadata_block_address.get(block_index).cloned();
-                if from_block_address != Some(*to_block_address) {
+                let blocks = BlockAddresses {
+                    file_metadata_from: from_file_metadata_block_address.get(block_index).copied(),
+                    file_metadata_to: *to_block_address,
+                    node_from: from_block_by_index.get(block_index).copied(),
+                    node_to: to_block_by_index.get(block_index).copied(),
+                };
+                let file_metadata_changed = blocks.file_metadata_changed();
+                if file_metadata_changed {
                     new_file_metadata_address.push(*to_block_address);
-
-                    // Check which metadata is new
+                }
+                if file_metadata_changed || blocks.node_from != blocks.node_to {
                     let repository = repository.clone();
+                    let state_from = state_from.clone();
                     let state_to = state_to.clone();
-                    let to_block_address = *to_block_address;
                     let tracker = tracker.clone();
                     let blob_tasks = blob_tasks.clone();
                     blob_tasks.add();
                     lore_spawn!(tasks, async move {
                         let addresses = collect_new_node_metadata_fragments(
                             repository,
+                            state_from,
                             state_to,
-                            from_block_address,
-                            to_block_address,
                             block_index,
+                            blocks,
                             tracker,
                         )
                         .await;
@@ -13630,11 +13748,17 @@ pub async fn collect_fragments(
 
 /// The addresses `collection` keeps of the file content `state_to` holds and `state_from` does not
 /// hold at the same path, and of the fragments their lists name, the walk
-/// ([`collect_streamed_addresses`]) taking each directory's addresses as the tree diff sends them
-/// ([`collect_new_file_fragments`]), and a failure of the diff ahead of the addresses sent before
-/// it.
+/// ([`collect_streamed_addresses`]) taking the addresses as the tree diff sends them
+/// ([`collect_new_file_fragments`]) from the directories `directories` holds, and a failure of the
+/// diff ahead of the addresses sent before it.
+///
+/// Holds at most [`NEW_FILE_FEED`] messages of at most [`NEW_FILE_BATCH`] addresses sent and not
+/// yet taken, beside one message the walk takes from and one being filled by each of the
+/// [`NEW_FILE_WALKERS`] walkers of the tree diff, which wait for room in the feed, so that the tree
+/// diff reads ahead of the walk by a bounded number of addresses.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments and of the walks it joins.
+#[lore_macro::test_pub]
 fn collect_new_file_addresses(
     repository: Arc<RepositoryContext>,
     state_from: Arc<State>,
@@ -13642,19 +13766,19 @@ fn collect_new_file_addresses(
     collection: Collection,
     tracker: Arc<StoreRequestTracker>,
     lists: &ListsSeen,
+    directories: Arc<NewFileDirectories>,
 ) -> impl Future<Output = Result<Vec<Address>, StateError>> {
-    let (addresses, sent) = tokio::sync::mpsc::unbounded_channel();
+    let (addresses, sent) = tokio::sync::mpsc::channel(NEW_FILE_FEED);
     let (failures, failed) = tokio::sync::mpsc::unbounded_channel();
     let traversed = collect_new_file_fragments(
         repository.clone(),
         state_from,
         state_to,
-        ROOT_NODE,
-        ROOT_NODE,
         NewFileContents {
             addresses,
             failures,
         },
+        directories,
     );
     let collected = collect_streamed_addresses(
         repository,
@@ -13669,22 +13793,42 @@ fn collect_new_file_addresses(
     )
 }
 
+/// How many messages of new file addresses the tree diff of a [`collect_new_file_addresses`]
+/// holds sent and not yet taken by the walk of their fragments. A walker of the tree diff with a
+/// message to send while the feed is full waits for room.
+#[lore_macro::test_pub]
+const NEW_FILE_FEED: usize = 64;
+
+/// How many addresses one message of the tree diff of a [`collect_new_file_addresses`] holds at
+/// most: a directory of more new files sends them in several messages.
+#[lore_macro::test_pub]
+const NEW_FILE_BATCH: usize = 256;
+
+/// How many directories the tree diff of a [`collect_new_file_addresses`] walks at once, each by a
+/// walker task of its own, which holds the children of one directory read at a time. A directory
+/// found waits in [`NewFileDirectories`] for a walker before its children are read.
+#[lore_macro::test_pub]
+const NEW_FILE_WALKERS: usize = 64;
+
 /// Where the walk of the new files of a tree diff ([`collect_new_file_fragments`]) sends what it
-/// finds: the addresses of each directory's new file content, and each failure, on a channel of
-/// its own so that the collection takes it ahead of the addresses sent before it
-/// ([`new_file_contents`]).
+/// finds: the addresses of the new file content, at most [`NEW_FILE_BATCH`] to a message, and each
+/// failure, on a channel of its own so that the collection takes it ahead of the addresses sent
+/// before it ([`new_file_contents`]).
+#[lore_macro::test_pub]
 #[derive(Clone)]
 struct NewFileContents {
-    addresses: tokio::sync::mpsc::UnboundedSender<Vec<Address>>,
+    addresses: tokio::sync::mpsc::Sender<Vec<Address>>,
     failures: tokio::sync::mpsc::UnboundedSender<StateError>,
 }
 
 /// The addresses `addresses` receives, one at a time, and each failure `failures` receives, ahead
 /// of the addresses not yet yielded, for the collection of the walk of the new files of a tree diff
-/// ([`NewFileContents`]). Ends once both channels are closed.
+/// ([`NewFileContents`]). Ends once both channels are closed. The first check for a queued failure
+/// is a `try_recv`, which takes a failure ahead of the rest of a message partly yielded, where a
+/// poll under the task's cooperative budget could report nothing and miss it.
 #[lore_macro::test_pub]
 fn new_file_contents(
-    mut addresses: tokio::sync::mpsc::UnboundedReceiver<Vec<Address>>,
+    mut addresses: tokio::sync::mpsc::Receiver<Vec<Address>>,
     mut failures: tokio::sync::mpsc::UnboundedReceiver<StateError>,
 ) -> impl futures::Stream<Item = Result<Address, StateError>> + Unpin {
     let mut directory = Vec::new().into_iter();
@@ -13712,35 +13856,117 @@ fn new_file_contents(
     })
 }
 
-/// Sends to `contents` the addresses of the file content under `node_to` in `state_to` that
-/// `node_from` in `state_from` does not hold at the same path, unwalked, those of each directory
-/// in one message, sorted and deduplicated, as the directory is read, and each failure as a
-/// directory records it ([`new_file_level`]). Stops once `contents` is closed.
+/// The directories the tree diff of a [`collect_new_file_addresses`] has found new or changed and
+/// not yet read, each as the node of the earlier revision and of the later one at its path, and
+/// how many directories its walkers are walking. A directory waits here, holding no child list,
+/// until one of the [`NEW_FILE_WALKERS`] walkers takes it. The list holds one pair of node ids for
+/// each new or changed directory found and not yet read, so it grows with the changed directories
+/// of the push, not with a constant.
+#[lore_macro::test_pub]
+#[derive(Default)]
+struct NewFileDirectories {
+    pending: parking_lot::Mutex<PendingDirectories>,
+    /// Notified when a directory is found, and when the last directory walked ends with none left.
+    changed: tokio::sync::Notify,
+}
+
+/// The directories [`NewFileDirectories`] holds not yet read, last found last, and how many are
+/// being walked.
+#[derive(Default)]
+struct PendingDirectories {
+    unread: Vec<(NodeID, NodeID)>,
+    walking: usize,
+}
+
+impl NewFileDirectories {
+    /// Holds the directory `node_to` of the later revision, at the path of `node_from` of the
+    /// earlier one, for a walker, and wakes one waiting.
+    fn found(&self, node_from: NodeID, node_to: NodeID) {
+        self.pending.lock().unread.push((node_from, node_to));
+        self.changed.notify_one();
+    }
+
+    /// The directory found last and not yet taken, counted as walked until [`Self::walked`], or
+    /// `None` once none is left and none is being walked, so that none can be found. Waits while
+    /// none is left and one is being walked. The wakeup is registered before the directories are
+    /// read, so a directory found or a walk ended between the two is not missed.
+    async fn next(&self) -> Option<(NodeID, NodeID)> {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let mut pending = self.pending.lock();
+                if let Some(directory) = pending.unread.pop() {
+                    pending.walking += 1;
+                    return Some(directory);
+                }
+                if pending.walking == 0 {
+                    return None;
+                }
+            }
+            changed.await;
+        }
+    }
+
+    /// Ends the walk of a directory [`Self::next`] gave, and wakes every walker waiting where it
+    /// was the last walked and none is left.
+    fn walked(&self) {
+        let ended = {
+            let mut pending = self.pending.lock();
+            pending.walking -= 1;
+            pending.walking == 0 && pending.unread.is_empty()
+        };
+        if ended {
+            self.changed.notify_waiters();
+        }
+    }
+}
+
+#[cfg(feature = "test-util")]
+impl NewFileDirectories {
+    /// How many directories are being walked.
+    pub fn walking(&self) -> usize {
+        self.pending.lock().walking
+    }
+
+    /// How many directories found are not yet taken by a walker.
+    pub fn unread(&self) -> usize {
+        self.pending.lock().unread.len()
+    }
+}
+
+/// Sends to `contents` the addresses of the file content `state_to` holds that `state_from` does
+/// not hold at the same path, unwalked, at most [`NEW_FILE_BATCH`] to a message, each message sorted
+/// and deduplicated, as each directory is read, and each failure as a walker records it. The
+/// directories are walked from the root by [`NEW_FILE_WALKERS`] walkers
+/// ([`walk_new_file_directories`]), which take them from `directories`. Stops once `contents` is
+/// closed.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
+#[lore_macro::test_pub]
 #[allow(clippy::manual_async_fn)]
 fn collect_new_file_fragments(
     repository: Arc<RepositoryContext>,
     state_from: Arc<State>,
     state_to: Arc<State>,
-    node_from: NodeID,
-    node_to: NodeID,
     contents: NewFileContents,
+    directories: Arc<NewFileDirectories>,
 ) -> impl Future<Output = ()> + Send {
     async move {
+        directories.found(ROOT_NODE, ROOT_NODE);
         let mut tasks = JoinSet::new();
-        if let Err(err) = new_file_level(
-            &repository,
-            &state_from,
-            &state_to,
-            node_from,
-            node_to,
-            &contents,
-            &mut tasks,
-        )
-        .await
-        {
-            let _ = contents.failures.send(err);
+        for _ in 0..NEW_FILE_WALKERS {
+            lore_spawn!(
+                tasks,
+                walk_new_file_directories(
+                    repository.clone(),
+                    state_from.clone(),
+                    state_to.clone(),
+                    contents.clone(),
+                    directories.clone(),
+                )
+            );
         }
         while let Some(joined) = tasks.join_next().await {
             if let Err(err) = joined.internal("Task failure") {
@@ -13750,10 +13976,50 @@ fn collect_new_file_fragments(
     }
 }
 
+/// Walks the directories `directories` holds, one at a time ([`new_file_level`]), until none is
+/// left and no walker walks one, `contents` is closed, or a directory fails, its failure sent to
+/// `contents`.
+///
+/// A walker waits for a directory holding nothing, and for room in `contents` holding the
+/// directory it reads. Neither wait depends on another walker: the walk of the fragments takes from
+/// `contents` whatever the walkers do, and a directory found is left in `directories` rather than
+/// walked by the walker that found it.
+async fn walk_new_file_directories(
+    repository: Arc<RepositoryContext>,
+    state_from: Arc<State>,
+    state_to: Arc<State>,
+    contents: NewFileContents,
+    directories: Arc<NewFileDirectories>,
+) {
+    loop {
+        let Some((node_from, node_to)) = directories.next().await else {
+            return;
+        };
+        let walked = new_file_level(
+            &repository,
+            &state_from,
+            &state_to,
+            node_from,
+            node_to,
+            &contents,
+            &directories,
+        )
+        .await;
+        directories.walked();
+        if let Err(err) = walked {
+            let _ = contents.failures.send(err);
+            return;
+        }
+        if contents.addresses.is_closed() {
+            return;
+        }
+    }
+}
+
 /// Sends to `contents` the addresses of the new file content of the directory `node_to` of
-/// `state_to`, against `node_from` of `state_from`, once it is read, and walks each of its new or
-/// changed directories in a task of its own ([`collect_new_file_fragments`]) spawned into `tasks`,
-/// which the caller drains. A failure of this directory stops it spawning.
+/// `state_to`, against `node_from` of `state_from`, at most [`NEW_FILE_BATCH`] to a message, as it
+/// is read, waiting for room where `contents` is full, and holds each of its new or changed
+/// directories in `directories` for a walker. Stops once `contents` is closed.
 ///
 /// Both child lists are sorted by name hash, so each child of `node_to` is paired with the child of
 /// `node_from` carrying its name in one pass over the two, the pairing [`diff()`] makes.
@@ -13767,8 +14033,13 @@ async fn new_file_level(
     node_from: NodeID,
     node_to: NodeID,
     contents: &NewFileContents,
-    tasks: &mut JoinSet<()>,
+    directories: &NewFileDirectories,
 ) -> Result<(), StateError> {
+    let cancellation = CancellationCheck::current();
+    cancellation.check()?;
+    if contents.addresses.is_closed() {
+        return Ok(());
+    }
     let (from, to) = join!(
         state_from.collect_children_unsorted(
             repository.clone(),
@@ -13792,9 +14063,8 @@ async fn new_file_level(
     }
 
     let mut from_index = 0;
-    let mut new_addresses = vec![];
-    let cancellation = CancellationCheck::current();
-    for to_named_node in to.children {
+    let mut new_addresses = Vec::new();
+    for to_named_node in &to.children {
         cancellation.check()?;
         if contents.addresses.is_closed() {
             return Ok(());
@@ -13823,29 +14093,41 @@ async fn new_file_level(
         }
 
         if !from_node_id.is_valid_node_id() || modified {
-            if to_node.is_file() {
-                new_addresses.push(to_node.address);
+            if !to_node.is_file() {
+                directories.found(from_node_id, to_node_id);
             } else {
-                lore_spawn!(
-                    tasks,
-                    collect_new_file_fragments_recurse(
-                        to.repository.clone(),
-                        from.state.clone(),
-                        to.state.clone(),
-                        from_node_id,
-                        to_node_id,
-                        contents.clone(),
-                    )
-                );
+                if new_addresses.capacity() == 0 {
+                    new_addresses.reserve_exact(to.children.len().min(NEW_FILE_BATCH));
+                }
+                new_addresses.push(to_node.address);
+                if new_addresses.len() == NEW_FILE_BATCH
+                    && !send_new_files(&contents.addresses, std::mem::take(&mut new_addresses))
+                        .await
+                {
+                    return Ok(());
+                }
             }
         }
     }
     if !new_addresses.is_empty() {
-        new_addresses.sort_unstable();
-        new_addresses.dedup();
-        let _ = contents.addresses.send(new_addresses);
+        send_new_files(&contents.addresses, new_addresses).await;
     }
     Ok(())
+}
+
+/// Sends `addresses`, sorted and deduplicated, on `sender` once it has room. Whether it was sent:
+/// not where the receiver is dropped.
+async fn send_new_files(
+    sender: &tokio::sync::mpsc::Sender<Vec<Address>>,
+    mut addresses: Vec<Address>,
+) -> bool {
+    addresses.sort_unstable();
+    addresses.dedup();
+    let Ok(permit) = sender.reserve().await else {
+        return false;
+    };
+    permit.send(addresses);
+    true
 }
 
 /// Whether `children`, sorted by name hash ([`named_node_sort`]), hold two nodes of one name
@@ -13874,19 +14156,6 @@ async fn folded_pair_refused(
         reason: format!("{path} holds two entries whose names differ only in case"),
     }
     .into()
-}
-
-fn collect_new_file_fragments_recurse(
-    repository: Arc<RepositoryContext>,
-    state_from: Arc<State>,
-    state_to: Arc<State>,
-    node_from: NodeID,
-    node_to: NodeID,
-    contents: NewFileContents,
-) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
-    Box::pin(collect_new_file_fragments(
-        repository, state_from, state_to, node_from, node_to, contents,
-    ))
 }
 
 /// Appends the addresses the [`MetadataType::Address`] values in `metadata` name.
@@ -13921,50 +14190,107 @@ fn collect_metadata_address_refs(
     Ok(())
 }
 
-/// The addresses of the file metadata the block at `block_address_to` changes against the block at
-/// `block_address_from`, for the nodes `state_to` uses, and of the binary values that metadata
-/// holds, unwalked.
+/// The addresses of the file metadata blocks and node blocks at one block index of the earlier and
+/// the later state of a collection ([`collect_new_node_metadata_fragments`]).
+#[derive(Clone, Copy)]
+struct BlockAddresses {
+    /// `None` where the earlier state's file metadata block list holds no entry at the index.
+    file_metadata_from: Option<Address>,
+    file_metadata_to: Address,
+    /// `None` where the earlier state's node block list holds no entry at the index.
+    node_from: Option<Address>,
+    /// `None` where the later state's node block list holds no entry at the index.
+    node_to: Option<Address>,
+}
+
+impl BlockAddresses {
+    /// Whether the file metadata block at the index differs between the two states.
+    fn file_metadata_changed(&self) -> bool {
+        self.file_metadata_from != Some(self.file_metadata_to)
+    }
+}
+
+/// The addresses of the file metadata blobs at block `block_index` of `state_to` that
+/// `state_from` does not hold for the same slot, and of the binary values that metadata holds,
+/// unwalked, `blocks` naming the blocks at that index of both.
+///
+/// A slot's blob is collected where a node of `state_to` uses the slot and its hash is not zero,
+/// unless `state_from` holds the same hash in the slot with a node in use there: the value of a
+/// slot no node uses counts as unset, as the collection of `state_from` skipped it. A block index
+/// `state_from`'s node block list holds no address for has no slot in use.
+///
+/// Reads the earlier node block only where the node block at the index changed, and the file
+/// metadata blocks only where the file metadata block changed or a node came into use in a slot.
 async fn collect_new_node_metadata_fragments(
     repository: Arc<RepositoryContext>,
+    state_from: Arc<State>,
     state_to: Arc<State>,
-    block_address_from: Option<Address>,
-    block_address_to: Address,
     block_index: usize,
+    blocks: BlockAddresses,
     tracker: Arc<StoreRequestTracker>,
 ) -> Result<Vec<Address>, StateError> {
-    let metadata_block_from = if let Some(address) = block_address_from {
-        NodeFileMetadataBlockData::read_box_from_immutable_compat(repository.clone(), address, true)
-            .await
-            .forward::<StateError>("Failed to deserialize metadata")?
-    } else {
-        NodeFileMetadataBlockData::new_from_heap_zeroed()
+    let in_use_to = state_to
+        .block(repository.clone(), block_index)
+        .await?
+        .read()
+        .nodes_in_use();
+    let in_use_from = match blocks.node_from {
+        _ if blocks.node_from == blocks.node_to => in_use_to,
+        Some(address) if !address.hash.is_zero() => state_from
+            .block(repository.clone(), block_index)
+            .await?
+            .read()
+            .nodes_in_use(),
+        _ => [0; node::discard::SLOT_WORDS],
     };
+    let file_metadata_changed = blocks.file_metadata_changed();
+    if !file_metadata_changed
+        && in_use_to
+            .iter()
+            .zip(&in_use_from)
+            .all(|(to, from)| to & !from == 0)
+    {
+        return Ok(vec![]);
+    }
 
     let metadata_block_to = NodeFileMetadataBlockData::read_box_from_immutable_compat(
         repository.clone(),
-        block_address_to,
+        blocks.file_metadata_to,
         true,
     )
     .await
     .forward::<StateError>("Failed to deserialize metadata")?;
+    let metadata_block_from = match blocks.file_metadata_from {
+        _ if !file_metadata_changed => None,
+        Some(address) => Some(
+            NodeFileMetadataBlockData::read_box_from_immutable_compat(
+                repository.clone(),
+                address,
+                true,
+            )
+            .await
+            .forward::<StateError>("Failed to deserialize metadata")?,
+        ),
+        None => Some(NodeFileMetadataBlockData::new_from_heap_zeroed()),
+    };
+    let metadata_block_from = metadata_block_from.as_deref().unwrap_or(&metadata_block_to);
 
     let mut metadata_blobs = vec![];
-    {
-        let node_block_to = state_to.block(repository.clone(), block_index).await?;
-        let node_block_to = node_block_to.read();
-
-        for node_index in 0..metadata_block_to.node.len() {
-            let metadata_hash = metadata_block_to.node[node_index].metadata;
-            if metadata_block_from.node[node_index].metadata == metadata_hash
-                || metadata_hash.is_zero()
+    for (word, (&to, &from)) in in_use_to.iter().zip(&in_use_from).enumerate() {
+        let came_into_use = to & !from;
+        let mut slots = to;
+        while slots != 0 {
+            let bit = slots.trailing_zeros() as usize;
+            slots &= slots - 1;
+            let slot = word * 64 + bit;
+            let metadata_hash = metadata_block_to.node[slot].metadata;
+            if metadata_hash.is_zero()
+                || (metadata_block_from.node[slot].metadata == metadata_hash
+                    && came_into_use & (1 << bit) == 0)
             {
                 continue;
             }
-
-            // We need to check if the node is actually in use or old stale data
-            if node_block_to.is_node_in_use(node_index) {
-                metadata_blobs.push(Address::zero_context_hash(metadata_hash));
-            }
+            metadata_blobs.push(Address::zero_context_hash(metadata_hash));
         }
     }
 
@@ -14492,9 +14818,10 @@ impl CollectWalk {
     /// found first, while it holds fewer than [`COLLECT_LISTS`] lists; and the descriptions, [`DESCRIBE_BATCH`] to a task, of the entries of the list of
     /// fragment lists last loaded, then of the addresses `inputs` has ready, while fewer than
     /// [`COLLECT_LOOKUPS`] are in flight and fewer than [`COLLECT_LOOKUPS`] lists wait. Where it has
-    /// room for none of them, it takes the step past its bounds [`Self::beyond_bounds`] names. An
-    /// error `inputs` yields is kept in `failure`, where no earlier one is, and no entry is taken
-    /// for description after it.
+    /// room for none of them, it takes the step past its bounds [`Self::beyond_bounds`] names. A
+    /// failure an entry taken records, such as an error `inputs` yields, is kept in `failure`,
+    /// where no earlier one is, and no description is spawned after it: the batch it ends is not
+    /// spawned, and its buffer goes back to [`Self::described`].
     fn spawn_lookups(
         &mut self,
         tasks: &mut JoinSet<Collected>,
@@ -14546,6 +14873,11 @@ impl CollectWalk {
                 && let Some(entry) = self.next_entry(inputs, waiting_bound, failure)
             {
                 entries.push(entry);
+            }
+            if failure.is_some() {
+                entries.clear();
+                self.described.push(entries);
+                break;
             }
             looking += entries.len();
             lore_spawn!(
@@ -15770,7 +16102,7 @@ pub mod test_util {
         }
 
         /// Whether node block `index` is noted for the next sweep ([`StateRuntime::unswept`]),
-        /// which scans a noted block in memory whose flag is set (C15). For tests.
+        /// which scans a noted block in memory whose flag is set. For tests.
         pub fn block_noted_unswept(&self, index: usize) -> bool {
             super::block_bit(&self.runtime_read().unswept, index)
         }

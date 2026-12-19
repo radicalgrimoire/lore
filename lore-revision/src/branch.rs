@@ -45,7 +45,6 @@ use tokio::sync::RwLock;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
-use tokio::try_join;
 use zerocopy::Immutable;
 
 use crate::branch;
@@ -78,6 +77,7 @@ use crate::lore_trace;
 use crate::lore_warn;
 use crate::metadata;
 use crate::metadata::Metadata;
+use crate::metadata::MetadataEntries;
 use crate::metadata::MetadataError;
 use crate::metadata::MetadataType;
 use crate::node::NodeBlock;
@@ -1225,23 +1225,24 @@ pub(crate) struct RemoteLatest {
 }
 
 /// The remote's latest revision for a branch. A failure to reach the remote or to query it is
-/// reported in the result, never returned, so a remote that can't answer never fails a local
-/// read; transport connect timeouts bound the wait.
+/// reported in the returned [`RemoteLatest`], so a remote that can't answer never fails a local
+/// read; transport connect timeouts bound the wait. A branch query that ends `Cancelled` fails it
+/// with `Cancelled`.
 #[lore_macro::test_pub]
 pub(crate) async fn resolve_remote_latest(
     repository: &Arc<RepositoryContext>,
     branch: BranchId,
-) -> RemoteLatest {
+) -> Result<RemoteLatest, Traced<Cancelled>> {
     let remote = match repository.remote().await {
         Ok(remote) => remote,
-        Err(err) if err.is_no_remote() => return RemoteLatest::default(),
+        Err(err) if err.is_no_remote() => return Ok(RemoteLatest::default()),
         Err(err) => {
             lore_debug!("Remote connection failed: {err}");
-            return RemoteLatest {
+            return Ok(RemoteLatest {
                 configured: true,
                 unauthenticated: err.is_not_authenticated(),
                 ..RemoteLatest::default()
-            };
+            });
         }
     };
 
@@ -1249,18 +1250,21 @@ pub(crate) async fn resolve_remote_latest(
         match load_remote(remote, repository.id, branch).await {
             Ok(status) => (Some(status.latest), true, false),
             Err(err) if err.is_branch_not_found() => (None, true, false),
+            Err(err) if err.is_cancelled() => {
+                return Err(Cancelled.chain_err_from(err, "querying the remote branch"));
+            }
             Err(err) => {
                 lore_debug!("Remote branch query failed: {err}");
                 (None, false, err.is_not_authenticated())
             }
         };
-    RemoteLatest {
+    Ok(RemoteLatest {
         latest,
         configured: true,
         connected: true,
         authorized,
         unauthenticated,
-    }
+    })
 }
 
 /// The latest revision of `branch` in the local store, or zero where the branch has metadata but no
@@ -1480,21 +1484,41 @@ pub fn store_synced_latest(
 }
 
 /// Whether `latest` is `revision` or on its history, so `revision` holds every revision `latest`
-/// holds ([`find::try_is_on_recent_history`]). A walk that cannot decide answers `false`.
-pub async fn is_on_history_of(
+/// holds ([`find::try_is_on_recent_history`]). A walk that cannot decide answers `false`, a cancel
+/// of the call included.
+pub fn is_on_history_of(
     repository: &Arc<RepositoryContext>,
     latest: Hash,
     revision: Hash,
-) -> bool {
+) -> impl Future<Output = bool> + '_ {
+    futures::FutureExt::map(
+        is_on_history_unless_cancelled(repository, latest, revision),
+        |on_history| on_history.unwrap_or(false),
+    )
+}
+
+/// Whether `latest` is `revision` or on its history, so `revision` holds every revision `latest`
+/// holds ([`find::try_is_on_recent_history`]). A walk that cannot decide answers `false`. A cancel
+/// of the call that stops the walk fails it with `Cancelled`, so that the cancel is not read as an
+/// answer.
+pub(crate) async fn is_on_history_unless_cancelled(
+    repository: &Arc<RepositoryContext>,
+    latest: Hash,
+    revision: Hash,
+) -> Result<bool, BranchError> {
     if latest == revision {
-        return true;
+        return Ok(true);
     }
-    find::try_is_on_recent_history(repository, revision, latest)
-        .await
-        .unwrap_or_else(|err| {
+    match find::try_is_on_recent_history(repository, revision, latest).await {
+        Ok(on_history) => Ok(on_history),
+        Err(err) if err.is_cancelled() => {
+            Err(err).forward::<BranchError>("walking the history of a revision")
+        }
+        Err(err) => {
             lore_debug!("{latest} not found on the history of {revision}: {err}");
-            false
-        })
+            Ok(false)
+        }
+    }
 }
 
 /// Records `revision`, a revision the remote holds on `branch`, as the branch's local latest in
@@ -4086,18 +4110,19 @@ async fn holds_remotely(
 
 /// The metadata of `branch` for a link `holder` holds that follows it: `holder`'s, or, where
 /// `holder` is a linked repository that can't give it, the instance root's. `None` where neither
-/// holds it.
+/// holds it. A cancel of the call while it reads `holder`'s fails it, rather than reading the
+/// root's in its place.
 async fn followed_metadata(
     holder: &Arc<RepositoryContext>,
     branch: BranchId,
 ) -> Result<Option<Metadata>, BranchError> {
     let read = metadata(holder.clone(), branch).await;
-    let read = match read {
-        Err(_) if holder.id != holder.root_id() => {
+    let read =
+        if holder.id != holder.root_id() && read.as_ref().is_err_and(|err| !err.is_cancelled()) {
             metadata(holder.to_link_context(holder.root_id()).await, branch).await
-        }
-        read => read,
-    };
+        } else {
+            read
+        };
     absent_unless_refused::<_, _, BranchError>(read, "loading the branch metadata")
 }
 
@@ -4614,9 +4639,7 @@ async fn store_repin_revision(
         Metadata::new(),
         cascade.branch,
         format!("Repin links onto branch {}", cascade.name),
-        None,
-        None,
-        None,
+        &MetadataEntries::default(),
     )
     .await
     .forward::<BranchError>("Failed setting revision metadata")?;
@@ -6775,7 +6798,9 @@ async fn find_revision_in_history_line(
 /// oldest revision has the higher number, or both at equal numbers. `Ok(None)`
 /// means a line ended, or reached the cap, before the lines met. A line whose
 /// revision numbers do not decrease fails the search, as does a batch that fails
-/// to load, as [`find::batch_load_history`] describes.
+/// to load, as [`find::batch_load_history`] describes. The two lines' loads run
+/// to their end before a failure of either is returned, as each can be writing
+/// the states it read to the local store.
 #[lore_macro::test_pub]
 async fn find_common_revision_in_history_lines(
     repository: Arc<RepositoryContext>,
@@ -6786,10 +6811,11 @@ async fn find_common_revision_in_history_lines(
 
     // Both lines are fetched at once. Each is a round trip when the history is not
     // cached, and neither depends on the other.
-    let (mut self_line, mut other_line) = try_join!(
+    let (self_line, other_line) = join!(
         load_history_line(repository.clone(), self_revision),
         load_history_line(repository.clone(), other_revision)
-    )?;
+    );
+    let (mut self_line, mut other_line) = (self_line?, other_line?);
 
     let mut self_ended = false;
     let mut other_ended = false;
@@ -6835,7 +6861,7 @@ async fn find_common_revision_in_history_lines(
         }
 
         // Two round trips that need not wait on each other, where both lines wait.
-        try_join!(
+        let (self_batch, other_batch) = join!(
             async {
                 if self_waits {
                     self_ended =
@@ -6850,7 +6876,9 @@ async fn find_common_revision_in_history_lines(
                 }
                 Ok::<_, BranchError>(())
             }
-        )?;
+        );
+        self_batch?;
+        other_batch?;
     }
 }
 

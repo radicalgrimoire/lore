@@ -74,8 +74,9 @@ struct Page {
 /// list for an anchor registered as failing fails, a list for an anchor registered as cancelling
 /// cancels its call and fails as cancelled, and a list for an anchor registered as stalling is
 /// never answered. A page item carries the state of a revision the remote holds, and no state
-/// otherwise. A remote with a `refusal` answers every branch query with it, and one built
-/// `deleted` answers that its branch is deleted. It records each name a branch query asks for, and
+/// otherwise. A remote with a `refusal` answers every branch query with it, one with a
+/// `first_refusal` answers its first branch query with it, and one built `deleted` answers that
+/// its branch is deleted. It records each name a branch query asks for, and
 /// each anchor a revision list asks for. It answers a branch create with its branch, at `latest`
 /// with its metadata at `metadata`, in the scope it holds as `assigned`, and records the scope each
 /// create names. A remote [`Self::recording`] records each list asked of it.
@@ -99,6 +100,7 @@ pub(crate) struct PagedRemote {
     listed_metadata: Vec<(Hash, Hash)>,
     lists: AtomicUsize,
     refusal: Option<ProtocolError>,
+    first_refusal: std::sync::Mutex<Option<ProtocolError>>,
     queried_names: std::sync::Mutex<Vec<String>>,
     listed_anchors: std::sync::Mutex<Vec<Anchor>>,
     created_scopes: std::sync::Mutex<Vec<Option<lore_revision::scope::ScopeId>>>,
@@ -659,6 +661,7 @@ impl PagedRemote {
             listed_metadata: Vec::new(),
             lists: AtomicUsize::new(0),
             refusal: None,
+            first_refusal: std::sync::Mutex::default(),
             queried_names: std::sync::Mutex::default(),
             listed_anchors: std::sync::Mutex::default(),
             created_scopes: std::sync::Mutex::default(),
@@ -696,6 +699,17 @@ impl PagedRemote {
     pub(crate) fn refusing(mut self, refusal: ProtocolError) -> Self {
         self.refusal = Some(refusal);
         self
+    }
+
+    /// Answer the first branch query with `refusal`.
+    pub(crate) fn refusing_first(mut self, refusal: ProtocolError) -> Self {
+        self.first_refusal = std::sync::Mutex::new(Some(refusal));
+        self
+    }
+
+    /// The branch the remote holds.
+    pub(crate) fn branch(&self) -> BranchId {
+        self.branch
     }
 
     /// Answer `anchor` with `items`, newest first, and `older` as the cursor to the page
@@ -874,11 +888,14 @@ pub(crate) fn counted_stores_over(
         failing: AtomicBool::new(false),
         failing_hashes: Mutex::new(Vec::new()),
         failing_query: Mutex::new(None),
+        failing_metadata: Mutex::new(Vec::new()),
         durable_only: AtomicBool::new(false),
-        held_hashes: Mutex::new(Vec::new()),
+        held_reads: HashGate::new(),
         held: AtomicUsize::new(0),
         most_held: AtomicUsize::new(0),
-        release: tokio::sync::Semaphore::new(0),
+        held_puts: HashGate::new(),
+        put_held: Notify::new(),
+        puts_cut: AtomicUsize::new(0),
     });
     (stores_over(counting.clone(), mutable), counting)
 }
@@ -943,8 +960,10 @@ pub(crate) struct Reads {
 /// An immutable store that counts the reads reaching the store it wraps, and fails each payload
 /// read after [`Self::fail_reads`] is called, and each of the hashes [`Self::fail_reads_of`]
 /// names. After [`Self::report_durable_only`] it answers each query as a server's store does. The
-/// query [`Self::fail_query_of`] names fails once its gate opens. It holds each payload read of
-/// the hashes [`Self::hold_reads_of`] names until [`Self::release_reads`].
+/// query [`Self::fail_query_of`] names fails once its gate opens, and the metadata read
+/// [`Self::fail_metadata_read_of`] names fails. It holds each payload read of the hashes
+/// [`Self::hold_reads_of`] names until [`Self::release_reads`], and each put of the hashes
+/// [`Self::hold_puts_of`] names until [`Self::release_puts`].
 pub(crate) struct CountingStore {
     inner: Arc<dyn ImmutableStore>,
     payloads: AtomicUsize,
@@ -952,14 +971,77 @@ pub(crate) struct CountingStore {
     failing: AtomicBool,
     failing_hashes: Mutex<Vec<Hash>>,
     failing_query: Mutex<Option<(Address, BoxFuture<'static, ()>)>>,
+    failing_metadata: Mutex<Vec<Address>>,
     durable_only: AtomicBool,
-    held_hashes: Mutex<Vec<Hash>>,
+    held_reads: HashGate,
     /// Payload reads held now.
     held: AtomicUsize,
     /// The most payload reads held at once.
     most_held: AtomicUsize,
-    /// Closed once the held reads are released.
+    held_puts: HashGate,
+    /// Notified as each held put starts to wait.
+    put_held: Notify,
+    /// Held puts dropped before they were released.
+    puts_cut: AtomicUsize,
+}
+
+/// The hashes whose calls a [`CountingStore`] holds, until [`Self::release`].
+struct HashGate {
+    hashes: Mutex<Vec<Hash>>,
+    /// Closed once the held calls are released.
     release: tokio::sync::Semaphore,
+}
+
+impl HashGate {
+    fn new() -> Self {
+        Self {
+            hashes: Mutex::new(Vec::new()),
+            release: tokio::sync::Semaphore::new(0),
+        }
+    }
+
+    /// Hold each call naming one of `hashes` from now on.
+    fn hold(&self, hashes: impl IntoIterator<Item = Hash>) {
+        self.hashes
+            .lock()
+            .expect("the held hashes are never poisoned")
+            .extend(hashes);
+    }
+
+    /// Whether a call naming `hash` is held.
+    fn holds(&self, hash: &Hash) -> bool {
+        !self.release.is_closed()
+            && self
+                .hashes
+                .lock()
+                .expect("the held hashes are never poisoned")
+                .contains(hash)
+    }
+
+    /// Let every held call go on, and hold none from now on.
+    fn release(&self) {
+        self.release.close();
+    }
+
+    /// Waits for [`Self::release`].
+    async fn released(&self) {
+        // The semaphore has no permit: the wait ends when it closes.
+        self.release.acquire().await.ok();
+    }
+}
+
+/// A put a [`CountingStore`] holds. Dropped before it is released, it counts the put as cut.
+struct HeldPut<'a> {
+    cut: &'a AtomicUsize,
+    released: bool,
+}
+
+impl Drop for HeldPut<'_> {
+    fn drop(&mut self) {
+        if !self.released {
+            self.cut.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 }
 
 impl CountingStore {
@@ -986,10 +1068,7 @@ impl CountingStore {
 
     /// Hold each payload read of one of `hashes` from now on, until [`Self::release_reads`].
     pub(crate) fn hold_reads_of(&self, hashes: impl IntoIterator<Item = Hash>) {
-        self.held_hashes
-            .lock()
-            .expect("the held hashes are never poisoned")
-            .extend(hashes);
+        self.held_reads.hold(hashes);
     }
 
     /// The most payload reads held at once so far.
@@ -999,24 +1078,52 @@ impl CountingStore {
 
     /// Let every held payload read go on, and hold none from now on.
     pub(crate) fn release_reads(&self) {
-        self.release.close();
+        self.held_reads.release();
     }
 
     /// Waits for [`Self::release_reads`] where `hash` is one whose reads are held.
     async fn hold(&self, hash: &Hash) {
-        let held = self
-            .held_hashes
-            .lock()
-            .expect("the held hashes are never poisoned")
-            .contains(hash);
-        if !held || self.release.is_closed() {
+        if !self.held_reads.holds(hash) {
             return;
         }
         let now = self.held.fetch_add(1, Ordering::Relaxed) + 1;
         self.most_held.fetch_max(now, Ordering::Relaxed);
-        // The semaphore has no permit: the wait ends when it closes.
-        self.release.acquire().await.ok();
+        self.held_reads.released().await;
         self.held.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Hold each put of one of `hashes` from now on, until [`Self::release_puts`].
+    pub(crate) fn hold_puts_of(&self, hashes: impl IntoIterator<Item = Hash>) {
+        self.held_puts.hold(hashes);
+    }
+
+    /// Waits until a held put waits for [`Self::release_puts`].
+    pub(crate) async fn put_held(&self) {
+        self.put_held.notified().await;
+    }
+
+    /// Let every held put go on, and hold none from now on.
+    pub(crate) fn release_puts(&self) {
+        self.held_puts.release();
+    }
+
+    /// How many held puts were dropped before they were released, each a write cut short.
+    pub(crate) fn puts_cut(&self) -> usize {
+        self.puts_cut.load(Ordering::SeqCst)
+    }
+
+    /// Waits for [`Self::release_puts`] where `hash` is one whose puts are held.
+    async fn hold_put(&self, hash: &Hash) {
+        if !self.held_puts.holds(hash) {
+            return;
+        }
+        let mut put = HeldPut {
+            cut: &self.puts_cut,
+            released: false,
+        };
+        self.put_held.notify_one();
+        self.held_puts.released().await;
+        put.released = true;
     }
 
     /// Answer the next query naming `address` with `Disconnected` once `gate` completes.
@@ -1025,6 +1132,14 @@ impl CountingStore {
             .failing_query
             .lock()
             .expect("the failing query is never poisoned") = Some((address, gate));
+    }
+
+    /// Answer the next metadata read of `address` with `Disconnected`.
+    pub(crate) fn fail_metadata_read_of(&self, address: Address) {
+        self.failing_metadata
+            .lock()
+            .expect("the failing metadata reads are never poisoned")
+            .push(address);
     }
 
     /// The gate of the failing query, taken where `addresses` names its address.
@@ -1100,6 +1215,17 @@ impl ImmutableStore for CountingStore {
         partition: Partition,
         address: Address,
     ) -> Result<StoreGetData, StoreError> {
+        let failing = {
+            let mut failing = self
+                .failing_metadata
+                .lock()
+                .expect("the failing metadata reads are never poisoned");
+            let found = failing.iter().position(|failing| *failing == address);
+            found.map(|index| failing.swap_remove(index)).is_some()
+        };
+        if failing {
+            return Err(StoreError::from(Disconnected));
+        }
         self.inner.clone().get_metadata(partition, address).await
     }
 
@@ -1135,6 +1261,7 @@ impl ImmutableStore for CountingStore {
         payload: Option<Bytes>,
         force: bool,
     ) -> Result<(), StoreError> {
+        self.hold_put(&address.hash).await;
         self.inner
             .clone()
             .put(partition, address, fragment, payload, force)
@@ -1520,6 +1647,14 @@ impl Revision for PagedRemote {
             branch.is_none_or(|branch| branch == self.branch),
             "the remote's branch is queried by its id or by a name: got {branch:?}"
         );
+        if let Some(refusal) = self
+            .first_refusal
+            .lock()
+            .expect("the first refusal's lock")
+            .take()
+        {
+            return Err(refusal);
+        }
         Ok(BranchQueryResponse {
             id: self.branch,
             latest: self.latest,

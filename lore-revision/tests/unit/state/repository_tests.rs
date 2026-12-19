@@ -4311,6 +4311,7 @@ mod new_file_stream {
     use futures::StreamExt;
     use futures::task::ArcWake;
     use lore_revision::state::new_file_contents;
+    use tokio::sync::mpsc::channel;
     use tokio::sync::mpsc::unbounded_channel;
 
     use super::*;
@@ -4332,6 +4333,9 @@ mod new_file_stream {
     }
 
     type Item = Option<Result<Address, StateError>>;
+
+    /// How many lists [`send_lists`] sends.
+    const LISTS: usize = 3;
 
     /// Polls `stream` once with a waker that sets `woken`.
     fn poll_next(
@@ -4383,14 +4387,16 @@ mod new_file_stream {
     }
 
     /// Sends three lists of addresses on `addresses`, and returns the addresses in the order sent.
-    fn send_lists(addresses: &tokio::sync::mpsc::UnboundedSender<Vec<Address>>) -> Vec<Address> {
+    fn send_lists(addresses: &tokio::sync::mpsc::Sender<Vec<Address>>) -> Vec<Address> {
         let lists = [
             vec![address(0), address(1)],
             vec![address(2)],
             vec![address(3), address(4)],
         ];
         for list in &lists {
-            addresses.send(list.clone()).expect("the stream receives");
+            addresses
+                .try_send(list.clone())
+                .expect("the stream receives");
         }
         lists.concat()
     }
@@ -4401,7 +4407,7 @@ mod new_file_stream {
     #[test]
     fn every_list_sent_is_yielded_when_the_failures_sender_drops_first() {
         for polled_first in [false, true] {
-            let (addresses, sent) = unbounded_channel();
+            let (addresses, sent) = channel(LISTS);
             let (failures, failed) = unbounded_channel::<StateError>();
             let mut stream = new_file_contents(sent, failed);
             let woken = Arc::new(Woken::default());
@@ -4437,7 +4443,7 @@ mod new_file_stream {
     #[test]
     fn a_failure_is_yielded_ahead_of_the_lists_sent_before_it() {
         for taken in [0, 1] {
-            let (addresses, sent) = unbounded_channel();
+            let (addresses, sent) = channel(LISTS);
             let (failures, failed) = unbounded_channel();
             let mut stream = new_file_contents(sent, failed);
             let woken = Arc::new(Woken::default());
@@ -4462,7 +4468,7 @@ mod new_file_stream {
     #[test]
     fn the_stream_ends_only_once_both_senders_are_dropped() {
         for polled_first in [false, true] {
-            let (addresses, sent) = unbounded_channel();
+            let (addresses, sent) = channel(LISTS);
             let (failures, failed) = unbounded_channel();
             let mut stream = new_file_contents(sent, failed);
             let woken = Arc::new(Woken::default());
@@ -4509,8 +4515,15 @@ mod collect_fragment_lists {
     use lore_revision::state::CollectFrame;
     use lore_revision::state::DESCRIBE_BATCH;
     use lore_revision::state::ListsSeen;
+    use lore_revision::state::NEW_FILE_BATCH;
+    use lore_revision::state::NEW_FILE_FEED;
+    use lore_revision::state::NEW_FILE_WALKERS;
     use lore_revision::state::NamedBy;
+    use lore_revision::state::NewFileContents;
+    use lore_revision::state::NewFileDirectories;
     use lore_revision::state::collect_new_content_fragments;
+    use lore_revision::state::collect_new_file_addresses;
+    use lore_revision::state::collect_new_file_fragments;
     use lore_revision::state::collect_streamed_addresses;
     use lore_revision::state::next_list_entry;
     use lore_revision::store::composite::CompositeStoreBuilder;
@@ -5307,6 +5320,359 @@ mod collect_fragment_lists {
         .await;
     }
 
+    /// File metadata blobs, each naming a leaf of its own, for the collections of a node added in
+    /// a slot whose earlier value no node used.
+    struct SlotMetadata {
+        /// Of the file kept in both revisions, unchanged.
+        kept: Hash,
+        /// Of the file changed between the revisions, in the earlier revision.
+        changed_from: Hash,
+        /// Of the file changed between the revisions, in the later revision.
+        changed_to: Hash,
+        /// Held by the slot of the added node in both revisions.
+        added: Hash,
+        /// Held in the later revision by a slot no node uses.
+        unused: Hash,
+        /// Every blob above and the leaf each names.
+        candidates: HashSet<Address>,
+    }
+
+    impl SlotMetadata {
+        async fn new(fixture: &Fixture) -> Self {
+            let mut candidates = HashSet::new();
+            let mut blobs = [Hash::default(); 5];
+            for (seed, blob) in (10..).zip(blobs.iter_mut()) {
+                let leaf = Address::zero_context_hash(fixture.leaf(seed).await);
+                *blob = metadata_naming(&fixture.repository, leaf).await;
+                candidates.insert(leaf);
+                candidates.insert(Address::zero_context_hash(*blob));
+            }
+            let [kept, changed_from, changed_to, added, unused] = blobs;
+            Self {
+                kept,
+                changed_from,
+                changed_to,
+                added,
+                unused,
+                candidates,
+            }
+        }
+
+        /// The addresses of the blobs `blobs` and the leaf each names.
+        async fn naming(
+            &self,
+            repository: &Arc<RepositoryContext>,
+            blobs: &[Hash],
+        ) -> Vec<Address> {
+            let mut addresses = Vec::with_capacity(2 * blobs.len());
+            for &blob in blobs {
+                let metadata = Metadata::deserialize(repository.clone(), blob)
+                    .await
+                    .expect("Failed to read a metadata blob");
+                addresses.push(Address::zero_context_hash(blob));
+                addresses.push(
+                    metadata
+                        .get_address("value")
+                        .expect("Failed to read the metadata value"),
+                );
+            }
+            sorted(addresses)
+        }
+
+        /// The addresses of `collected` among [`Self::candidates`], sorted.
+        fn among(&self, collected: &[Address]) -> Vec<Address> {
+            sorted(
+                collected
+                    .iter()
+                    .filter(|address| self.candidates.contains(address))
+                    .copied()
+                    .collect(),
+            )
+        }
+    }
+
+    /// The slots of the earlier revision ([`earlier_with_an_unused_slot`]).
+    struct EarlierSlots {
+        changed: NodeID,
+        added: NodeID,
+    }
+
+    /// A stored revision holding the files `kept` and `changed`, with the blobs
+    /// [`SlotMetadata::kept`] and [`SlotMetadata::changed_from`], and the blob
+    /// [`SlotMetadata::added`] in the slot of a discarded node, which no node uses: its signature
+    /// and its slots.
+    async fn earlier_with_an_unused_slot(
+        fixture: &Fixture,
+        metadata: &SlotMetadata,
+    ) -> (Hash, EarlierSlots) {
+        let repository = &fixture.repository;
+        let state = State::new();
+        let mut nodes = [0 as NodeID; 3];
+        for (seed, (name, node)) in
+            (20..).zip(["kept", "changed", "discarded"].iter().zip(&mut nodes))
+        {
+            let content = Address::zero_context_hash(fixture.leaf(seed).await);
+            *node = state
+                .node_add(
+                    repository.clone(),
+                    ROOT_NODE,
+                    file_node(name, content),
+                    name,
+                )
+                .await
+                .expect("Failed to add a file");
+        }
+        let [kept, changed, discarded] = nodes;
+        lore_revision::state::node_discard_fused(state.clone(), repository.clone(), discarded)
+            .await
+            .expect("Failed to discard a node");
+        set_file_metadata(&state, repository, kept, metadata.kept).await;
+        set_file_metadata(&state, repository, changed, metadata.changed_from).await;
+        set_file_metadata(&state, repository, discarded, metadata.added).await;
+        let signature = state
+            .serialize(repository.clone(), &fixture.test_repository.write_token)
+            .await
+            .expect("Failed to serialize the state");
+        (
+            signature,
+            EarlierSlots {
+                changed,
+                added: discarded,
+            },
+        )
+    }
+
+    /// The revision `earlier` with the file `added` in the slot of its discarded node, given the
+    /// blob [`SlotMetadata::added`], stored and read back.
+    async fn later_adding_in_the_unused_slot(
+        fixture: &Fixture,
+        earlier: Hash,
+        slots: &EarlierSlots,
+        metadata: &SlotMetadata,
+        edit: impl AsyncFnOnce(&Arc<State>),
+    ) -> Arc<State> {
+        let repository = &fixture.repository;
+        let state = State::deserialize(repository.clone(), earlier)
+            .await
+            .expect("Failed to deserialize the state");
+        let content = Address::zero_context_hash(fixture.leaf(30).await);
+        let added = state
+            .node_add(
+                repository.clone(),
+                ROOT_NODE,
+                file_node("added", content),
+                "added",
+            )
+            .await
+            .expect("Failed to add a file");
+        assert_eq!(added, slots.added, "the add takes the slot no node uses");
+        set_file_metadata(&state, repository, added, metadata.added).await;
+        edit(&state).await;
+        let signature = state
+            .serialize(repository.clone(), &fixture.test_repository.write_token)
+            .await
+            .expect("Failed to serialize the state");
+        State::deserialize(repository.clone(), signature)
+            .await
+            .expect("Failed to deserialize the state")
+    }
+
+    /// Whether the node blocks and the file metadata blocks at index 0 of `from` and `to` differ.
+    async fn blocks_changed(
+        repository: &Arc<RepositoryContext>,
+        from: &State,
+        to: &State,
+    ) -> (bool, bool) {
+        let (from_nodes, from_metadata) = from
+            .block_address_lists(repository.clone())
+            .await
+            .expect("Failed to read the block lists");
+        let (to_nodes, to_metadata) = to
+            .block_address_lists(repository.clone())
+            .await
+            .expect("Failed to read the block lists");
+        (
+            from_nodes.as_type_slice::<Hash>()[0] != to_nodes.as_type_slice::<Hash>()[0],
+            from_metadata.as_type_slice::<Hash>()[0] != to_metadata.as_type_slice::<Hash>()[0],
+        )
+    }
+
+    /// Checks that the blocks at index 0 of the revision `earlier` and of `state_to` change as
+    /// `changed` says, node block first, and that the collections [`Collection::New`] and
+    /// [`Collection::Recovery`] of `state_to` against `earlier` keep `expected` of the candidates of
+    /// `metadata`, reading one metadata blob for each two addresses of `expected`.
+    async fn assert_collected(
+        fixture: &Fixture,
+        earlier: Hash,
+        state_to: &Arc<State>,
+        metadata: &SlotMetadata,
+        changed: (bool, bool),
+        expected: &[Address],
+    ) {
+        let repository = &fixture.repository;
+        for collection in [Collection::New, Collection::Recovery] {
+            let state_from = State::deserialize(repository.clone(), earlier)
+                .await
+                .expect("Failed to deserialize the state");
+            assert_eq!(
+                blocks_changed(repository, &state_from, state_to).await,
+                changed
+            );
+            let tracker = Arc::new(StoreRequestTracker::default());
+            let collected = collect_fragments(
+                fixture.collecting.clone(),
+                state_from,
+                state_to.clone(),
+                collection,
+                tracker.clone(),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{collection:?} collects: {err:?}"));
+            assert_eq!(metadata.among(&collected), expected, "{collection:?}");
+            assert_eq!(
+                tracker.metadata_reads(),
+                expected.len() as u64 / 2,
+                "{collection:?}"
+            );
+        }
+    }
+
+    /// The metadata blob of a node added in a slot no node used, which the earlier revision held
+    /// for that slot, is collected with the leaf it names where the file metadata block changed,
+    /// beside the changed blob of a file of both revisions. The unchanged blob of a file of both
+    /// revisions and a blob in a slot no node uses in the later revision are not.
+    #[tokio::test]
+    async fn the_metadata_of_a_node_added_where_its_file_metadata_block_changed_is_collected() {
+        with_fixture(None, |fixture| async move {
+            let repository = fixture.repository.clone();
+            let metadata = SlotMetadata::new(&fixture).await;
+            let (earlier, slots) = earlier_with_an_unused_slot(&fixture, &metadata).await;
+            let unused_slot: NodeID = 200;
+            let state_to = later_adding_in_the_unused_slot(
+                &fixture,
+                earlier,
+                &slots,
+                &metadata,
+                async |state| {
+                    set_file_metadata(state, &repository, slots.changed, metadata.changed_to).await;
+                    set_file_metadata(state, &repository, unused_slot, metadata.unused).await;
+                },
+            )
+            .await;
+            let expected = metadata
+                .naming(&repository, &[metadata.changed_to, metadata.added])
+                .await;
+            assert_collected(
+                &fixture,
+                earlier,
+                &state_to,
+                &metadata,
+                (true, true),
+                &expected,
+            )
+            .await;
+        })
+        .await;
+    }
+
+    /// The metadata blob of a node added in a slot no node used, which the earlier revision held
+    /// for that slot, is collected with the leaf it names where the file metadata block is
+    /// unchanged and the node block changed. The unchanged blob of a file of both revisions is
+    /// not.
+    #[tokio::test]
+    async fn the_metadata_of_a_node_added_where_its_file_metadata_block_is_unchanged_is_collected()
+    {
+        with_fixture(None, |fixture| async move {
+            let repository = fixture.repository.clone();
+            let metadata = SlotMetadata::new(&fixture).await;
+            let (earlier, slots) = earlier_with_an_unused_slot(&fixture, &metadata).await;
+            let state_to =
+                later_adding_in_the_unused_slot(&fixture, earlier, &slots, &metadata, async |_| {})
+                    .await;
+            let expected = metadata.naming(&repository, &[metadata.added]).await;
+            assert_collected(
+                &fixture,
+                earlier,
+                &state_to,
+                &metadata,
+                (true, false),
+                &expected,
+            )
+            .await;
+        })
+        .await;
+    }
+
+    /// A changed node block whose file metadata block is unchanged, and where no node came into
+    /// use in a slot, has no metadata blob collected or read.
+    #[tokio::test]
+    async fn no_metadata_is_collected_where_only_the_node_block_changed_and_no_node_came_into_use()
+    {
+        with_fixture(None, |fixture| async move {
+            let repository = fixture.repository.clone();
+            let metadata = SlotMetadata::new(&fixture).await;
+            let (earlier, slots) = earlier_with_an_unused_slot(&fixture, &metadata).await;
+            let state_to = State::deserialize(repository.clone(), earlier)
+                .await
+                .expect("Failed to deserialize the state");
+            let content = Address::zero_context_hash(fixture.leaf(31).await);
+            state_to
+                .node_modify_staged(
+                    &repository,
+                    slots.changed,
+                    &Content {
+                        mode: 0o644,
+                        size: 10,
+                        address: content,
+                    },
+                )
+                .await
+                .expect("Failed to modify a file");
+            let signature = state_to
+                .serialize(repository.clone(), &fixture.test_repository.write_token)
+                .await
+                .expect("Failed to serialize the state");
+            let state_to = State::deserialize(repository.clone(), signature)
+                .await
+                .expect("Failed to deserialize the state");
+            assert_collected(&fixture, earlier, &state_to, &metadata, (true, false), &[]).await;
+        })
+        .await;
+    }
+
+    /// A changed file metadata block whose node block is unchanged has the blob of the slot that
+    /// changed collected, with the leaf it names, and not the blob of a slot no node uses.
+    #[tokio::test]
+    async fn the_changed_metadata_of_a_node_is_collected_where_its_node_block_is_unchanged() {
+        with_fixture(None, |fixture| async move {
+            let repository = fixture.repository.clone();
+            let metadata = SlotMetadata::new(&fixture).await;
+            let (earlier, slots) = earlier_with_an_unused_slot(&fixture, &metadata).await;
+            let state_to = State::deserialize(repository.clone(), earlier)
+                .await
+                .expect("Failed to deserialize the state");
+            set_file_metadata(&state_to, &repository, slots.changed, metadata.changed_to).await;
+            let signature = state_to
+                .serialize(repository.clone(), &fixture.test_repository.write_token)
+                .await
+                .expect("Failed to serialize the state");
+            let state_to = State::deserialize(repository.clone(), signature)
+                .await
+                .expect("Failed to deserialize the state");
+            let expected = metadata.naming(&repository, &[metadata.changed_to]).await;
+            assert_collected(
+                &fixture,
+                earlier,
+                &state_to,
+                &metadata,
+                (false, true),
+                &expected,
+            )
+            .await;
+        })
+        .await;
+    }
+
     /// A fragment list both a file's content and its metadata name is loaded once across the two
     /// walks of the collection, and its leaves collected.
     #[tokio::test]
@@ -5987,6 +6353,372 @@ mod collect_fragment_lists {
             let err = collected.expect_err("the input fails");
             assert!(err.is_disconnected(), "{err:?}");
             assert_eq!(fixture.loads_of(list), 0);
+        })
+        .await;
+    }
+
+    /// An input that yields an address and then an error, both ready, fails the walk with the
+    /// error, and the store is never asked to describe the address: the batch the error ends is
+    /// not started.
+    #[tokio::test]
+    async fn a_walk_whose_input_fails_after_an_address_describes_none() {
+        with_fixture(None, |fixture| async move {
+            let content = Address::zero_context_hash(fixture.leaf(1).await);
+            let walked = collect_streamed_addresses(
+                fixture.collecting.clone(),
+                futures::stream::iter([Ok(content), Err(StateError::from(Disconnected))]),
+                Collection::New,
+                Arc::new(StoreRequestTracker::default()),
+                &ListsSeen::default(),
+            )
+            .await;
+            let err = walked.expect_err("the input fails");
+            assert!(err.is_disconnected(), "{err:?}");
+            assert_eq!(fixture.calls_of(ImmutableCall::GetMetadata, content), 0);
+        })
+        .await;
+    }
+
+    /// Adds below `parent` of `state` `count` directories, each holding a file of each of
+    /// `files` stored leaves of its own, the seeds from `seed`, and returns their addresses.
+    async fn add_directories(
+        fixture: &Fixture,
+        state: &Arc<State>,
+        parent: NodeID,
+        count: usize,
+        files: usize,
+        seed: u64,
+    ) -> Vec<Address> {
+        let repository = &fixture.repository;
+        let mut contents = Vec::with_capacity(count * files);
+        for index in 0..count {
+            let name = format!("directory-{seed}-{index}");
+            let directory = state
+                .node_add(
+                    repository.clone(),
+                    parent,
+                    super::super::directory(&name),
+                    &name,
+                )
+                .await
+                .expect("Failed to add a directory");
+            for _ in 0..files {
+                let content =
+                    Address::zero_context_hash(fixture.leaf(seed + contents.len() as u64).await);
+                let name = format!("file-{}", contents.len());
+                state
+                    .node_add(
+                        repository.clone(),
+                        directory,
+                        file_node(&name, content),
+                        &name,
+                    )
+                    .await
+                    .expect("Failed to add a file");
+                contents.push(content);
+            }
+        }
+        contents
+    }
+
+    /// `state`, stored and read back as a pushed revision is.
+    async fn stored(fixture: &Fixture, state: &Arc<State>) -> Arc<State> {
+        let signature = state
+            .serialize(
+                fixture.repository.clone(),
+                &fixture.test_repository.write_token,
+            )
+            .await
+            .expect("Failed to serialize the state");
+        State::deserialize(fixture.repository.clone(), signature)
+            .await
+            .expect("Failed to deserialize the state")
+    }
+
+    /// The new file addresses a push of `state_to` against an empty revision collects, its tree
+    /// diff taking directories from `directories`, bounded by a timeout so that a walker left
+    /// waiting fails the test.
+    async fn collect_new_files(
+        fixture: &Fixture,
+        state_to: Arc<State>,
+        directories: &Arc<NewFileDirectories>,
+    ) -> Result<Vec<Address>, StateError> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            collect_new_file_addresses(
+                fixture.collecting.clone(),
+                State::new(),
+                state_to,
+                Collection::New,
+                Arc::new(StoreRequestTracker::default()),
+                &ListsSeen::default(),
+                directories.clone(),
+            ),
+        )
+        .await
+        .expect("the collection ends")
+    }
+
+    /// Waits until `ready` holds, under a timeout.
+    async fn wait_until(what: &str, ready: impl Fn() -> bool) {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while !ready() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+    }
+
+    /// Waits until the tree diff of a collection of a revision of `total` directories, the root
+    /// included, taking them from `directories`, has read as many as it reads ahead of a walk whose
+    /// descriptions `gate` holds: the root, those whose addresses the walk took, [`NEW_FILE_FEED`]
+    /// whose messages are queued and [`NEW_FILE_WALKERS`] whose walkers wait for room. Pauses
+    /// 10 ms, so that a tree diff reading more has time to show it, and checks the count again.
+    async fn wait_for_walkers_waiting_for_room(
+        gate: &CallGate,
+        directories: &NewFileDirectories,
+        total: usize,
+    ) {
+        let read = || total - directories.unread();
+        let expected = 1 + COLLECT_LOOKUPS + NEW_FILE_FEED + NEW_FILE_WALKERS;
+        wait_until("the walkers wait for room in the feed", || {
+            gate.held() == COLLECT_LOOKUPS
+                && directories.walking() >= NEW_FILE_WALKERS
+                && read() >= expected
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert_eq!(directories.walking(), NEW_FILE_WALKERS);
+        assert_eq!(read(), expected, "directories read");
+        assert_eq!(gate.held(), COLLECT_LOOKUPS);
+    }
+
+    /// A gate holding the descriptions of the addresses `held` holds once set.
+    fn description_gate() -> (Arc<CallGate>, Arc<Mutex<HashSet<Hash>>>) {
+        let held: Arc<Mutex<HashSet<Hash>>> = Arc::default();
+        let holds = held.clone();
+        let gate = CallGate::new(move |call, address| {
+            call == ImmutableCall::GetMetadata && holds.lock().unwrap().contains(&address.hash)
+        });
+        (gate, held)
+    }
+
+    /// While the walk of the fragments waits for its descriptions, the tree diff of a revision of
+    /// more directories of new files than the feed and the walk hold reads no more directories
+    /// than the walk takes addresses from, [`NEW_FILE_FEED`] messages queued and one for each of
+    /// the [`NEW_FILE_WALKERS`] walkers waiting for room, each walker holding one directory; and
+    /// every new file is collected once the descriptions pass.
+    #[tokio::test]
+    async fn the_tree_diff_reads_a_bounded_number_of_directories_ahead_of_the_walk() {
+        let (gate, held) = description_gate();
+        with_gated_fixture(None, Some(gate.clone()), |fixture| async move {
+            let count = COLLECT_LOOKUPS + NEW_FILE_FEED + NEW_FILE_WALKERS + 100;
+            let state = State::new();
+            let contents = add_directories(&fixture, &state, ROOT_NODE, count, 1, 0).await;
+            let state_to = stored(&fixture, &state).await;
+            held.lock()
+                .unwrap()
+                .extend(contents.iter().map(|content| content.hash));
+            let directories = Arc::new(NewFileDirectories::default());
+            let (collected, ()) =
+                tokio::join!(collect_new_files(&fixture, state_to, &directories), async {
+                    wait_for_walkers_waiting_for_room(&gate, &directories, count + 1).await;
+                    gate.open();
+                });
+            let collected = collected.expect("every new file is collected");
+            assert_eq!(sorted(collected), sorted(contents));
+            assert_eq!(Arc::strong_count(&directories), 1, "every walker has ended");
+        })
+        .await;
+    }
+
+    /// A directory of more new files than one message holds sends them all, in messages of at
+    /// most [`NEW_FILE_BATCH`] addresses.
+    #[tokio::test]
+    async fn a_directory_of_more_new_files_than_a_message_holds_is_sent_whole() {
+        with_fixture(None, |fixture| async move {
+            let state = State::new();
+            let contents =
+                add_directories(&fixture, &state, ROOT_NODE, 1, 2 * NEW_FILE_BATCH + 1, 0).await;
+            let state_to = stored(&fixture, &state).await;
+            let (addresses, mut sent) = tokio::sync::mpsc::channel(NEW_FILE_FEED);
+            let (failures, mut failed) = tokio::sync::mpsc::unbounded_channel();
+            let traversed = collect_new_file_fragments(
+                fixture.collecting.clone(),
+                State::new(),
+                state_to,
+                NewFileContents {
+                    addresses,
+                    failures,
+                },
+                Arc::new(NewFileDirectories::default()),
+            );
+            let ((), received) = tokio::join!(traversed, async {
+                let mut received = Vec::new();
+                while let Some(message) = sent.recv().await {
+                    assert!(
+                        message.len() <= NEW_FILE_BATCH,
+                        "{} addresses",
+                        message.len()
+                    );
+                    received.extend(message);
+                }
+                received
+            });
+            assert!(
+                failed.try_recv().is_err(),
+                "the tree diff records no failure"
+            );
+            assert_eq!(sorted(received), sorted(contents));
+        })
+        .await;
+    }
+
+    /// A walk of the fragments that fails while the walkers of the tree diff wait for room in the
+    /// feed fails the collection with its failure, and every walker ends: the one file of the root
+    /// is a fragment list whose load fails, its description held with those of the files of the
+    /// directories beside it until the walkers wait.
+    #[tokio::test]
+    async fn a_walk_that_fails_while_walkers_wait_for_room_ends_every_walker() {
+        let (gate, held) = description_gate();
+        with_gated_fixture(None, Some(gate.clone()), |fixture| async move {
+            let state = State::new();
+            let failing = fixture.leaf_list(0, 0).await;
+            state
+                .node_add(
+                    fixture.repository.clone(),
+                    ROOT_NODE,
+                    file_node("failing", failing),
+                    "failing",
+                )
+                .await
+                .expect("Failed to add a file");
+            let name = "wide";
+            let wide = state
+                .node_add(
+                    fixture.repository.clone(),
+                    ROOT_NODE,
+                    super::super::directory(name),
+                    name,
+                )
+                .await
+                .expect("Failed to add a directory");
+            let count = COLLECT_LOOKUPS + NEW_FILE_FEED + NEW_FILE_WALKERS + 100;
+            let contents = add_directories(&fixture, &state, wide, count, 1, 1).await;
+            let state_to = stored(&fixture, &state).await;
+            held.lock().unwrap().extend(
+                contents
+                    .iter()
+                    .chain([&failing])
+                    .map(|content| content.hash),
+            );
+            *fixture.refused.lock().unwrap() = Some((ImmutableCall::Get, failing));
+            let directories = Arc::new(NewFileDirectories::default());
+            let (collected, ()) =
+                tokio::join!(collect_new_files(&fixture, state_to, &directories), async {
+                    wait_for_walkers_waiting_for_room(&gate, &directories, count + 2).await;
+                    assert_eq!(
+                        fixture.calls_of(ImmutableCall::GetMetadata, failing),
+                        1,
+                        "the description of the failing list is held"
+                    );
+                    gate.open();
+                });
+            let err = collected.expect_err("the walk fails");
+            assert!(err.is_address_not_found(), "{err:?}");
+            assert_eq!(Arc::strong_count(&directories), 1, "every walker has ended");
+            assert_eq!(directories.walking(), 0);
+        })
+        .await;
+    }
+
+    /// A collection cancelled while the walkers of its tree diff wait for room in the feed
+    /// returns `Cancelled`, and every walker ends.
+    #[tokio::test]
+    async fn a_collection_cancelled_while_walkers_wait_for_room_ends_every_walker() {
+        let (gate, held) = description_gate();
+        with_gated_fixture(None, Some(gate.clone()), |fixture| async move {
+            let count = COLLECT_LOOKUPS + NEW_FILE_FEED + NEW_FILE_WALKERS + 100;
+            let state = State::new();
+            let contents = add_directories(&fixture, &state, ROOT_NODE, count, 1, 0).await;
+            let state_to = stored(&fixture, &state).await;
+            held.lock()
+                .unwrap()
+                .extend(contents.iter().map(|content| content.hash));
+            let cancellation = Cancellation::new();
+            let cancelled = Arc::new(
+                lore_revision::interface::ExecutionContext::new_client(
+                    lore_revision::interface::LoreGlobalArgs::default(),
+                    lore_revision::relay::EventDispatcher::no_dispatch(),
+                )
+                .with_cancellation(cancellation.clone()),
+            );
+            let directories = Arc::new(NewFileDirectories::default());
+            let collect: std::pin::Pin<Box<dyn Future<Output = _> + Send + '_>> =
+                Box::pin(LORE_CONTEXT.scope(
+                    cancelled,
+                    collect_new_files(&fixture, state_to, &directories),
+                ));
+            let (collected, ()) = tokio::join!(collect, async {
+                wait_for_walkers_waiting_for_room(&gate, &directories, count + 1).await;
+                cancellation.cancel();
+                gate.open();
+            });
+            let err = collected.expect_err("a cancelled collection returns no list");
+            assert!(err.is_cancelled(), "{err:?}");
+            assert_eq!(Arc::strong_count(&directories), 1, "every walker has ended");
+            assert_eq!(directories.walking(), 0);
+        })
+        .await;
+    }
+
+    /// A tree diff cancelled before its first directory, the root, is read sends `Cancelled`, and
+    /// no walker reads that directory's children: the store sees no read, though no node block of
+    /// the revision is loaded and the feed stays open.
+    #[tokio::test]
+    async fn a_tree_diff_cancelled_before_a_directory_is_read_reads_none_of_its_children() {
+        with_fixture(None, |fixture| async move {
+            let state = State::new();
+            add_directories(&fixture, &state, ROOT_NODE, 2, 1, 0).await;
+            let state_to = stored(&fixture, &state).await;
+            fixture.calls.lock().unwrap().clear();
+            let cancellation = Cancellation::new();
+            cancellation.cancel();
+            let cancelled = Arc::new(
+                lore_revision::interface::ExecutionContext::new_client(
+                    lore_revision::interface::LoreGlobalArgs::default(),
+                    lore_revision::relay::EventDispatcher::no_dispatch(),
+                )
+                .with_cancellation(cancellation),
+            );
+            let (addresses, mut sent) = tokio::sync::mpsc::channel(NEW_FILE_FEED);
+            let (failures, mut failed) = tokio::sync::mpsc::unbounded_channel();
+            let directories = Arc::new(NewFileDirectories::default());
+            LORE_CONTEXT
+                .scope(
+                    cancelled,
+                    collect_new_file_fragments(
+                        fixture.collecting.clone(),
+                        State::new(),
+                        state_to,
+                        NewFileContents {
+                            addresses,
+                            failures,
+                        },
+                        directories.clone(),
+                    ),
+                )
+                .await;
+            let err = failed.try_recv().expect("the tree diff sends its failure");
+            assert!(err.is_cancelled(), "{err:?}");
+            assert!(sent.try_recv().is_err(), "no address is sent");
+            assert_eq!(
+                *fixture.calls.lock().unwrap(),
+                vec![],
+                "no read of the root's children"
+            );
+            assert_eq!(Arc::strong_count(&directories), 1, "every walker has ended");
         })
         .await;
     }

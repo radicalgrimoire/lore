@@ -489,15 +489,66 @@ async fn a_block_added_after_a_serialize_reads_the_serialized_file_metadata_list
     );
 }
 
+/// A State caching its records and file metadata blocks, on a context whose remote cannot be
+/// connected to, succeeds without trying to connect where the local store holds every one.
+#[tokio::test]
+async fn caching_the_file_metadata_held_locally_needs_no_remote() {
+    LORE_CONTEXT
+        .scope(setup_test_execution(), async {
+            let (immutable, mutable) = lore_revision::repository::create_client_memory_stores()
+                .await
+                .expect("in-memory stores");
+            let writer = Arc::new(RepositoryContext::new_null_context(
+                immutable.clone(),
+                mutable.clone(),
+                allow_all_repositories(),
+            ));
+            let written = State::new();
+            set_file_metadata(&written, &writer, 0, 1, Hash::from([3u8; 32])).await;
+            let signature = written
+                .serialize(
+                    writer.clone(),
+                    &RepositoryWriteToken::in_memory(&InMemoryMarker),
+                )
+                .await
+                .expect("the State serializes");
+
+            let connects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let unreachable = crate::immutable::serving::counted_connect(
+                &connects,
+                Err(lore_transport::ProtocolError::from(Disconnected)),
+            );
+            let repository = Arc::new(RepositoryContext::new_with_state(
+                None,
+                immutable,
+                mutable,
+                writer.id,
+                InstanceId::default(),
+                lore_revision::repository::RemoteState::Pending(unreachable),
+                Arc::default(),
+                None,
+            ));
+            let state = State::deserialize(repository.clone(), signature)
+                .await
+                .expect("the State loads");
+
+            let cached = state.cache_fragments(repository.clone(), true).await;
+
+            assert!(cached.is_ok(), "got {cached:?}");
+            assert_eq!(connects.load(std::sync::atomic::Ordering::SeqCst), 0);
+        })
+        .await;
+}
+
 /// A store that holds every get of the hashes it is told to hold until released, answers every get
-/// of the hashes it is told to refuse as missing, and the next gets of those it is told to fail
-/// with the error it is given, and counts every get.
+/// of the hashes it is told to refuse as missing, and of those it is told to fail with the error it
+/// is given, until told to answer them, and counts every get.
 pub(crate) struct HoldingStore {
     inner: Arc<dyn lore_storage::ImmutableStore>,
     held: std::sync::Mutex<Vec<Hash>>,
     refused: std::sync::Mutex<Vec<Hash>>,
-    /// Each hash whose next gets fail, how many more, and the error they answer.
-    failing: std::sync::Mutex<Vec<(Hash, usize, lore_storage::StoreError)>>,
+    /// Each hash whose gets fail, and the error they answer.
+    failing: std::sync::Mutex<Vec<(Hash, lore_storage::StoreError)>>,
     released: tokio::sync::Notify,
     gets: std::sync::atomic::AtomicUsize,
 }
@@ -549,29 +600,37 @@ impl HoldingStore {
         })
     }
 
-    /// Answers every later get of `hash` as missing.
+    /// Answers every later get of `hash` as missing, until told to [`answer`](Self::answer) it.
     pub(crate) fn refuse(&self, hash: Hash) {
         self.refused.lock().expect("refused hashes").push(hash);
     }
 
-    /// Answers the next `count` gets of `hash` with `error`, and those after them as the store it
-    /// wraps does.
-    pub(crate) fn fail_next(&self, hash: Hash, count: usize, error: lore_storage::StoreError) {
-        (self.failing.lock().expect("failing hashes")).push((hash, count, error));
+    /// Answers every later get of `hash` with `error`, until told to [`answer`](Self::answer) it.
+    pub(crate) fn fail(&self, hash: Hash, error: lore_storage::StoreError) {
+        (self.failing.lock().expect("failing hashes")).push((hash, error));
     }
 
-    /// The error a get of `hash` answers in place of the store it wraps, spending a failure of it
-    /// where it is told to fail: missing where it is refused.
+    /// Ends the refusal and the failure of `hash`, so later gets of it pass to the store it wraps,
+    /// still waiting while it is held.
+    pub(crate) fn answer(&self, hash: Hash) {
+        self.refused
+            .lock()
+            .expect("refused hashes")
+            .retain(|refused| *refused != hash);
+        (self.failing.lock().expect("failing hashes")).retain(|(failing, _)| *failing != hash);
+    }
+
+    /// The error a get of `hash` answers in place of the store it wraps: missing where it is
+    /// refused.
     fn failure(&self, hash: &Hash) -> Option<lore_storage::StoreError> {
         if self.refused.lock().expect("refused hashes").contains(hash) {
             return Some(lore_storage::StoreError::from(lore_base::error::NotFound));
         }
-        let mut failing = self.failing.lock().expect("failing hashes");
-        let (_, left, error) = failing
-            .iter_mut()
-            .find(|(failing, left, _)| failing == hash && *left > 0)?;
-        *left -= 1;
-        Some(error.clone())
+        let failing = self.failing.lock().expect("failing hashes");
+        failing
+            .iter()
+            .find(|(failing, _)| failing == hash)
+            .map(|(_, error)| error.clone())
     }
 
     pub(crate) fn gets(&self) -> usize {
@@ -811,8 +870,26 @@ async fn a_save_whose_address_list_read_fails_joins_its_block_writes() {
     );
 }
 
-/// A node block read the store fails, though it answers the reads after, fails with the store's
-/// answer: the block is in the current format, so no older format's read answers in its place.
+/// The output of `read`, and the gets of `store` it made where no store of content in `address`'s
+/// bucket of [`lore_storage::write::stores_landed`] landed while it ran. A read that misses probes
+/// the store again where one may have landed, by any store in the process, so only where none did
+/// does the count follow from the read alone.
+async fn gets_with_no_store_landing<T>(
+    store: &HoldingStore,
+    address: Address,
+    read: impl std::future::Future<Output = T>,
+) -> (T, Option<usize>) {
+    let landed = lore_storage::write::stores_landed(address);
+    let gets = store.gets();
+    let output = read.await;
+    let made = store.gets() - gets;
+    let none_landed = lore_storage::write::stores_landed(address) == landed;
+    (output, none_landed.then_some(made))
+}
+
+/// A node block read the store answers as missing, however many times the read asks it, fails
+/// with the store's answer, asking the store once where no store may have landed meanwhile, and a
+/// read made once the store answers reads the block.
 #[tokio::test]
 async fn a_node_block_read_the_store_fails_fails_with_the_stores_answer() {
     let backing = null_repository().await;
@@ -825,26 +902,36 @@ async fn a_node_block_read_the_store_fails_fails_with_the_stores_answer() {
         .await
         .expect("the block writes");
     let (store, repository) = holding_repository(&backing).await;
-    let missing = lore_storage::StoreError::from(lore_base::error::NotFound);
-    store.fail_next(address.hash, 1, missing);
+    store.refuse(address.hash);
 
     let state = State::new();
-    let failed = NodeBlock::deserialize(repository.clone(), &state, address)
-        .await
-        .map(|_| ())
-        .expect_err("the store fails the read");
+    let (read, gets) = gets_with_no_store_landing(
+        &store,
+        address,
+        NodeBlock::deserialize(repository.clone(), &state, address),
+    )
+    .await;
+    let failed = read.map(|_| ()).expect_err("the store fails the read");
     assert!(
         failed.is_address_not_found(),
         "the store's answer: {failed}"
     );
+    if let Some(gets) = gets {
+        assert_eq!(
+            gets, 1,
+            "a miss reads no older format and asks the store once"
+        );
+    }
+    store.answer(address.hash);
     NodeBlock::deserialize(repository, &state, address)
         .await
         .expect("the block reads once the store answers");
 }
 
 /// A node block read the store fails as internal, through reads that report a failed local read,
-/// fails with the store's error, though the store answers the reads after: the read in the smaller
-/// format refuses the content as larger, so the block is of neither older format.
+/// fails with the store's error, however many times the read asks the store, asking it twice in
+/// the current format and twice in the smaller one where no store may have landed meanwhile, and a
+/// read made once the store answers reads the block.
 #[tokio::test]
 async fn a_node_block_read_the_store_fails_as_internal_fails_with_the_stores_error() {
     let backing = null_repository().await;
@@ -858,20 +945,24 @@ async fn a_node_block_read_the_store_fails_as_internal_fails_with_the_stores_err
         .expect("the block writes");
     let (store, repository) = strict_holding_repository(&backing).await;
     let failure = lore_storage::StoreError::internal("a read the test fails");
-    store.fail_next(address.hash, 2, failure);
-    let gets = store.gets();
+    store.fail(address.hash, failure);
 
     let state = State::new();
-    let failed = NodeBlock::deserialize(repository.clone(), &state, address)
-        .await
-        .map(|_| ())
-        .expect_err("the store fails the read");
+    let (read, gets) = gets_with_no_store_landing(
+        &store,
+        address,
+        NodeBlock::deserialize(repository.clone(), &state, address),
+    )
+    .await;
+    let failed = read.map(|_| ()).expect_err("the store fails the read");
     assert!(failed.is_internal(), "the store's error: {failed}");
-    assert_eq!(
-        store.gets() - gets,
-        3,
-        "the strict read probes the store twice, then the smaller format's read reaches the block"
-    );
+    if let Some(gets) = gets {
+        assert_eq!(
+            gets, 4,
+            "the strict read probes the store twice in the current format, then twice in the smaller"
+        );
+    }
+    store.answer(address.hash);
     NodeBlock::deserialize(repository, &state, address)
         .await
         .expect("the block reads once the store answers");
@@ -904,8 +995,9 @@ async fn a_name_table_collection_takes_a_v2_blocks_name_table() {
 }
 
 /// A collection of the name tables of node blocks whose block read the store fails, through reads
-/// that report a failed local read, fails with the store's error, though the store answers the
-/// reads after.
+/// that report a failed local read, fails with the store's error, however many times the read asks
+/// the store, probing it twice and reading no older format where no store may have landed
+/// meanwhile, and a collection made once the store answers reads the block.
 #[tokio::test]
 async fn a_name_table_collection_the_store_fails_fails_with_the_stores_error() {
     LORE_CONTEXT
@@ -921,12 +1013,23 @@ async fn a_name_table_collection_the_store_fails_fails_with_the_stores_error() {
                 .expect("the block writes");
             let (store, repository) = strict_holding_repository(&backing).await;
             let failure = lore_storage::StoreError::from(lore_base::error::Disconnected);
-            store.fail_next(address.hash, 2, failure);
+            store.fail(address.hash, failure);
 
-            let failed = collect_name_fragments(repository.clone(), vec![address])
-                .await
-                .expect_err("the store fails the read");
+            let (read, gets) = gets_with_no_store_landing(
+                &store,
+                address,
+                collect_name_fragments(repository.clone(), vec![address]),
+            )
+            .await;
+            let failed = read.expect_err("the store fails the read");
             assert!(failed.is_disconnected(), "the store's error: {failed}");
+            if let Some(gets) = gets {
+                assert_eq!(
+                    gets, 2,
+                    "the strict read probes the store twice, then gives up"
+                );
+            }
+            store.answer(address.hash);
             collect_name_fragments(repository, vec![address])
                 .await
                 .expect("the block reads once the store answers");
@@ -1552,6 +1655,38 @@ async fn what_one_comparison_established_answers_the_next() {
     ));
 }
 
+/// A comparison of a cancelled call that chunks the file to hash it, as one above the minimum
+/// fragment size whose stored object cannot be read does, fails as cancelled.
+#[tokio::test]
+async fn a_cancelled_comparison_that_chunks_the_file_fails_as_cancelled() {
+    let dir = lore_base::test_util::TempDir::new("lore-state-cancelled-comparison-");
+    let repository = working_tree_repository(dir.path()).await;
+    let content = pseudo_random_bytes(2 * lore_storage::FRAGMENT_SIZE_MINIMUM);
+    let path = write_working_file(&repository, "hashed.bin", &content).await;
+    let operation = working_operation(&repository).await;
+    let mut node = content_node(&content);
+    node.address = Address::zero_context_hash(Hash::hash_buffer(b"an address nothing stores"));
+
+    let cancellation = lore_revision::runtime::Cancellation::new();
+    cancellation.cancel();
+    let err = LORE_CONTEXT
+        .scope(
+            crate::helper::cancellable_test_execution(cancellation),
+            file_matches_node(
+                repository.clone(),
+                &node,
+                node.size,
+                0,
+                &path,
+                &operation,
+                &lore_storage::ContentHashes::default(),
+            ),
+        )
+        .await
+        .expect_err("a cancelled comparison that chunks the file answers nothing");
+    assert!(err.is_cancelled(), "{err:?}");
+}
+
 /// A file written right after [`time_before_next_write`] carries a later time, so a time recorded
 /// for content served from elsewhere never matches the file a later write puts at the path.
 /// Each round can write within the millisecond the time was taken in. The probe directory is
@@ -1640,8 +1775,9 @@ async fn a_file_written_after_the_wait_until_settled_carries_a_later_time() {
     );
 }
 
-/// A wait the limit ends, for a time the filesystem never stamps past, reports it did not settle
-/// and leaves no probe behind. Each round can reach the limit with a probe in flight.
+/// A wait the limit ends, for a time the filesystem never stamps past, lasts the whole limit,
+/// reports it did not settle and leaves no probe behind. Each round can reach the limit with a
+/// probe in flight, or within its last poll interval.
 #[tokio::test]
 async fn a_wait_that_does_not_settle_removes_its_probe() {
     let dir = lore_base::test_util::TempDir::new("lore-state-test-");
@@ -1651,9 +1787,15 @@ async fn a_wait_that_does_not_settle_removes_its_probe() {
         .await
         .expect("create the probe directory");
     for round in 0..64u8 {
+        let began = std::time::Instant::now();
         assert!(
             !wait_until_settled(&probe, u64::MAX).await,
             "round {round}: settled past the last time"
+        );
+        let waited = began.elapsed();
+        assert!(
+            waited >= MODIFIED_TIME_SETTLE_LIMIT,
+            "round {round}: gave up after {waited:?}"
         );
         assert_eq!(
             std::fs::read_dir(&probe)
@@ -1662,6 +1804,41 @@ async fn a_wait_that_does_not_settle_removes_its_probe() {
             0,
             "round {round}: the probe is removed"
         );
+    }
+}
+
+/// A clock that moves past the recorded time only at the deadline is seen: the poll probes once
+/// more once the deadline has passed, rather than giving up within its last interval. Paused
+/// time puts every sleep exactly where the poll asked for it.
+#[tokio::test(start_paused = true)]
+async fn a_poll_sees_a_clock_that_moves_on_at_its_deadline() {
+    let deadline = tokio::time::Instant::now() + MODIFIED_TIME_SETTLE_LIMIT;
+    let mut probes = 0u32;
+    let settled = poll_until_settled(deadline, 7, || {
+        probes += 1;
+        std::future::ready(Some(if tokio::time::Instant::now() >= deadline {
+            8
+        } else {
+            7
+        }))
+    })
+    .await;
+    assert!(settled, "not settled after {probes} probes");
+}
+
+/// A poll whose deadline passed before it began still probes once, and answers what it read.
+#[tokio::test(start_paused = true)]
+async fn a_poll_past_its_deadline_probes_once() {
+    let deadline = tokio::time::Instant::now();
+    tokio::time::advance(MODIFIED_TIME_SETTLE_LIMIT).await;
+    for (stamp, settled) in [(Some(8), true), (Some(7), false), (None, false)] {
+        let mut probes = 0u32;
+        let answered = poll_until_settled(deadline, 7, || {
+            probes += 1;
+            std::future::ready(stamp)
+        })
+        .await;
+        assert_eq!((answered, probes), (settled, 1), "{stamp:?}");
     }
 }
 
@@ -2007,6 +2184,201 @@ async fn a_removal_takes_every_row_it_selects_out_of_the_link_list() {
         .map(|row| (row.repository(), row.local_node()))
         .collect();
     assert_eq!(rows, vec![(link_id(2), 3), (link_id(1), 4)]);
+}
+
+/// A registration of several rows in one edit replaces the row of a repository and node the
+/// registry holds, appends the others in order, and leaves the other rows as they were.
+#[tokio::test]
+async fn a_registration_replaces_the_rows_it_holds_and_appends_the_others() {
+    with_state(|repository, state| async move {
+        for (link, node) in [(1, 2), (2, 3)] {
+            state
+                .link_add(
+                    repository.clone(),
+                    link_id(link),
+                    BranchId::default(),
+                    Hash::from([link; 32]),
+                    node,
+                    LinkFlags::NoFlags,
+                )
+                .await
+                .expect("adding a link");
+        }
+        let branch = BranchId::from([7u8; 16]);
+        let flags = LinkFlags::DisableAutoFollow.bits();
+
+        state
+            .link_register(
+                repository.clone(),
+                &[
+                    LinkReference::new(link_id(3), branch, Hash::from([3u8; 32]), 5, flags),
+                    LinkReference::new(link_id(1), branch, Hash::from([9u8; 32]), 2, flags),
+                    LinkReference::new(link_id(3), branch, Hash::from([3u8; 32]), 6, flags),
+                ],
+            )
+            .await
+            .expect("registering the rows");
+
+        let rows: Vec<(RepositoryId, NodeID, Hash, BranchId, u32)> = state
+            .link_list(repository)
+            .await
+            .expect("reading the registry")
+            .iter()
+            .map(|row| {
+                (
+                    row.repository(),
+                    row.local_node(),
+                    row.signature(),
+                    row.branch(),
+                    row.flags(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (link_id(1), 2, Hash::from([9u8; 32]), branch, flags),
+                (link_id(2), 3, Hash::from([2u8; 32]), BranchId::default(), 0),
+                (link_id(3), 5, Hash::from([3u8; 32]), branch, flags),
+                (link_id(3), 6, Hash::from([3u8; 32]), branch, flags),
+            ]
+        );
+    })
+    .await;
+}
+
+/// A registration notes every repository it registers a row of, so a save of a changed tree refuses
+/// the rows of one it leaves disagreeing on their flags.
+#[tokio::test]
+async fn a_registration_leaving_a_repositorys_rows_disagreeing_is_refused_on_save() {
+    with_state(|repository, state| async move {
+        let mounted = add(&state, &repository, ROOT_NODE, file("mounted"), "mounted").await;
+        state
+            .link_add(
+                repository.clone(),
+                link_id(1),
+                BranchId::default(),
+                Hash::from([1u8; 32]),
+                mounted,
+                LinkFlags::NoFlags,
+            )
+            .await
+            .expect("adding a link");
+        let state = reload(&state, &repository).await;
+        let added = add(&state, &repository, ROOT_NODE, file("added"), "added").await;
+        state
+            .link_register(
+                repository.clone(),
+                &[LinkReference::new(
+                    link_id(1),
+                    BranchId::default(),
+                    Hash::from([1u8; 32]),
+                    added,
+                    LinkFlags::DisableAutoFollow.bits(),
+                )],
+            )
+            .await
+            .expect("registering the row");
+
+        let token = RepositoryWriteToken::in_memory(&InMemoryMarker);
+        let refused = state
+            .serialize(repository, &token)
+            .await
+            .expect_err("the rows disagree");
+        assert!(refused.is_link_pins_diverge(), "{refused}");
+    })
+    .await;
+}
+
+/// A registration on a registry at its row limit registers a row replacing one the registry
+/// holds, the registry keeping its count.
+#[tokio::test]
+async fn a_registration_on_a_full_registry_replaces_a_row_it_holds() {
+    with_state(|repository, state| async move {
+        let limit = lore_revision::state::MAX_LINK_COUNT;
+        let rows: Vec<LinkReference> = (0..limit as u32)
+            .map(|node| {
+                LinkReference::new(link_id(1), BranchId::default(), Hash::default(), node, 0)
+            })
+            .collect();
+        state
+            .link_register(repository.clone(), &rows)
+            .await
+            .expect("filling the registry");
+        let replacing = LinkReference::new(
+            link_id(1),
+            BranchId::default(),
+            Hash::default(),
+            0,
+            LinkFlags::DisableAutoFollow.bits(),
+        );
+
+        state
+            .link_register(repository.clone(), &[replacing])
+            .await
+            .expect("replacing a row of a full registry");
+
+        let registry = state
+            .link_list(repository)
+            .await
+            .expect("reading the registry");
+        assert_eq!(registry.len(), limit);
+        assert_eq!(
+            (registry[0].local_node(), registry[0].flags()),
+            (0, LinkFlags::DisableAutoFollow.bits())
+        );
+    })
+    .await;
+}
+
+/// A registration that would take the registry past its row limit is refused as oversized, and
+/// registers none of its rows: neither those it appends nor the one it would replace.
+#[tokio::test]
+async fn a_registration_past_the_row_limit_registers_nothing() {
+    with_state(|repository, state| async move {
+        let held = (link_id(2), u32::MAX - 1);
+        state
+            .link_add(
+                repository.clone(),
+                held.0,
+                BranchId::default(),
+                Hash::default(),
+                held.1,
+                LinkFlags::NoFlags,
+            )
+            .await
+            .expect("adding a link");
+        let replacing = LinkReference::new(
+            held.0,
+            BranchId::default(),
+            Hash::default(),
+            held.1,
+            LinkFlags::DisableAutoFollow.bits(),
+        );
+        let rows: Vec<LinkReference> = std::iter::once(replacing)
+            .chain(
+                (0..lore_revision::state::MAX_LINK_COUNT as u32).map(|node| {
+                    LinkReference::new(link_id(1), BranchId::default(), Hash::default(), node, 0)
+                }),
+            )
+            .collect();
+
+        let refused = state
+            .link_register(repository.clone(), &rows)
+            .await
+            .expect_err("past the limit");
+
+        assert!(refused.is_oversized(), "{refused}");
+        let registry: Vec<(RepositoryId, NodeID, u32)> = state
+            .link_list(repository)
+            .await
+            .expect("reading the registry")
+            .iter()
+            .map(|row| (row.repository(), row.local_node(), row.flags()))
+            .collect();
+        assert_eq!(registry, vec![(held.0, held.1, LinkFlags::NoFlags.bits())]);
+    })
+    .await;
 }
 
 /// Replacing the row of a link the registry doesn't hold fails as not found, and leaves the

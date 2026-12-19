@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 //! Lookups and commands whose remote refuses the caller fail with the refusal.
 
-use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::Weak;
 use std::sync::atomic::AtomicUsize;
@@ -73,7 +72,9 @@ use lore_revision::revision::history::require_remote_latest;
 use lore_revision::revision::restore::RestoreOptions;
 use lore_revision::stage::StageOptions;
 use lore_revision::state::State;
-use lore_revision::util::path::RelativePath;
+use lore_storage::StoreError;
+use lore_storage::test_util::HookedStore;
+use lore_storage::test_util::StoreCall;
 use lore_transport::BranchListResponse;
 use lore_transport::BranchPushError;
 use lore_transport::BranchPushResponse;
@@ -144,6 +145,9 @@ pub(crate) enum BranchQueryAnswer {
     /// The branch with this metadata and no latest at the first query, and a cancel of the call
     /// at every later one.
     KnownThenCancelled(Hash),
+    /// A cancel of the call at the first query, and the branch at this latest revision at every
+    /// later one.
+    CancelledThenLatest(Hash),
 }
 
 /// What a [`RefusingRevision`] answers a revision listing with.
@@ -238,7 +242,12 @@ impl Revision for RefusingRevision {
         let asked = self.queries.fetch_add(1, Ordering::SeqCst);
         let latest = match self.answer {
             BranchQueryAnswer::Refusal => return Err(refusal()),
-            BranchQueryAnswer::Latest(latest) => latest,
+            BranchQueryAnswer::CancelledThenLatest(_) if asked == 0 => {
+                return Err(ProtocolError::from(Cancelled));
+            }
+            BranchQueryAnswer::Latest(latest) | BranchQueryAnswer::CancelledThenLatest(latest) => {
+                latest
+            }
             BranchQueryAnswer::NotFound => return Err(ProtocolError::from(NotFound)),
             BranchQueryAnswer::Unauthenticated => {
                 return Err(ProtocolError::from(NotAuthenticated));
@@ -908,6 +917,54 @@ async fn a_commit_through_a_link_makes_the_followed_branch_and_a_failed_one_take
     .await;
 }
 
+/// A read of the followed branch's metadata in the linked repository holding the link that a
+/// cancel of the call stops fails the making of the branch, and makes no branch from the instance
+/// root's metadata.
+#[tokio::test]
+async fn a_cancelled_read_of_the_holders_branch_makes_no_followed_branch() {
+    Box::pin(with_execution(async {
+        let (root, tempdir) = committed_repository("", &[]).await;
+        let (pin, branch) = lore_revision::instance::load_current_anchor_boxed(&root)
+            .await
+            .expect("loading the current anchor");
+        let holder_id = RepositoryId::from(uuid::Uuid::now_v7());
+        let (holder_metadata, _) =
+            branch::mutable_key(root.salt(), branch::METADATA, holder_id, branch);
+        let cancelling = HookedStore::wrap(
+            root.try_mutable_store_arc().expect("a writable repository"),
+            move |call, key, _| match call {
+                StoreCall::Load if key == holder_metadata => Err(StoreError::from(Cancelled)),
+                _ => Ok(()),
+            },
+            None,
+        );
+        let over = Arc::new(RepositoryContext::new(
+            default_repository_creation_args(root.immutable_store(), cancelling)
+                .with_path(tempdir.path())
+                .with_id(root.id)
+                .with_instance_id(root.instance_id),
+        ));
+        let holder = over.to_link_context(holder_id).await;
+        let linked = context_with_remote(
+            RepositoryId::from(uuid::Uuid::now_v7()),
+            RemoteState::Offline,
+        )
+        .await;
+
+        let made = branch::make_followed_branch(&holder, &linked, branch, pin).await;
+
+        assert!(
+            made.as_ref().is_err_and(|err| err.is_cancelled()),
+            "{made:?}"
+        );
+        let absent = branch::metadata_local(linked.clone(), branch)
+            .await
+            .expect_err("no branch was made in the linked repository");
+        assert!(absent.is_branch_not_found(), "{absent}");
+    }))
+    .await;
+}
+
 /// The remote latest query reports a refusal of the caller's login, at the connect or at the query,
 /// as one, and a refusal of access to the repository as unauthorized only.
 #[tokio::test]
@@ -961,7 +1018,9 @@ async fn a_remote_latest_query_reports_a_refused_login() {
         ];
         for (name, remote, expected) in cases {
             let context = context_with_remote(repository, remote).await;
-            let remote = resolve_remote_latest(&context, BranchId::from([1; 16])).await;
+            let remote = resolve_remote_latest(&context, BranchId::from([1; 16]))
+                .await
+                .expect(name);
             assert_eq!(remote, expected, "{name}");
         }
     }))
@@ -1564,7 +1623,29 @@ async fn merging_into_a_branch_reports_the_refusal() {
                 link: None,
                 ignore_links: false,
                 inherit_metadata: MetadataInherit::default(),
+                metadata: Default::default(),
             },
+        )
+        .await
+        .expect_err("the remote refuses the connect");
+        assert!(error.is_not_authorized(), "{error:?}");
+    }))
+    .await;
+}
+
+/// The check of `merge into` that this branch holds the target's latest revision reports the
+/// remote's refusal of a revision its history walk reads, rather than refusing the target as
+/// advanced.
+#[tokio::test]
+async fn the_history_walk_of_a_merge_into_reports_the_refusal() {
+    Box::pin(with_execution(async {
+        let instance = refused_instance().await;
+        let error = branch::merge::refuse_unmerged_target(
+            &instance.repository,
+            BranchId::from([1; 16]),
+            Hash::from([7; 32]),
+            Hash::from([8; 32]),
+            Hash::from([9; 32]),
         )
         .await
         .expect_err("the remote refuses the connect");
@@ -2267,12 +2348,11 @@ async fn a_link_cycle_check_skips_a_repository_refusing_the_caller() {
             )
             .await
             .expect("adding a link");
-        let mount = RelativePath::from_str("mount").expect("a path");
-
-        refuse_link_cycle(&link, &state, &[linked_repository()], &mount)
+        let refused = refuse_link_cycle(&link, &state, &[linked_repository()], "mount")
             .await
             .expect_err("a holder linked directly is refused");
-        refuse_link_cycle(&link, &state, &[], &mount)
+        assert!(refused.is_invalid_arguments(), "{refused}");
+        refuse_link_cycle(&link, &state, &[], "mount")
             .await
             .expect("the refusing repository is skipped");
     })

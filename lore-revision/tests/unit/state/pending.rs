@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
-//! Tests for the C API tier: the delete's marks and its pending queue with the commit's drain,
-//! and the add, modify and restore that refuse what a delete took under their locks (H18).
+//! Tests for the C API tier: the delete's marks and its pending queue with the commit's drain, and
+//! the add, modify and restore that refuse what a delete took under their locks (the hazard A
+//! delete freeing under a shared claim).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -284,7 +285,7 @@ async fn a_pending_discard_notes_the_link_nodes_it_marks() {
 }
 
 /// A pending discard registers each block its marks turn dirty, so a save writes them: here
-/// block 1, loaded clean and held in memory (C14).
+/// block 1, loaded clean and held in memory.
 #[tokio::test]
 async fn a_pending_discard_registers_the_clean_blocks_it_marks() {
     with_state(|repository, written| async move {
@@ -486,6 +487,43 @@ async fn a_staged_modify_refused_marks_nothing() {
         let dir = record(&state, &repository, t).await;
         assert!(!dir.is_staged() && !dir.is_dirty(), "{:x}", dir.flags);
         assert!(!state.has_unfinished_change());
+    })
+    .await;
+}
+
+/// A restore for a caller holding the moves permit takes back a node below an added directory,
+/// which a restore that takes the permit itself would wait for, under the permit the caller holds.
+#[tokio::test]
+async fn a_restore_holding_the_moves_permit_takes_back_a_node_below_an_added_directory() {
+    with_state(|repository, state| async move {
+        let d = added(&state, &repository, ROOT_NODE, directory("d"), "d").await;
+        let b = add(&state, &repository, d, file("b"), "b").await;
+        state
+            .node_mark(&repository, b, DELETED)
+            .await
+            .expect("b's deletion");
+        let content = Content {
+            mode: 0o644,
+            size: 3,
+            ..Content::default()
+        };
+        let permit = state.moves_permit().await.expect("the moves permit");
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            state.node_restore_holding(&repository, b, &content, &permit),
+        )
+        .await
+        .expect("the restore takes no second permit")
+        .expect("b restores below the added directory");
+
+        drop(permit);
+        let node = record(&state, &repository, b).await;
+        assert!(
+            node.is_staged_modify() && node.is_dirty_modify(),
+            "{:x}",
+            node.flags
+        );
     })
     .await;
 }

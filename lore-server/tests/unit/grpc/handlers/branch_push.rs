@@ -544,6 +544,31 @@ async fn push_linear_revisions(
     signatures
 }
 
+/// Pushes `revision` to `branch`, storing it onto the latest revision.
+async fn push_revision(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
+    revision: Hash,
+) -> Result<PushResult, tonic::Status> {
+    push(
+        repository.clone(),
+        None,
+        branch,
+        revision,
+        crate::util::test_support::PUSH_ANY,
+        false,
+        false,
+        DEFAULT_HISTORY_STEP_SIZE,
+        RevisionListAcceleration::default(),
+        &mut PushReport::new(
+            PushHandler::Legacy,
+            Default::default(),
+            DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+        ),
+    )
+    .await
+}
+
 /// Push a merge revision whose `parent_other` carries a much higher
 /// revision number, so the branch's revision number jumps to
 /// `other_revision_number + 1` and skips the numbers in between.
@@ -1802,6 +1827,114 @@ mod push {
             }))
             .await;
         }
+    }
+
+    /// Sets the file metadata blob of `node` in `state` to `metadata`.
+    async fn set_file_metadata(
+        repository: &Arc<RepositoryContext>,
+        state: &State,
+        node: NodeID,
+        metadata: Hash,
+    ) {
+        let metadata_node = node_to_file_metadata(node);
+        let block_index = NodeFileMetadataBlock::index(metadata_node);
+        let block = state
+            .block_file_metadata(repository.clone(), block_index)
+            .await
+            .expect("Failed to read the file metadata block");
+        block
+            .write()
+            .node(NodeFileMetadata::index(metadata_node))
+            .metadata = metadata;
+        block.write().mark_dirty();
+        state.block_file_metadata_modified(block, block_index);
+        state.mark_dirty();
+    }
+
+    /// A push adding a file in a slot no node of its parent uses, whose metadata blob the parent
+    /// held for that slot and the server does not hold, is refused naming the blob's address,
+    /// and leaves the latest revision.
+    #[tokio::test]
+    async fn a_node_added_in_a_slot_holding_its_metadata_unused_names_the_missing_blob() {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = Arc::new(RepositoryContext::new_server_context(
+                immutable_store,
+                mutable_store,
+                random::<RepositoryId>(),
+                allow_all_repositories(),
+            ));
+            let branch = create_test_branch(&repository).await;
+            let blob = random::<Hash>();
+            let file = |name: &str| Node {
+                flags: NodeFlags::File.bits(),
+                name_hash: lore_storage::hash::hash_string(name),
+                ..Default::default()
+            };
+
+            let parent =
+                new_revision(&repository, branch, Hash::default(), Hash::default(), 1).await;
+            let discarded = parent
+                .node_add(
+                    repository.clone(),
+                    ROOT_NODE,
+                    file("discarded"),
+                    "discarded",
+                )
+                .await
+                .expect("node_add");
+            state::node_discard_fused(parent.clone(), repository.clone(), discarded)
+                .await
+                .expect("discard the node");
+            set_file_metadata(&repository, &parent, discarded, blob).await;
+            parent
+                .serialize(repository.clone(), &get_write_token())
+                .await
+                .expect("serialize state");
+            let latest = push_revision(&repository, branch, parent.revision())
+                .await
+                .expect("a blob in a slot no node uses is not collected")
+                .revision;
+
+            let state = State::deserialize(repository.clone(), latest)
+                .await
+                .expect("load the parent");
+            state.set_parent_self(latest);
+            state.set_revision_number(2);
+            let added = state
+                .node_add(repository.clone(), ROOT_NODE, file("added"), "added")
+                .await
+                .expect("node_add");
+            assert_eq!(added, discarded, "the add takes the slot no node uses");
+            set_file_metadata(&repository, &state, added, blob).await;
+            state
+                .serialize(repository.clone(), &get_write_token())
+                .await
+                .expect("serialize state");
+
+            let Err(status) = push_revision(&repository, branch, state.revision()).await else {
+                panic!("a revision whose added node names a missing blob cannot be pushed");
+            };
+            assert_eq!(status.code(), Code::FailedPrecondition);
+            match lore_transport::ProtocolError::from(status) {
+                lore_transport::ProtocolError::AddressNotFound(named) => assert_eq!(
+                    named.address,
+                    lore_base::error::AddressNotFound::from(Address::zero_context_hash(blob))
+                        .address,
+                ),
+                error => panic!("a missing blob is refused as one: {error:?}"),
+            }
+            assert_eq!(
+                branch::load_latest_local(repository.clone(), branch)
+                    .await
+                    .expect("load the latest revision"),
+                latest,
+                "a refused push leaves the latest revision"
+            );
+        }))
+        .await;
     }
 
     /// Pushes `revision` to `branch`, merging it on the server where the branch moved past its
@@ -3708,30 +3841,6 @@ mod refused_names {
             .expect("serialize the revision")
     }
 
-    async fn push_revision(
-        repository: &Arc<RepositoryContext>,
-        branch: BranchId,
-        revision: Hash,
-    ) -> Result<PushResult, tonic::Status> {
-        push(
-            repository.clone(),
-            None,
-            branch,
-            revision,
-            crate::util::test_support::PUSH_ANY,
-            false,
-            false,
-            DEFAULT_HISTORY_STEP_SIZE,
-            RevisionListAcceleration::default(),
-            &mut PushReport::new(
-                PushHandler::Legacy,
-                Default::default(),
-                DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
-            ),
-        )
-        .await
-    }
-
     /// The status a push of `revision` to `branch` fails with.
     async fn push_refused(
         repository: &Arc<RepositoryContext>,
@@ -4088,6 +4197,256 @@ mod refused_names {
             let status = push_refused(&repository, branch, merge).await;
             assert_eq!(status.code(), Code::InvalidArgument);
             assert_eq!(latest(&repository, branch).await, base);
+        })
+        .await;
+    }
+}
+
+/// What the deprecated `urc.rpc` push handler gives the `BranchPush` post-handler.
+mod handler {
+    use std::future::Future;
+
+    use lore_proto::BranchPushRequest;
+    use lore_server::hooks::HookContext;
+    use lore_server::hooks::HookDispatcher;
+    use lore_server::hooks::HookPoint;
+    use lore_server::hooks::context::METADATA_NEW_LATEST;
+    use lore_server::hooks::context::METADATA_PREVIOUS_LATEST;
+    use lore_telemetry::InstrumentProvider;
+    use lore_transport::grpc::REPOSITORY_ID_KEY;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    use super::*;
+    use crate::grpc::push_protected::allow_all;
+    use crate::notification::testing::MockNotificationSender;
+    use crate::store::test_support::MovingSwapStore;
+    use crate::util::hook_recorder::context_recording_dispatcher;
+    use crate::util::hook_recorder::next_context;
+
+    struct TestInstrumentProvider;
+
+    impl InstrumentProvider for TestInstrumentProvider {
+        fn namespace(&self) -> &'static str {
+            "test"
+        }
+    }
+
+    /// A repository with a branch, and a dispatcher whose post-hook on `BranchPush` records each
+    /// context.
+    struct Fixture {
+        repository: Arc<RepositoryContext>,
+        branch: BranchId,
+        hook_dispatcher: Arc<HookDispatcher>,
+        contexts: UnboundedReceiver<HookContext>,
+    }
+
+    /// Runs `test` on a fresh [`Fixture`], under the stores' execution context.
+    async fn with_fixture<Fut: Future<Output = ()>>(test: impl FnOnce(Fixture) -> Fut) {
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("create stores");
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let repository = Arc::new(RepositoryContext::new_server_context(
+                immutable_store,
+                mutable_store,
+                random::<RepositoryId>(),
+                allow_all_repositories(),
+            ));
+            let branch = create_test_branch(&repository).await;
+            let (hook_dispatcher, contexts) =
+                context_recording_dispatcher(&[HookPoint::BranchPush]);
+            test(Fixture {
+                repository,
+                branch,
+                hook_dispatcher,
+                contexts,
+            })
+            .await;
+        }))
+        .await;
+    }
+
+    impl Fixture {
+        /// This fixture uses a store that simulates a concurrent push. When a push first tries to
+        /// replace `from`, the store moves the branch's latest from `from` to `to`.
+        fn moving_latest(self, from: Hash, to: Hash) -> Self {
+            let repository = Arc::new(RepositoryContext::new_server_context(
+                self.repository.immutable_store.clone(),
+                MovingSwapStore::wrapping(self.repository.mutable_store.clone(), from, to),
+                self.repository.id,
+                allow_all_repositories(),
+            ));
+            Self { repository, ..self }
+        }
+
+        async fn revision(&self, parent_self: Hash, parent_other: Hash, number: u64) -> Hash {
+            serialize_revision(
+                &self.repository,
+                self.branch,
+                parent_self,
+                parent_other,
+                number,
+            )
+            .await
+            .revision()
+        }
+
+        /// Pushes `revision` to the branch through the handler, and returns the context the
+        /// post-hook saw.
+        async fn push(
+            &mut self,
+            revision: Hash,
+            force: bool,
+            fast_forward_merge: bool,
+        ) -> HookContext {
+            let mut request = Request::new(BranchPushRequest {
+                branch: self.branch.into(),
+                revision: revision.into(),
+                force,
+                fast_forward_merge,
+            });
+            request.metadata_mut().insert_bin(
+                REPOSITORY_ID_KEY,
+                tonic::metadata::BinaryMetadataValue::from_bytes(self.repository.id.data()),
+            );
+            request
+                .metadata_mut()
+                .insert("user-agent", MetadataValue::from_static("lore-test/1.0"));
+            let mut notification = MockNotificationSender::new();
+            notification
+                .expect_branch_pushed()
+                .returning(|_, _, _, _, _| ());
+            let response = handler(
+                request,
+                allow_all(),
+                self.repository.immutable_store.clone(),
+                None,
+                self.repository.mutable_store.clone(),
+                Arc::new(notification),
+                &self.hook_dispatcher,
+                DEFAULT_HISTORY_STEP_SIZE,
+                RevisionListAcceleration::default(),
+                DEFAULT_MAX_FRAGMENT_LOOKUPS_IN_FLIGHT,
+                &TestInstrumentProvider,
+            )
+            .await
+            .expect("push should answer");
+            assert!(response.into_inner().success, "push should succeed");
+            next_context(&mut self.contexts).await
+        }
+    }
+
+    /// The previous and new latest a context carries.
+    fn latest(ctx: &HookContext) -> (Option<String>, Option<String>) {
+        (
+            ctx.get_metadata(METADATA_PREVIOUS_LATEST)
+                .map(str::to_string),
+            ctx.get_metadata(METADATA_NEW_LATEST).map(str::to_string),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_push_that_creates_the_branch_has_a_zero_previous_latest() {
+        with_fixture(async |mut fixture| {
+            let r1 = fixture.revision(Hash::default(), Hash::default(), 1).await;
+
+            let ctx = fixture.push(r1, false, false).await;
+
+            assert_eq!(
+                latest(&ctx),
+                (Some(Hash::default().to_string()), Some(r1.to_string()))
+            );
+            assert_eq!(ctx.revision(), Some(r1));
+            assert_eq!(ctx.user_agent(), Some("lore-test/1.0"));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_plain_push_replaces_the_previous_latest_with_the_pushed_revision() {
+        with_fixture(async |mut fixture| {
+            let r1 = fixture.revision(Hash::default(), Hash::default(), 1).await;
+            fixture.push(r1, false, false).await;
+            let r2 = fixture.revision(r1, Hash::default(), 2).await;
+
+            let ctx = fixture.push(r2, false, false).await;
+
+            assert_eq!(latest(&ctx), (Some(r1.to_string()), Some(r2.to_string())));
+            assert_eq!(ctx.revision_number(), Some(2));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_push_of_the_latest_leaves_it_in_place() {
+        with_fixture(async |mut fixture| {
+            let r1 = fixture.revision(Hash::default(), Hash::default(), 1).await;
+            fixture.push(r1, false, false).await;
+
+            let ctx = fixture.push(r1, false, false).await;
+
+            assert_eq!(latest(&ctx), (Some(r1.to_string()), Some(r1.to_string())));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_push_that_finds_the_latest_moved_replaces_the_latest_it_moved_to() {
+        with_fixture(async |mut fixture| {
+            let r1 = fixture.revision(Hash::default(), Hash::default(), 1).await;
+            fixture.push(r1, false, false).await;
+            let moved_to = fixture.revision(r1, Hash::default(), 2).await;
+            let sibling = fixture.revision(r1, r1, 2).await;
+            let mut fixture = fixture.moving_latest(r1, moved_to);
+
+            let ctx = fixture.push(sibling, true, false).await;
+
+            assert_eq!(
+                latest(&ctx),
+                (Some(moved_to.to_string()), Some(sibling.to_string()))
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_forced_push_replaces_a_latest_it_does_not_descend_from() {
+        with_fixture(async |mut fixture| {
+            let r1 = fixture.revision(Hash::default(), Hash::default(), 1).await;
+            fixture.push(r1, false, false).await;
+            let r2 = fixture.revision(r1, Hash::default(), 2).await;
+            fixture.push(r2, false, false).await;
+            let sibling = fixture.revision(r1, r1, 2).await;
+
+            let ctx = fixture.push(sibling, true, false).await;
+
+            assert_eq!(
+                latest(&ctx),
+                (Some(r2.to_string()), Some(sibling.to_string()))
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_fast_forward_merge_has_the_merge_revision_as_new_latest() {
+        with_fixture(async |mut fixture| {
+            let r1 = fixture.revision(Hash::default(), Hash::default(), 1).await;
+            fixture.push(r1, false, false).await;
+            let r2 = fixture.revision(r1, Hash::default(), 2).await;
+            fixture.push(r2, false, false).await;
+            let divergent = fixture.revision(r1, r1, 2).await;
+
+            let ctx = fixture.push(divergent, false, true).await;
+
+            let merged = branch::load_latest_local(fixture.repository.clone(), fixture.branch)
+                .await
+                .expect("the branch should have a latest");
+            assert_ne!(merged, divergent);
+            assert_eq!(
+                latest(&ctx),
+                (Some(r2.to_string()), Some(merged.to_string()))
+            );
+            assert_eq!(ctx.revision(), Some(divergent));
         })
         .await;
     }

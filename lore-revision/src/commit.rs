@@ -43,9 +43,6 @@ use crate::fs::filesystem_provider::with_operation;
 use crate::fs::hold;
 use crate::immutable;
 use crate::infer::ConflictMarkers;
-use crate::interface::LoreArray;
-use crate::interface::LoreMetadataType;
-use crate::interface::LoreString;
 use crate::layer;
 use crate::link;
 use crate::lore::Address;
@@ -63,6 +60,7 @@ use crate::lore_trace;
 use crate::lore_warn;
 use crate::metadata;
 use crate::metadata::Metadata;
+use crate::metadata::MetadataEntries;
 use crate::metadata::MetadataType;
 use crate::node;
 use crate::node::INVALID_NODE;
@@ -598,14 +596,7 @@ pub fn commit_boxed(
     token: &RepositoryWriteToken,
     options: CommitOptions,
 ) -> crate::BoxFuture<'_, Result<Hash, CommitError>> {
-    commit_with_metadata_boxed(
-        repository,
-        token,
-        options,
-        LoreArray::from_vec(Vec::default()),
-        LoreArray::from_vec(Vec::default()),
-        LoreArray::from_vec(Vec::default()),
-    )
+    commit_with_metadata_boxed(repository, token, options, MetadataEntries::default())
 }
 
 /// Wraps [`commit_with_metadata_in_operation`] in the one filesystem operation the whole call
@@ -626,29 +617,24 @@ pub(crate) async fn commit_with_metadata(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
     options: CommitOptions,
-    keys: LoreArray<LoreString>,
-    values: LoreArray<LoreString>,
-    formats: LoreArray<LoreMetadataType>,
+    entries: MetadataEntries,
 ) -> Result<Hash, CommitError> {
     complete_interrupted_commit(&repository).await?;
     with_operation(repository.file_system(), async |operation| {
         Box::pin(commit_with_metadata_in_operation(
-            &operation, repository, token, options, keys, values, formats,
+            &operation, repository, token, options, &entries,
         ))
         .await
     })
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn commit_with_metadata_in_operation(
     operation: &Arc<InstanceOperationImpl>,
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
     options: CommitOptions,
-    keys: LoreArray<LoreString>,
-    values: LoreArray<LoreString>,
-    formats: LoreArray<LoreMetadataType>,
+    entries: &MetadataEntries,
 ) -> Result<Hash, CommitError> {
     if operation.holds_state() {
         if options.link.is_some() {
@@ -692,9 +678,7 @@ async fn commit_with_metadata_in_operation(
             token.share(),
             options.message.clone(),
             link_path.clone(),
-            keys,
-            values,
-            formats,
+            entries,
             reporting.clone(),
         )
         .await;
@@ -712,18 +696,13 @@ async fn commit_with_metadata_in_operation(
             token.share(),
             layer_message,
             layer_path.clone(),
-            keys,
-            values,
-            formats,
+            entries,
             reporting.clone(),
         )
         .await;
     }
 
-    commit_staged_with_layers(
-        operation, repository, token, options, keys, values, formats, &reporting,
-    )
-    .await
+    commit_staged_with_layers(operation, repository, token, options, entries, &reporting).await
 }
 
 /// Commits the staged revision, then each layer staged beside it.
@@ -733,15 +712,12 @@ async fn commit_with_metadata_in_operation(
 ///
 /// Its own future: inline, what it holds across its awaits would be reserved in the states of
 /// [`commit_with_metadata_in_operation`] that commit a link or a layer alone.
-#[allow(clippy::too_many_arguments)]
 async fn commit_staged_with_layers(
     operation: &Arc<InstanceOperationImpl>,
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
     options: CommitOptions,
-    keys: LoreArray<LoreString>,
-    values: LoreArray<LoreString>,
-    formats: LoreArray<LoreMetadataType>,
+    entries: &MetadataEntries,
     reporting: &CommitReporting,
 ) -> Result<Hash, CommitError> {
     let context = execution_context();
@@ -795,9 +771,8 @@ async fn commit_staged_with_layers(
     // This is placed before expensive commit work (fragmenting, rehashing) so
     // the user gets a fast failure. The mutable store filesystem lock ensures
     // atomicity regardless of check placement.
-    let branch_latest = branch::load_latest(repository.clone(), current_branch)
-        .await
-        .unwrap_or_default();
+    let branch_latest =
+        observed_latest(branch::load_latest_local(repository.clone(), current_branch).await)?;
     if !globals.force() && !branch_latest.is_zero() && branch_latest != current_revision {
         return Err(BranchAdvanced::SYNC.into());
     }
@@ -822,9 +797,7 @@ async fn commit_staged_with_layers(
         &state_staged,
         current_branch,
         options.message.clone(),
-        keys,
-        values,
-        formats,
+        entries,
     )
     .await?;
 
@@ -1096,13 +1069,9 @@ pub fn commit_with_metadata_boxed(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
     options: CommitOptions,
-    keys: LoreArray<LoreString>,
-    values: LoreArray<LoreString>,
-    formats: LoreArray<LoreMetadataType>,
+    entries: MetadataEntries,
 ) -> crate::BoxFuture<'_, Result<Hash, CommitError>> {
-    Box::pin(commit_with_metadata(
-        repository, token, options, keys, values, formats,
-    ))
+    Box::pin(commit_with_metadata(repository, token, options, entries))
 }
 
 /// Commits staged changes in a single layer without committing the parent.
@@ -1114,16 +1083,13 @@ pub fn commit_with_metadata_boxed(
 ///
 /// The parent's staged anchor and tree state are NOT modified — layer pins
 /// live in `.urc/layer.toml`, not in the parent's revision tree.
-#[allow(clippy::too_many_arguments)]
 async fn commit_layer_only(
     operation: &Arc<InstanceOperationImpl>,
     repository: Arc<RepositoryContext>,
     token: RepositoryWriteToken,
     message: String,
     layer_path: String,
-    keys: LoreArray<LoreString>,
-    values: LoreArray<LoreString>,
-    formats: LoreArray<LoreMetadataType>,
+    entries: &MetadataEntries,
     reporting: CommitReporting,
 ) -> Result<Hash, CommitError> {
     // Resolve the layer by target_path against the parent's configured layers.
@@ -1172,9 +1138,9 @@ async fn commit_layer_only(
         .state_current
         .branch(layer_state.repository.clone())
         .await;
-    let layer_branch_latest = branch::load_latest(layer_state.repository.clone(), layer_branch)
-        .await
-        .unwrap_or_default();
+    let layer_branch_latest = observed_latest(
+        branch::load_latest_local(layer_state.repository.clone(), layer_branch).await,
+    )?;
     if !globals.force() && !layer_branch_latest.is_zero() && layer_branch_latest != layer.current {
         return Err(BranchAdvanced::SYNC.into());
     }
@@ -1187,9 +1153,7 @@ async fn commit_layer_only(
         &layer_state.state_staged,
         parent_current_branch,
         message,
-        keys,
-        values,
-        formats,
+        entries,
     )
     .await?;
 
@@ -1226,20 +1190,23 @@ async fn commit_layer_only(
         .await;
 
     if !globals.dry_run() {
-        let layer_previous =
-            branch::load_latest(layer_state.repository.clone(), parent_current_branch)
-                .await
-                .unwrap_or_default();
-        if let Err(err) = branch::store_latest(
-            layer_state.repository.clone(),
-            parent_current_branch,
-            layer_previous,
-            layer_signature,
-            BranchLatestStatus::Divergent,
-        )
-        .await
-        .forward::<CommitError>("Failed to store layer branch latest")
-        {
+        let stored = async {
+            let layer_previous = observed_latest(
+                branch::load_latest_local(layer_state.repository.clone(), parent_current_branch)
+                    .await,
+            )?;
+            branch::store_latest(
+                layer_state.repository.clone(),
+                parent_current_branch,
+                layer_previous,
+                layer_signature,
+                BranchLatestStatus::Divergent,
+            )
+            .await
+            .forward::<CommitError>("Failed to store layer branch latest")
+        }
+        .await;
+        if let Err(err) = stored {
             link_commits.roll_back().await;
             return Err(err);
         }
@@ -1283,16 +1250,13 @@ async fn commit_layer_only(
 ///
 /// A commit that fails before it stages the parent moves back every linked branch it moved
 /// ([`LinkCommits::roll_back`]).
-#[allow(clippy::too_many_arguments)]
 async fn commit_link_only(
     operation: &Arc<InstanceOperationImpl>,
     repository: Arc<RepositoryContext>,
     token: RepositoryWriteToken,
     message: String,
     link_path: String,
-    keys: LoreArray<LoreString>,
-    values: LoreArray<LoreString>,
-    formats: LoreArray<LoreMetadataType>,
+    entries: &MetadataEntries,
     reporting: CommitReporting,
 ) -> Result<Hash, CommitError> {
     let link_commits = Arc::default();
@@ -1301,7 +1265,7 @@ async fn commit_link_only(
         repository,
         token,
         (message, link_path),
-        (keys, values, formats),
+        entries,
         reporting,
         &link_commits,
     )
@@ -1318,11 +1282,7 @@ async fn commit_link_only_moving(
     repository: Arc<RepositoryContext>,
     token: RepositoryWriteToken,
     (message, link_path): (String, String),
-    (keys, values, formats): (
-        LoreArray<LoreString>,
-        LoreArray<LoreString>,
-        LoreArray<LoreMetadataType>,
-    ),
+    entries: &MetadataEntries,
     reporting: CommitReporting,
     link_commits: &Arc<LinkCommits>,
 ) -> Result<Hash, CommitError> {
@@ -1523,9 +1483,7 @@ async fn commit_link_only_moving(
         &link_state_staged,
         link_branch,
         message.clone(),
-        keys,
-        values,
-        formats,
+        entries,
     )
     .await?;
 
@@ -1616,9 +1574,7 @@ async fn commit_link_only_moving(
             &child_state,
             level.branch,
             message.clone(),
-            LoreArray::default(),
-            LoreArray::default(),
-            LoreArray::default(),
+            entries,
         )
         .await?;
 
@@ -1859,28 +1815,15 @@ async fn reject_unresolved_link_holders(
     Ok(())
 }
 
-/// Converts interface metadata args and prepares the commit metadata object.
+/// The metadata committing `state_staged` on `branch` records: the staged metadata, with the
+/// commit's own keys and `entries` written over it.
 async fn build_commit_metadata(
     repository: Arc<RepositoryContext>,
     state_staged: &Arc<State>,
     branch: BranchId,
     message: String,
-    keys: LoreArray<LoreString>,
-    values: LoreArray<LoreString>,
-    formats: LoreArray<LoreMetadataType>,
+    entries: &MetadataEntries,
 ) -> Result<Arc<Metadata>, CommitError> {
-    let metadata_keys = keys
-        .as_slice()
-        .iter()
-        .map(|k| String::from(k.as_str()))
-        .collect();
-    let metadata_values = values
-        .as_slice()
-        .iter()
-        .map(|v| String::from(v.as_str()))
-        .collect();
-    let metadata_formats = formats.as_slice().to_vec();
-
     let metadata_hash = state_staged.metadata_hash();
     let original_metadata = if metadata_hash.is_zero() {
         Metadata::new()
@@ -1890,16 +1833,7 @@ async fn build_commit_metadata(
             .forward::<CommitError>("Failed to deserialize metadata")?
     };
 
-    prepare_commit_metadata(
-        repository,
-        original_metadata,
-        branch,
-        message,
-        Some(metadata_keys),
-        Some(metadata_values),
-        Some(metadata_formats),
-    )
-    .await
+    prepare_commit_metadata(repository, original_metadata, branch, message, entries).await
 }
 
 /// Stores branch latest, records the sync point of a merge of divergent history, keeps the dirty
@@ -2282,6 +2216,22 @@ async fn commit_staged_revision(
         link_commits.roll_back().await;
     }
     committed
+}
+
+/// The latest of a branch a commit replaces, from `read`, the read of it: zero where the store
+/// holds no latest of the branch (`BranchNotFound`), as for a branch with no revision yet. Any
+/// other failure of the read, a cancel of the call included, fails the commit with its kind rather
+/// than reading as zero.
+///
+/// Takes the read rather than making it, so each caller awaits the read in its own future.
+pub(crate) fn observed_latest(
+    read: Result<Hash, branch::BranchError>,
+) -> Result<Hash, CommitError> {
+    match read {
+        Ok(latest) => Ok(latest),
+        Err(error) if error.is_branch_not_found() => Ok(Hash::default()),
+        Err(error) => Err(error).forward::<CommitError>("reading the branch's latest revision"),
+    }
 }
 
 /// Publish `signature` as `branch`'s tip and anchor it as the current revision.
@@ -6227,7 +6177,7 @@ async fn reject_links_left_out(
 /// `subnodes_to_discard`, each with its flags, recording each deletion in the delta as `base` says
 /// ([`unrecorded_deletions`]): a root under the flags it is listed with, and a node below one as a
 /// deletion whatever change it is listed with ([`deleted_flags`]). Each root is detached before
-/// anything below it is freed (H6).
+/// anything below it is freed, so an error part way never leaves a live node over a freed slot.
 ///
 /// Refuses what [`reject_unsettled_discard`] refuses, named by its working-tree path below one of
 /// `walk_roots`, the nodes the walks start at, each with its working-tree path
@@ -7205,7 +7155,7 @@ async fn commit_link_node(
 
 /// `metadata` for a linked revision committed onto `branch`, with `message` in place of its own
 /// where given.
-fn link_commit_metadata(
+pub(crate) fn link_commit_metadata(
     metadata: &Arc<Metadata>,
     branch: BranchId,
     message: Option<&String>,
@@ -7360,17 +7310,17 @@ fn link_branch_base(state: &State, based_on: BasedOn) -> Hash {
 /// The latest of `branch` a commit of `state`, a linked repository's staged state, replaces,
 /// checked before anything is written: a branch moved on from the revision the state was staged
 /// on since the parent pinned it fails the commit as advanced. A merge holds either of its
-/// parents, so either may be the latest. A branch with no latest here, and a forced commit, take
-/// the latest as it is, and so does a latest behind them ([`latest_behind_or_advanced`]).
+/// parents, so either may be the latest. A branch with no latest here ([`observed_latest`]), and a
+/// forced commit, take the latest as it is, and so does a latest behind them
+/// ([`latest_behind_or_advanced`]).
+#[lore_macro::test_pub]
 async fn latest_to_replace(
     repository: &Arc<RepositoryContext>,
     branch: BranchId,
     state: &State,
     mount: &RelativePath,
 ) -> Result<Hash, CommitError> {
-    let latest = branch::load_latest(repository.clone(), branch)
-        .await
-        .unwrap_or_default();
+    let latest = observed_latest(branch::load_latest_local(repository.clone(), branch).await)?;
     let bases: SmallVec<[Hash; 2]> = if state.is_merge() {
         SmallVec::from_buf([state.parent_self(), state.parent_other()])
     } else {
@@ -7386,13 +7336,14 @@ async fn latest_to_replace(
 }
 
 /// `latest`, the latest of `branch` here, where it is on the history of one of `bases`, the
-/// revisions a commit through the link at `mount` builds on ([`branch::is_on_history_of`]): what a
-/// sync that could not advance the latest onto the pin leaves. Otherwise the refusal, naming the
-/// mount, the pin and `latest`, with its remedy: a move of the link onto `latest` where `latest`
-/// holds the pin, followed by a merge of the branch, which brings in the pin, where neither holds
-/// the other. Either refuses changes
-/// staged under the mount, so the remedy unstages them first. Boxed by its caller as the cold
-/// path: most commits replace a base itself.
+/// revisions a commit through the link at `mount` builds on
+/// ([`branch::is_on_history_unless_cancelled`]): what a sync that could not advance the latest
+/// onto the pin leaves. Otherwise the refusal, naming the mount, the pin and `latest`, with its
+/// remedy: a move of the link onto `latest` where `latest` holds the pin, followed by a merge of
+/// the branch, which brings in the pin, where neither holds the other. Either refuses changes
+/// staged under the mount, so the remedy unstages them first. A cancel of the call while it walks
+/// the history fails it with `Cancelled`. Boxed by its caller as the cold path: most commits
+/// replace a base itself.
 #[lore_macro::test_pub]
 async fn latest_behind_or_advanced(
     repository: &Arc<RepositoryContext>,
@@ -7402,7 +7353,10 @@ async fn latest_behind_or_advanced(
     latest: Hash,
 ) -> Result<Hash, CommitError> {
     for base in bases {
-        if branch::is_on_history_of(repository, latest, *base).await {
+        if branch::is_on_history_unless_cancelled(repository, latest, *base)
+            .await
+            .forward::<CommitError>("reading the history of the link's pin")?
+        {
             return Ok(latest);
         }
     }
@@ -7415,7 +7369,10 @@ async fn latest_behind_or_advanced(
         .into(),
     });
     const UNSTAGE: &str = "unstage the changes with `lore file unstage .`, run";
-    if branch::is_on_history_of(repository, pin, latest).await {
+    if branch::is_on_history_unless_cancelled(repository, pin, latest)
+        .await
+        .forward::<CommitError>("reading the history of the link's branch")?
+    {
         advanced.push_context(format!(
             "{UNSTAGE} `lore link update {mount} --pin {latest}`, then stage them again and \
              commit; a commit with `--force` instead commits over {latest}, which drops its \
@@ -7454,6 +7411,15 @@ async fn make_followed_branch(
     Ok(())
 }
 
+/// Commits the staged changes of the linked repository `repository` below its mount, the first of
+/// `roots`, as a revision on `branch`, the parent branch of every link nested below it, and returns
+/// the revision with the mount's node. A link that changed nothing and is no merge makes no
+/// revision and returns the revision `state` is based on.
+///
+/// Its fragments go through a tracker of its own, made like `parent_tracker`, which it drains once
+/// the commit's work ends, whether that failed or not; an error of the work comes before an error
+/// of the drain. It sends `RevisionCommitRevision` only once the drain and, outside a dry run, the
+/// store of the branch's latest have succeeded.
 #[allow(clippy::too_many_arguments)]
 async fn commit_link(
     operation: Arc<InstanceOperationImpl>,
@@ -7473,11 +7439,6 @@ async fn commit_link(
     ),
     link_commits: Arc<LinkCommits>,
 ) -> Result<(Hash, NodeID), CommitError> {
-    // Per-link tracker: a linked sub-repo is a logically independent commit
-    // and must carry its own durability gate. If we reused the parent's
-    // tracker, the sub-repo's RevisionCommitRevision would fire before the
-    // parent drained — RevisionCommitRevision must only be emitted after
-    // tracker.await_all succeeds AND the branch pointer is updated.
     let link_tracker = Arc::new(parent_tracker.new_like());
 
     let Some(&(_, node_id)) = roots.first() else {
@@ -7515,9 +7476,7 @@ async fn commit_link(
     let link_previous = if state.revision_number() == 0 {
         latest_to_replace(&repository, branch, &state, &roots[0].0).await?
     } else {
-        branch::load_latest(repository.clone(), branch)
-            .await
-            .unwrap_or_default()
+        observed_latest(branch::load_latest_local(repository.clone(), branch).await)?
     };
     let link_divergent = branch::load_latest_divergent(repository.clone(), branch)
         .await
@@ -7533,12 +7492,6 @@ async fn commit_link(
         let stats = stats.clone();
         let link_modified_times = link_modified_times.clone();
         async move {
-            // A linked sub-repo becomes its own `parent_branch` for everything
-            // it recurses into — nested operations must anchor against the
-            // link's branch, not the outer repo's. Per-link messages are keyed
-            // by full mount path, so a nested link (e.g. `vendor/b/vendor/c`)
-            // still receives its `--link-message`; it falls back to the main
-            // message when no entry matches.
             let (walk, file_rx) = CommitWalk::new(
                 false,
                 operation.clone(),
@@ -7645,8 +7598,6 @@ async fn commit_link(
 
     let signature_opt = match work_result {
         Ok(sig_opt) => {
-            // Work succeeded; drain errors now take priority — they mean a
-            // fragment the work path already acknowledged failed to land.
             drain_result
                 .forward::<CommitError>("Background fragment upload task failed during commit")?;
             sig_opt
@@ -7654,17 +7605,11 @@ async fn commit_link(
         Err(e) => return Err(e),
     };
 
-    // Unchanged link: no new revision, no event to emit. Return early with the committed revision
-    // the pinned state is based on, which is the pin itself unless the state holds dirty markers
-    // alone.
     let signature = match signature_opt {
         Some(sig) => sig,
         None => return Ok((state.committed_revision(), node_id)),
     };
 
-    // For linked repos, RevisionCommitRevision emission is strictly after
-    // (a) the per-link tracker drain succeeded and (b) branch::store_latest
-    // succeeded — both gated by the `?` above.
     event::LoreEvent::RevisionCommitRevision(LoreRevisionCommitRevisionEventData {
         repository: repository.id,
         branch,
@@ -8478,14 +8423,14 @@ fn record_first_parent_change(
     }
 }
 
+/// The metadata a revision committed on `branch` with `message` records: `metadata`, with the keys
+/// the commit writes and then `entries` written over it.
 pub async fn prepare_commit_metadata(
     repository: Arc<RepositoryContext>,
     metadata: Metadata,
     branch: BranchId,
     message: String,
-    keys: Option<Vec<String>>,
-    values: Option<Vec<String>>,
-    formats: Option<Vec<MetadataType>>,
+    entries: &MetadataEntries,
 ) -> Result<Arc<Metadata>, CommitError> {
     let mut metadata = metadata;
 
@@ -8531,60 +8476,9 @@ pub async fn prepare_commit_metadata(
             .forward::<CommitError>("Failed setting revision metadata")?;
     }
 
-    if let (Some(keys), Some(values), Some(formats)) = (keys, values, formats) {
-        // Set any additional metadata
-        for index in 0..keys.len() {
-            let key = &keys.as_slice()[index];
-            let value = &values.as_slice()[index];
-            let format = formats.as_slice()[index];
-            match format {
-                MetadataType::Binary => {
-                    return Err(CommitError::internal("Unsupported metadata type"));
-                }
-                MetadataType::Numeric => {
-                    let number = value
-                        .as_str()
-                        .parse::<u64>()
-                        .internal("Failed setting revision metadata")?;
-                    metadata
-                        .set_u64(key.as_str(), number)
-                        .forward::<CommitError>("Failed setting revision metadata")?;
-                }
-                MetadataType::String => {
-                    metadata
-                        .set_string(key.as_str(), value.as_str())
-                        .forward::<CommitError>("Failed setting revision metadata")?;
-                }
-                MetadataType::Address => {
-                    let address = Address::from_str(value.as_str())
-                        .internal("Failed setting revision metadata")?;
-                    metadata
-                        .set_address(key.as_str(), address)
-                        .forward::<CommitError>("Failed setting revision metadata")?;
-                }
-                MetadataType::Boolean => {
-                    let bool = value == "1" || value.to_lowercase() == "true";
-                    metadata
-                        .set_bool(key.as_str(), bool)
-                        .forward::<CommitError>("Failed setting revision metadata")?;
-                }
-                MetadataType::Context => {
-                    let context = Context::from_str(value.as_str())
-                        .internal("Failed setting revision metadata")?;
-                    metadata
-                        .set_context(key.as_str(), context)
-                        .forward::<CommitError>("Failed setting revision metadata")?;
-                }
-                MetadataType::Hash => {
-                    let hash = Hash::from_str(value.as_str())
-                        .internal("Failed setting revision metadata")?;
-                    metadata
-                        .set_hash(key.as_str(), hash)
-                        .forward::<CommitError>("Failed setting revision metadata")?;
-                }
-            }
-        }
-    }
+    entries
+        .write(&mut metadata)
+        .forward::<CommitError>("Failed setting revision metadata")?;
 
     Ok(Arc::new(metadata))
 }
@@ -9670,15 +9564,8 @@ pub async fn commit_in_memory_revision(
         .await
         .map_err(InMemoryCommitFailure::rejected)?;
 
-    let observed_tip = match branch::load_latest(repository.clone(), branch).await {
-        Ok(tip) => tip,
-        Err(error) if error.is_branch_not_found() => Hash::default(),
-        Err(error) => {
-            return Err(error)
-                .forward::<CommitError>("Failed to read the branch's latest revision")
-                .map_err(InMemoryCommitFailure::rejected);
-        }
-    };
+    let observed_tip = observed_latest(branch::load_latest(repository.clone(), branch).await)
+        .map_err(InMemoryCommitFailure::rejected)?;
     if !observed_tip.is_zero() && observed_tip != parent_self {
         lore_debug!(
             "Branch {branch} is at {observed_tip}, not at the loaded revision {parent_self}"
