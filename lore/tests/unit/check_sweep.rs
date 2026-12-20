@@ -17,6 +17,9 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::hash::Hash as _;
+use std::hash::Hasher as _;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicU32;
@@ -46,8 +49,13 @@ use lore_transport::test_util::revision_server::ScriptedRevisionServer;
 use crate::call::test_support::recording_callback;
 use crate::call::test_support::without_log_lines;
 
+mod clone;
+mod commit;
+mod create;
 mod flush_and_gc;
+mod merge;
 mod revision_tree;
+mod served_remote;
 mod storage;
 mod storage_open;
 
@@ -85,6 +93,14 @@ fn globals_at(root: &std::path::Path) -> LoreGlobalArgs {
 fn globals_with_token(root: &std::path::Path, token: u32) -> LoreGlobalArgs {
     LoreGlobalArgs {
         cancel_token: token,
+        ..globals_at(root)
+    }
+}
+
+/// [`globals_at`] for a call that reaches the instance's remote.
+fn online_at(root: &std::path::Path) -> LoreGlobalArgs {
+    LoreGlobalArgs {
+        offline: 0,
         ..globals_at(root)
     }
 }
@@ -176,6 +192,39 @@ fn distinct_sites(
     sites: &[&'static std::panic::Location<'static>],
 ) -> BTreeMap<String, &'static std::panic::Location<'static>> {
     sites.iter().map(|&site| (site.to_string(), site)).collect()
+}
+
+/// Stops a call once at each of `sites`: in up to [`PASSES`] passes, runs `stop_at` with each site
+/// the call has not stopped at yet, which runs the call with the sweep set to stop it there and
+/// answers the site the sweep stopped it at, if any, and fails for a site no pass stopped it at.
+async fn stop_once_at_each(
+    sites: &BTreeMap<String, &'static std::panic::Location<'static>>,
+    mut stop_at: impl AsyncFnMut(&'static std::panic::Location<'static>) -> Option<String>,
+) {
+    let mut stopped = BTreeSet::new();
+    for _ in 0..PASSES {
+        for (site, &location) in sites {
+            if stopped.contains(site) {
+                continue;
+            }
+            if let Some(stop) = stop_at(location).await {
+                stopped.insert(stop);
+            }
+        }
+        if stopped.len() == sites.len() {
+            break;
+        }
+    }
+    let never: Vec<_> = sites
+        .keys()
+        .filter(|site| !stopped.contains(*site))
+        .collect();
+    assert!(never.is_empty(), "never stopped at {never:#?}");
+}
+
+/// The bytes of the instance file of the instance at `root`, `None` where it has none.
+fn instance_file(root: &std::path::Path) -> Option<Vec<u8>> {
+    std::fs::read(root.join(".lore").join("instance")).ok()
 }
 
 /// Opens a storage handle on the instance at `root`.
@@ -326,46 +375,110 @@ where
     let sites = distinct_sites(&counted);
 
     let mut handle = open_handle(root).await;
-    let mut stopped = BTreeSet::new();
     let mut round = 0;
-    for _ in 0..PASSES {
-        for (site, &location) in &sites {
-            if stopped.contains(site) {
-                continue;
-            }
-            let sweep = start_sweep_at(&within, location);
-            let (events, callback) = recording_callback();
-            let status = (swept.call)(token, callback).await;
-            end_sweep(&sweep);
-            assert_completed_once(&events, status);
-            if let Some(site) = sweep.stopped_at() {
-                stopped.insert(site.to_string());
-                assert_eq!(status, Cancelled.ffi_code(), "stopped at {site}");
-                assert!(
-                    reports_up_to_a_stop(&events.lock().unwrap(), swept.events),
-                    "a stopped call delivers the events it produced"
-                );
-            } else {
-                assert_eq!(status, 0, "a call not stopped reports its own status");
-                assert!(
-                    reports_to_the_end(&events.lock().unwrap(), swept.events),
-                    "a call not stopped delivers its events"
-                );
-            }
-            handle = carry_on(root, &swept, handle, round).await;
-            round += 1;
+    stop_once_at_each(&sites, async |location| {
+        let sweep = start_sweep_at(&within, location);
+        let (events, callback) = recording_callback();
+        let status = (swept.call)(token, callback).await;
+        end_sweep(&sweep);
+        assert_completed_once(&events, status);
+        let stop = sweep.stopped_at();
+        if let Some(site) = stop {
+            assert_eq!(status, Cancelled.ffi_code(), "stopped at {site}");
+            assert!(
+                reports_up_to_a_stop(&events.lock().unwrap(), swept.events),
+                "a stopped call delivers the events it produced"
+            );
+        } else {
+            assert_eq!(status, 0, "a call not stopped reports its own status");
+            assert!(
+                reports_to_the_end(&events.lock().unwrap(), swept.events),
+                "a call not stopped delivers its events"
+            );
         }
-        if stopped.len() == sites.len() {
-            break;
-        }
-    }
+        handle = carry_on(root, &swept, handle, round).await;
+        round += 1;
+        stop.map(ToString::to_string)
+    })
+    .await;
     crate::revision_graph::support::close_handle(handle).await;
     lore::cancel::destroy(token);
-    let never: Vec<_> = sites
-        .keys()
-        .filter(|site| !stopped.contains(*site))
-        .collect();
-    assert!(never.is_empty(), "never stopped at {never:#?}");
+}
+
+/// Writes `content` at `path` below `root`, creating its directory.
+fn write(root: &Path, path: &str, content: impl AsRef<[u8]>) {
+    let path = root.join(path);
+    std::fs::create_dir_all(path.parent().expect("a file below the root"))
+        .expect("make a directory");
+    std::fs::write(path, content).expect("write a file");
+}
+
+/// The working tree at `root`, each file by its path with `/` between its parts, the Lore
+/// directory left out.
+fn working_tree(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(&directory).expect("list a directory") {
+            let entry = entry.expect("read an entry");
+            let path = entry.path();
+            if path == root.join(".lore") {
+                continue;
+            }
+            if entry.file_type().expect("the entry's type").is_dir() {
+                directories.push(path);
+            } else {
+                let relative = path
+                    .strip_prefix(root)
+                    .expect("below the root")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                files.insert(relative, std::fs::read(&path).expect("read a file"));
+            }
+        }
+    }
+    files
+}
+
+/// What `tree` holds, each file by a digest of its content.
+fn digests(tree: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, u64> {
+    tree.iter()
+        .map(|(path, content)| {
+            let mut hasher = std::hash::DefaultHasher::new();
+            content.hash(&mut hasher);
+            (path.clone(), hasher.finish())
+        })
+        .collect()
+}
+
+/// Copies the directory `from` to `to`, which does not exist yet.
+fn copy_directory(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("make the copy's directory");
+    for entry in std::fs::read_dir(from).expect("list a directory") {
+        let entry = entry.expect("read an entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("the entry's type").is_dir() {
+            copy_directory(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).expect("copy a file");
+        }
+    }
+}
+
+/// Flushes, waiting for the library's work on the instance at `root` to end: the flush the library
+/// runs after a call holds the instance's write access until it ends, so a call made next waits
+/// for nothing.
+async fn flushed(root: &Path) {
+    let flushed = lore::repository::flush(
+        globals_at(root),
+        lore::repository::LoreRepositoryFlushArgs {},
+        None,
+    )
+    .await;
+    assert_eq!(flushed, 0, "the flush");
+    let path = lore_revision::util::path::make_absolute_from(root.display().to_string(), None)
+        .expect("the instance's path");
+    drop(lore_revision::repository::RepositoryWriteToken::acquire(&path).await);
 }
 
 fn revision_info_event(event: &LoreEvent) -> bool {
@@ -576,6 +689,39 @@ async fn until(mut condition: impl FnMut() -> bool) -> bool {
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
     true
+}
+
+/// Waits for up to ten seconds until `sweep` counts a check or wait of its call in `file`,
+/// answering whether it did. A wait counts once it is pending, so a call held in a wait there has
+/// reached it.
+async fn reaches(sweep: &lore_base::cancellation::test_util::Sweep, file: &str) -> bool {
+    until(|| {
+        sweep
+            .sites()
+            .iter()
+            .any(|site| site.file().replace('\\', "/") == file)
+    })
+    .await
+}
+
+/// A gate a test remote passes each connect of its repository service through, which holds the
+/// connect while a test holds the gate.
+#[derive(Default)]
+struct HeldService(Arc<tokio::sync::RwLock<()>>);
+
+impl HeldService {
+    /// Holds each connect until the answered guard is dropped.
+    fn hold(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.0
+            .clone()
+            .try_write_owned()
+            .expect("no test holds the service")
+    }
+
+    /// Waits until no test holds the gate.
+    async fn pass(&self) {
+        drop(self.0.read().await);
+    }
 }
 
 /// A call of `token` held where the sweep of its token found it, at the check or wait the sweep
@@ -863,12 +1009,42 @@ async fn revision_info_waiting_for_the_connection_to_the_remote_stops_at_a_cance
 /// Names `remote` as the remote of the instance at `root`, under a scheme of its own.
 fn name_the_remote(root: &std::path::Path, remote: Arc<HeldProtocol>) {
     let scheme = register_scheme(remote);
+    name_the_remote_at(root, &format!("{scheme}://remote.invalid"));
+}
+
+/// Names the remote at `url` as the remote of the instance at `root`, in place of any it names.
+fn name_the_remote_at(root: &std::path::Path, url: &str) {
     let config = root.join(".lore").join("config.toml");
-    let naming = format!(
-        "remote_url = \"{scheme}://remote.invalid\"\n{}",
-        std::fs::read_to_string(&config).expect("read the config")
-    );
-    std::fs::write(&config, naming).expect("name the remote");
+    let held = std::fs::read_to_string(&config).expect("read the config");
+    let rest: String = held
+        .lines()
+        .filter(|line| {
+            line.split_once('=')
+                .is_none_or(|(key, _)| key.trim() != "remote_url")
+        })
+        .map(|line| format!("{line}\n"))
+        .collect();
+    std::fs::write(&config, format!("remote_url = \"{url}\"\n{rest}")).expect("name the remote");
+}
+
+/// Adds a link at `link_path` below the instance at `root` to the root of the repository its remote
+/// serves as `linked`, pinned at the first revision of that repository's default branch, through
+/// the remote, with branching disabled where `disable_branching`, and commits it.
+async fn add_and_commit_link(root: &std::path::Path, link_path: &str, disable_branching: bool) {
+    let added = lore::link::add(
+        online_at(root),
+        lore::link::LoreLinkAddArgs {
+            link: "linked".into(),
+            link_path: root.join(link_path).display().to_string().as_str().into(),
+            source_path: "/".into(),
+            pin: format!("{}@1", lore_revision::branch::DEFAULT_DEFAULT_NAME).into(),
+            disable_branching: disable_branching.into(),
+        },
+        None,
+    )
+    .await;
+    assert_eq!(added, 0, "add the link");
+    stage_and_commit(root, "the link").await;
 }
 
 /// Names a remote of the instance at `root` that answers every branch query with `latest` as the

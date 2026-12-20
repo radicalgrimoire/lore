@@ -1027,7 +1027,17 @@ pub type LoreBranchMergeAbortArgs = crate::branch::LoreBranchMergeAbortArgs;
 
 /// Abort an in-progress branch merge and restore the pre-merge state.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the reads of the merge it aborts, in the diff it reverts where it rolls back no link
+/// first, and once just before its first write. Stopped there, it writes nothing: the merge stays
+/// in progress as it was. The reads in flight finish first, which bounds the time from the cancel
+/// to `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it
+/// restores the working tree, the links and the staged changes, which the files and the links the
+/// merge changed bound. Events sent before the cancel are still delivered. On a virtual instance
+/// the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1061,7 +1071,17 @@ pub extern "C" fn lore_branch_merge_abort(
 
 /// Asynchronous version of `lore_branch_merge_abort`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the reads of the merge it aborts, in the diff it reverts where it rolls back no link
+/// first, and once just before its first write. Stopped there, it writes nothing: the merge stays
+/// in progress as it was. The reads in flight finish first, which bounds the time from the cancel
+/// to `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it
+/// restores the working tree, the links and the staged changes, which the files and the links the
+/// merge changed bound. Events sent before the cancel are still delivered. On a virtual instance
+/// the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1170,7 +1190,14 @@ pub type LoreBranchMergeUnresolveArgs = crate::branch::LoreBranchMergeUnresolveA
 
 /// Mark conflicting files in a merge as unresolved.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops before each path it marks and once before it stores the staged changes. Stopped there,
+/// nothing changes: the staged changes stay as they were. Storing the staged changes takes no
+/// cancel, and the staged changes bound it. Events sent before the cancel are still delivered. On a
+/// virtual instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1203,7 +1230,14 @@ pub extern "C" fn lore_branch_merge_unresolve(
 
 /// Asynchronous version of `lore_branch_merge_unresolve`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops before each path it marks and once before it stores the staged changes. Stopped there,
+/// nothing changes: the staged changes stay as they were. Storing the staged changes takes no
+/// cancel, and the staged changes bound it. Events sent before the cancel are still delivered. On a
+/// virtual instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1339,7 +1373,17 @@ pub type LoreBranchMergeResolveArgs = crate::branch::LoreBranchMergeResolveArgs;
 
 /// Mark conflicting files in a merge as resolved.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the reads of the merge and of the links it resolves, and once before it reads the files
+/// it resolves. Stopped there, it resolves nothing: the working tree and the staged changes stay as
+/// they were. The reads in flight finish first, which bounds the time from the cancel to
+/// `LORE_EVENT_COMPLETE`. From there to the end of the call it takes no cancel: it checks and marks
+/// each file resolved, settles the links, stores the staged changes and creates the branches of the
+/// links on the remote, which the paths named and the links bound. Events sent before the cancel
+/// are still delivered. On a virtual instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1373,7 +1417,17 @@ pub extern "C" fn lore_branch_merge_resolve(
 
 /// Asynchronous version of `lore_branch_merge_resolve`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the reads of the merge and of the links it resolves, and once before it reads the files
+/// it resolves. Stopped there, it resolves nothing: the working tree and the staged changes stay as
+/// they were. The reads in flight finish first, which bounds the time from the cancel to
+/// `LORE_EVENT_COMPLETE`. From there to the end of the call it takes no cancel: it checks and marks
+/// each file resolved, settles the links, stores the staged changes and creates the branches of the
+/// links on the remote, which the paths named and the links bound. Events sent before the cancel
+/// are still delivered. On a virtual instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1409,7 +1463,17 @@ pub type LoreBranchMergeResolveMineArgs = crate::branch::LoreBranchMergeResolveM
 
 /// Resolve a merge conflict by accepting the "mine" version of each conflicting file.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the reads of the paths it resolves and of the side it takes, and once just before its
+/// first write. Stopped there, it resolves nothing: the working tree and the staged changes stay as
+/// they were. The reads in flight finish first, which bounds the time from the cancel to
+/// `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it writes
+/// the side it takes over each path, settles the links and stores the staged changes, which the
+/// paths named and the links bound. Events sent before the cancel are still delivered. On a virtual
+/// instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1443,7 +1507,17 @@ pub extern "C" fn lore_branch_merge_resolve_mine(
 
 /// Asynchronous version of `lore_branch_merge_resolve_mine`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the reads of the paths it resolves and of the side it takes, and once just before its
+/// first write. Stopped there, it resolves nothing: the working tree and the staged changes stay as
+/// they were. The reads in flight finish first, which bounds the time from the cancel to
+/// `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it writes
+/// the side it takes over each path, settles the links and stores the staged changes, which the
+/// paths named and the links bound. Events sent before the cancel are still delivered. On a virtual
+/// instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1479,7 +1553,17 @@ pub type LoreBranchMergeResolveTheirsArgs = crate::branch::LoreBranchMergeResolv
 
 /// Resolve a merge conflict by accepting the "theirs" version of each conflicting file.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the reads of the paths it resolves and of the side it takes, and once just before its
+/// first write. Stopped there, it resolves nothing: the working tree and the staged changes stay as
+/// they were. The reads in flight finish first, which bounds the time from the cancel to
+/// `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it writes
+/// the side it takes over each path, settles the links and stores the staged changes, which the
+/// paths named and the links bound. Events sent before the cancel are still delivered. On a virtual
+/// instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1513,7 +1597,17 @@ pub extern "C" fn lore_branch_merge_resolve_theirs(
 
 /// Asynchronous version of `lore_branch_merge_resolve_theirs`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the reads of the paths it resolves and of the side it takes, and once just before its
+/// first write. Stopped there, it resolves nothing: the working tree and the staged changes stay as
+/// they were. The reads in flight finish first, which bounds the time from the cancel to
+/// `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it writes
+/// the side it takes over each path, settles the links and stores the staged changes, which the
+/// paths named and the links bound. Events sent before the cancel are still delivered. On a virtual
+/// instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1549,7 +1643,17 @@ pub type LoreBranchMergeRestartArgs = crate::branch::LoreBranchMergeRestartArgs;
 
 /// Restart an in-progress merge, re-materializing conflicted files.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the reads of the merge it restarts, in the three-way diff, and once just before its
+/// first write, the reset of the conflicting paths it names. Stopped there, it writes nothing: the
+/// working tree and the staged changes stay as they were. The reads in flight finish first, which
+/// bounds the time from the cancel to `LORE_EVENT_COMPLETE`. From its first write to the end of the
+/// call it takes no cancel: it writes the paths it names and stores the staged changes, which those
+/// paths bound. Events sent before the cancel are still delivered. On a virtual instance the call
+/// does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1583,7 +1687,17 @@ pub extern "C" fn lore_branch_merge_restart(
 
 /// Asynchronous version of `lore_branch_merge_restart`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the reads of the merge it restarts, in the three-way diff, and once just before its
+/// first write, the reset of the conflicting paths it names. Stopped there, it writes nothing: the
+/// working tree and the staged changes stay as they were. The reads in flight finish first, which
+/// bounds the time from the cancel to `LORE_EVENT_COMPLETE`. From its first write to the end of the
+/// call it takes no cancel: it writes the paths it names and stores the staged changes, which those
+/// paths bound. Events sent before the cancel are still delivered. On a virtual instance the call
+/// does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1623,7 +1737,23 @@ pub type LoreBranchMergeStartArgs = crate::branch::LoreBranchMergeStartArgs;
 /// merge stages, or, unless `no_commit` is set, on what the commit of the merge records, fails with
 /// `LORE_ERROR_CODE_OVERSIZED`, before the working tree or the staged state changes.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the reads of the branch, the history and the links it merges, in the three-way diffs
+/// that come before it applies the merge, and once just before the apply. Stopped there, the
+/// working tree, the staged changes and the merge state stay as they were. Where `link` is empty
+/// and the staged changes hold dirty marks alone, the call records those marks for the commit of
+/// the merge before it reads the history, and a stop after that leaves the record, which only a
+/// commit with the same two parents uses to mark those paths dirty again; a merge that fails there,
+/// or a process killed there, leaves it too. The reads and the check of the working tree in flight
+/// finish first, which bounds the time from the cancel to `LORE_EVENT_COMPLETE`. From the apply to
+/// the end of the call it takes no cancel: it checks and writes the working tree, writes the staged
+/// changes and the merge records of the links, creates the branches of the links on the remote, and
+/// commits the merge unless `no_commit` is set or it stops on conflicts, which the changes merged,
+/// the links merged and the files committed bound. Events sent before the cancel are still
+/// delivered. On a virtual instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -1667,7 +1797,23 @@ pub extern "C" fn lore_branch_merge_start(
 
 /// Asynchronous version of `lore_branch_merge_start`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the reads of the branch, the history and the links it merges, in the three-way diffs
+/// that come before it applies the merge, and once just before the apply. Stopped there, the
+/// working tree, the staged changes and the merge state stay as they were. Where `link` is empty
+/// and the staged changes hold dirty marks alone, the call records those marks for the commit of
+/// the merge before it reads the history, and a stop after that leaves the record, which only a
+/// commit with the same two parents uses to mark those paths dirty again; a merge that fails there,
+/// or a process killed there, leaves it too. The reads and the check of the working tree in flight
+/// finish first, which bounds the time from the cancel to `LORE_EVENT_COMPLETE`. From the apply to
+/// the end of the call it takes no cancel: it checks and writes the working tree, writes the staged
+/// changes and the merge records of the links, creates the branches of the links on the remote, and
+/// commits the merge unless `no_commit` is set or it stops on conflicts, which the changes merged,
+/// the links merged and the files committed bound. Events sent before the cancel are still
+/// delivered. On a virtual instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -3071,7 +3217,17 @@ pub type LoreFileStageMergeArgs = crate::file::LoreFileStageMergeArgs;
 
 /// Stage files for a merge commit, recording resolved merge content.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the three-way diff of each path it stages, the search for the common ancestor of the
+/// merge included, and once before it stores the staged changes. Stopped there, it stages nothing:
+/// the staged changes stay as they were, and the `LORE_EVENT_FILE_STAGE_FILE` events it sent name
+/// changes it did not store. The path in flight finishes first, which bounds the time from the
+/// cancel to `LORE_EVENT_COMPLETE`. Storing the staged changes takes no cancel, and the staged
+/// changes bound it. Events sent before the cancel are still delivered. On a virtual instance the
+/// call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -3106,7 +3262,17 @@ pub extern "C" fn lore_file_stage_merge(
 
 /// Asynchronous version of `lore_file_stage_merge`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the three-way diff of each path it stages, the search for the common ancestor of the
+/// merge included, and once before it stores the staged changes. Stopped there, it stages nothing:
+/// the staged changes stay as they were, and the `LORE_EVENT_FILE_STAGE_FILE` events it sent name
+/// changes it did not store. The path in flight finishes first, which bounds the time from the
+/// cancel to `LORE_EVENT_COMPLETE`. Storing the staged changes takes no cancel, and the staged
+/// changes bound it. Events sent before the cancel are still delivered. On a virtual instance the
+/// call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -4932,7 +5098,46 @@ pub type LoreRepositoryCloneArgs = crate::repository::LoreRepositoryCloneArgs;
 
 /// Clone a remote repository to a local path.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call where it makes an ordinary instance, as `lore_cancel` describes, and the
+/// call completes with `LORE_ERROR_CODE_CANCELLED`; where it makes a virtual instance, the call
+/// does not take a cancel yet. The call stops before it removes the Lore directory `force`
+/// replaces, before each step that reads from the remote ahead of creating the instance, while it
+/// waits for the connection to the remote to be established or for the remote's repository service,
+/// while it waits for another call on the same path or, as it opens the instance, for another call
+/// or process to let go of one of its stores, before it resolves the revision to clone and loads
+/// that revision's state, before it opens its session with the remote, while a request to the
+/// remote waits to be sent again after the remote asked it to slow down or while its connection
+/// reconnects, before each directory it walks, each linked tree it enters and each file it starts
+/// to write, between the fragments of a file stored as several fragments, and once its files are
+/// written. A connect the call waited for runs to its end without it, and a later call takes the
+/// connection it established.
+///
+/// Stopped before it creates the instance, the call leaves nothing at the path, apart from
+/// removing the Lore directory `force` replaces. Stopped before its files, it leaves a registered
+/// instance on the repository's default branch with no current revision, and its working tree as
+/// it was. Stopped during its files, it leaves an instance whose anchor names the cloned branch and
+/// revision, with its stores flushed, and whose working tree holds the directories made so far
+/// and, of the revision's files, those written whole, those already at their path that matched the
+/// revision or that `force` had not yet replaced, and no others, apart from each file stored as
+/// several fragments whose write the cancel stopped, which is left at full size with zeros where
+/// its content was not yet written. A modified time is recorded only for a file written whole or
+/// kept, so a status with scan reports the others as modified or deleted. The cloned branch's
+/// local latest is recorded, unless the local store could not read the branch's metadata and the
+/// cancel stopped the read of the branch on the remote, which leaves the branch with no local
+/// latest; a sync or a commit in the instance works from either. Nothing is written to the remote.
+/// Over a shared store the instance stays registered, and the removal of the store's lost
+/// registrations stops before its next removal, reporting each it made.
+///
+/// Creating the instance, and the records that end the call, its modified-time records, anchor,
+/// branch records and flush, the end of its file operation and the end of the removal of lost
+/// registrations, take no cancel: a cancel that arrives in them leaves the call to finish them and
+/// report its own status. The time from the cancel to `LORE_EVENT_COMPLETE` is bounded by the file
+/// writes in flight, up to 10000, each run to its end except the write of a file stored as several
+/// fragments, which stops at its next fragment, by the records at the end, whose length grows with
+/// the files written, by the removal of lost registrations, which grows with the registrations in
+/// the store where the cancel arrives in those records, by a request to the remote already sent,
+/// which runs to its answer, and by creating the instance where the cancel arrives during it.
+/// Events sent before the cancel are still delivered.
 ///
 /// A clone needs the remote, so the `offline` global argument does not keep it from connecting: it
 /// prepares the clone for working offline instead. With `offline` or `cache`, a clone that writes
@@ -4979,7 +5184,46 @@ pub extern "C" fn lore_repository_clone(
 
 /// Asynchronous version of `lore_repository_clone`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call where it makes an ordinary instance, as `lore_cancel` describes, and the
+/// call completes with `LORE_ERROR_CODE_CANCELLED`; where it makes a virtual instance, the call
+/// does not take a cancel yet. The call stops before it removes the Lore directory `force`
+/// replaces, before each step that reads from the remote ahead of creating the instance, while it
+/// waits for the connection to the remote to be established or for the remote's repository service,
+/// while it waits for another call on the same path or, as it opens the instance, for another call
+/// or process to let go of one of its stores, before it resolves the revision to clone and loads
+/// that revision's state, before it opens its session with the remote, while a request to the
+/// remote waits to be sent again after the remote asked it to slow down or while its connection
+/// reconnects, before each directory it walks, each linked tree it enters and each file it starts
+/// to write, between the fragments of a file stored as several fragments, and once its files are
+/// written. A connect the call waited for runs to its end without it, and a later call takes the
+/// connection it established.
+///
+/// Stopped before it creates the instance, the call leaves nothing at the path, apart from
+/// removing the Lore directory `force` replaces. Stopped before its files, it leaves a registered
+/// instance on the repository's default branch with no current revision, and its working tree as
+/// it was. Stopped during its files, it leaves an instance whose anchor names the cloned branch and
+/// revision, with its stores flushed, and whose working tree holds the directories made so far
+/// and, of the revision's files, those written whole, those already at their path that matched the
+/// revision or that `force` had not yet replaced, and no others, apart from each file stored as
+/// several fragments whose write the cancel stopped, which is left at full size with zeros where
+/// its content was not yet written. A modified time is recorded only for a file written whole or
+/// kept, so a status with scan reports the others as modified or deleted. The cloned branch's
+/// local latest is recorded, unless the local store could not read the branch's metadata and the
+/// cancel stopped the read of the branch on the remote, which leaves the branch with no local
+/// latest; a sync or a commit in the instance works from either. Nothing is written to the remote.
+/// Over a shared store the instance stays registered, and the removal of the store's lost
+/// registrations stops before its next removal, reporting each it made.
+///
+/// Creating the instance, and the records that end the call, its modified-time records, anchor,
+/// branch records and flush, the end of its file operation and the end of the removal of lost
+/// registrations, take no cancel: a cancel that arrives in them leaves the call to finish them and
+/// report its own status. The time from the cancel to `LORE_EVENT_COMPLETE` is bounded by the file
+/// writes in flight, up to 10000, each run to its end except the write of a file stored as several
+/// fragments, which stops at its next fragment, by the records at the end, whose length grows with
+/// the files written, by the removal of lost registrations, which grows with the registrations in
+/// the store where the cancel arrives in those records, by a request to the remote already sent,
+/// which runs to its answer, and by creating the instance where the cancel arrives during it.
+/// Events sent before the cancel are still delivered.
 ///
 /// # Events
 ///
@@ -5161,7 +5405,21 @@ pub type LoreRepositoryCreateMetadata = crate::repository::LoreRepositoryCreateM
 
 /// Create a new Lore repository on the remote server.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops a create that makes an ordinary instance, as `lore_cancel` describes, and the
+/// call completes with `LORE_ERROR_CODE_CANCELLED`; a create that makes a virtual instance does not
+/// take a cancel yet. The create stops only before it removes the Lore directory `force` replaces,
+/// while it waits for the connection to the remote to be established or for the remote's repository
+/// service, and before its request to create the repository on the remote, or before its first
+/// write where it creates the repository offline. Stopped there, it leaves nothing at the path,
+/// apart from removing the Lore directory `force` replaces, and asks the remote for nothing. A
+/// connect it waited for runs to its end without it, and a later call takes the connection it
+/// established. From just before its request it takes no cancel and runs to its end: the remote's
+/// answer, up to the reconnects and the retries of a throttled request the client makes, then any
+/// wait for another call on the same path or another process to let go of a store it opens, a fixed
+/// number of writes of the instance's records, the shared store it uses, created where it is used
+/// for the first time, and one flush; a cancel that arrives then leaves the call to report its own
+/// status, and that stretch bounds the time from the cancel to `LORE_EVENT_COMPLETE`. Events sent
+/// before the cancel are still delivered.
 ///
 /// # Events
 ///
@@ -5193,7 +5451,21 @@ pub extern "C" fn lore_repository_create(
 
 /// Asynchronous version of `lore_repository_create`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops a create that makes an ordinary instance, as `lore_cancel` describes, and the
+/// call completes with `LORE_ERROR_CODE_CANCELLED`; a create that makes a virtual instance does not
+/// take a cancel yet. The create stops only before it removes the Lore directory `force` replaces,
+/// while it waits for the connection to the remote to be established or for the remote's repository
+/// service, and before its request to create the repository on the remote, or before its first
+/// write where it creates the repository offline. Stopped there, it leaves nothing at the path,
+/// apart from removing the Lore directory `force` replaces, and asks the remote for nothing. A
+/// connect it waited for runs to its end without it, and a later call takes the connection it
+/// established. From just before its request it takes no cancel and runs to its end: the remote's
+/// answer, up to the reconnects and the retries of a throttled request the client makes, then any
+/// wait for another call on the same path or another process to let go of a store it opens, a fixed
+/// number of writes of the instance's records, the shared store it uses, created where it is used
+/// for the first time, and one flush; a cancel that arrives then leaves the call to report its own
+/// status, and that stretch bounds the time from the cancel to `LORE_EVENT_COMPLETE`. Events sent
+/// before the cancel are still delivered.
 ///
 /// # Events
 ///
@@ -6123,7 +6395,32 @@ pub type LoreRevisionCommitArgs = crate::revision::LoreRevisionCommitArgs;
 
 /// Commit staged files to create a new revision.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before it records that it publishes the revision it commits, as
+/// `lore_cancel` describes, and the call completes with `LORE_ERROR_CODE_CANCELLED`. The call stops
+/// while it waits for another call or process to let go of the instance or of one of its stores,
+/// before it first loads the staged and current revisions and again before it loads the revisions
+/// it commits, before each staged entry of the working tree it reads, before each file it stores
+/// and between the fragments of a large one, before it computes the addresses of the directories,
+/// and before it stores the revision's tree. A call that first finishes a commit an earlier process
+/// left interrupted also stops while it reads what that commit left; once it writes, it finishes
+/// that commit first. The files and fragments in flight are stored to their end first. A stopped
+/// call leaves the current revision, the staged changes and the branch's latest as they were, or as
+/// the interrupted commit it finished leaves them. The stores can hold fragments, trees, metadata
+/// and a revision that nothing refers to, and the fragments can be on the remote. The copies a
+/// merge left beside a resolved file can be removed. A linked repository whose revision the call
+/// committed, and announced with `LORE_EVENT_REVISION_COMMIT_REVISION`, has its branch moved back
+/// to the latest it replaced, unless another writer moved it since: its revision stays in the
+/// store, the modified times recorded for its files stay, and its other mounts can show its files.
+/// Once the call records that it publishes its revision, it takes no cancel and completes with its
+/// own status: it stores the branch's latest, the current and staged revisions and the modified
+/// times, marks the changes left unstaged again, and commits each staged layer, which takes as long
+/// as the layers' changes take. A call that commits staged layers alone takes no cancel once it
+/// makes the first layer's revision its branch's latest, a call that commits a layer alone once it
+/// makes that layer's revision its branch's latest, and a call that commits a link alone once it
+/// makes the link's revision its branch's latest, up to the parent's staged changes, the commit of
+/// each repository holding a nested link included. These, the files in flight and the waits bound
+/// the time from the cancel to `LORE_EVENT_COMPLETE`. On a virtual instance the call does not take
+/// a cancel yet.
 ///
 /// # Events
 ///
@@ -6160,7 +6457,32 @@ pub extern "C" fn lore_revision_commit(
 
 /// Asynchronous version of `lore_revision_commit`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before it records that it publishes the revision it commits, as
+/// `lore_cancel` describes, and the call completes with `LORE_ERROR_CODE_CANCELLED`. The call stops
+/// while it waits for another call or process to let go of the instance or of one of its stores,
+/// before it first loads the staged and current revisions and again before it loads the revisions
+/// it commits, before each staged entry of the working tree it reads, before each file it stores
+/// and between the fragments of a large one, before it computes the addresses of the directories,
+/// and before it stores the revision's tree. A call that first finishes a commit an earlier process
+/// left interrupted also stops while it reads what that commit left; once it writes, it finishes
+/// that commit first. The files and fragments in flight are stored to their end first. A stopped
+/// call leaves the current revision, the staged changes and the branch's latest as they were, or as
+/// the interrupted commit it finished leaves them. The stores can hold fragments, trees, metadata
+/// and a revision that nothing refers to, and the fragments can be on the remote. The copies a
+/// merge left beside a resolved file can be removed. A linked repository whose revision the call
+/// committed, and announced with `LORE_EVENT_REVISION_COMMIT_REVISION`, has its branch moved back
+/// to the latest it replaced, unless another writer moved it since: its revision stays in the
+/// store, the modified times recorded for its files stay, and its other mounts can show its files.
+/// Once the call records that it publishes its revision, it takes no cancel and completes with its
+/// own status: it stores the branch's latest, the current and staged revisions and the modified
+/// times, marks the changes left unstaged again, and commits each staged layer, which takes as long
+/// as the layers' changes take. A call that commits staged layers alone takes no cancel once it
+/// makes the first layer's revision its branch's latest, a call that commits a layer alone once it
+/// makes that layer's revision its branch's latest, and a call that commits a link alone once it
+/// makes the link's revision its branch's latest, up to the parent's staged changes, the commit of
+/// each repository holding a nested link included. These, the files in flight and the waits bound
+/// the time from the cancel to `LORE_EVENT_COMPLETE`. On a virtual instance the call does not take
+/// a cancel yet.
 ///
 /// # Events
 ///
@@ -6199,7 +6521,15 @@ pub type LoreRevisionAmendArgs = crate::revision::LoreRevisionAmendArgs;
 
 /// Amend the most recent revision with updated metadata.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before it loads the revision it amends, as `lore_cancel` describes, and
+/// the call completes with `LORE_ERROR_CODE_CANCELLED`. The call also stops while it waits for
+/// another call or process to let go of the instance or of one of its stores, and, where it first
+/// finishes a commit an earlier process left interrupted, while it reads what that commit left;
+/// once it writes, it finishes that commit first. A stopped call leaves the current revision, the
+/// branch's latest and its message as they were, or as the interrupted commit it finished leaves
+/// them, having written nothing of its own. Once the call records that it publishes the amended
+/// revision, it takes no cancel and completes with its own status. On a virtual instance the call
+/// does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -6232,7 +6562,15 @@ pub extern "C" fn lore_revision_amend(
 
 /// Asynchronous version of `lore_revision_amend`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call before it loads the revision it amends, as `lore_cancel` describes, and
+/// the call completes with `LORE_ERROR_CODE_CANCELLED`. The call also stops while it waits for
+/// another call or process to let go of the instance or of one of its stores, and, where it first
+/// finishes a commit an earlier process left interrupted, while it reads what that commit left;
+/// once it writes, it finishes that commit first. A stopped call leaves the current revision, the
+/// branch's latest and its message as they were, or as the interrupted commit it finished leaves
+/// them, having written nothing of its own. Once the call records that it publishes the amended
+/// revision, it takes no cancel and completes with its own status. On a virtual instance the call
+/// does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -7110,7 +7448,23 @@ pub type LoreRevisionCherryPickArgs = crate::revision::LoreRevisionCherryPickArg
 
 /// Cherry-pick a revision onto the current branch, applying its changes to the working tree.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the reads that resolve the revision, in the three-way diff that comes before it applies
+/// the cherry-pick, and once just before the apply. Stopped there, the working tree and the staged
+/// changes stay as they were, and a `LORE_EVENT_CHERRY_PICK_START_BEGIN` event it sent names a
+/// cherry-pick it did not apply. Where the staged changes hold dirty marks alone, the call records
+/// those marks for the commit of the cherry-pick before its three-way diff, and a stop after that
+/// leaves the record, which only a commit on the same revision with no second parent uses to mark
+/// those paths dirty again; a cherry-pick that fails there, or a process killed there, leaves it
+/// too. The reads in flight finish first, which bounds the time from the cancel to
+/// `LORE_EVENT_COMPLETE`. From the apply to the end of the call it takes no cancel: it checks and
+/// writes the working tree, stores the staged changes, and commits the cherry-pick unless
+/// `no_commit` is set or it stops on conflicts, which the changes applied and the files committed
+/// bound. Events sent before the cancel are still delivered. On a virtual instance the call does
+/// not take a cancel yet.
 ///
 /// # Events
 ///
@@ -7153,7 +7507,23 @@ pub extern "C" fn lore_revision_cherry_pick(
 
 /// Asynchronous version of `lore_revision_cherry_pick`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the reads that resolve the revision, in the three-way diff that comes before it applies
+/// the cherry-pick, and once just before the apply. Stopped there, the working tree and the staged
+/// changes stay as they were, and a `LORE_EVENT_CHERRY_PICK_START_BEGIN` event it sent names a
+/// cherry-pick it did not apply. Where the staged changes hold dirty marks alone, the call records
+/// those marks for the commit of the cherry-pick before its three-way diff, and a stop after that
+/// leaves the record, which only a commit on the same revision with no second parent uses to mark
+/// those paths dirty again; a cherry-pick that fails there, or a process killed there, leaves it
+/// too. The reads in flight finish first, which bounds the time from the cancel to
+/// `LORE_EVENT_COMPLETE`. From the apply to the end of the call it takes no cancel: it checks and
+/// writes the working tree, stores the staged changes, and commits the cherry-pick unless
+/// `no_commit` is set or it stops on conflicts, which the changes applied and the files committed
+/// bound. Events sent before the cancel are still delivered. On a virtual instance the call does
+/// not take a cancel yet.
 ///
 /// # Events
 ///
@@ -7198,7 +7568,22 @@ pub type LoreRevisionRevertArgs = crate::revision::LoreRevisionRevertArgs;
 
 /// Revert a revision, applying its inverse changes to the working tree.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the reads that resolve the revision, in the three-way diff that comes before it applies
+/// the revert, and once just before the apply. Stopped there, the working tree and the staged
+/// changes stay as they were, and a `LORE_EVENT_REVERT_START_BEGIN` event it sent names a revert it
+/// did not apply. Where the staged changes hold dirty marks alone, the call records those marks for
+/// the commit of the revert before its three-way diff, and a stop after that leaves the record,
+/// which only a commit on the same revision with no second parent uses to mark those paths dirty
+/// again; a revert that fails there, or a process killed there, leaves it too. The reads in flight
+/// finish first, which bounds the time from the cancel to `LORE_EVENT_COMPLETE`. From the apply to
+/// the end of the call it takes no cancel: it checks and writes the working tree, stores the staged
+/// changes, and commits the revert unless `no_commit` is set or it stops on conflicts, which the
+/// changes applied and the files committed bound. Events sent before the cancel are still
+/// delivered. On a virtual instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -7241,7 +7626,22 @@ pub extern "C" fn lore_revision_revert(
 
 /// Asynchronous version of `lore_revision_revert`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the reads that resolve the revision, in the three-way diff that comes before it applies
+/// the revert, and once just before the apply. Stopped there, the working tree and the staged
+/// changes stay as they were, and a `LORE_EVENT_REVERT_START_BEGIN` event it sent names a revert it
+/// did not apply. Where the staged changes hold dirty marks alone, the call records those marks for
+/// the commit of the revert before its three-way diff, and a stop after that leaves the record,
+/// which only a commit on the same revision with no second parent uses to mark those paths dirty
+/// again; a revert that fails there, or a process killed there, leaves it too. The reads in flight
+/// finish first, which bounds the time from the cancel to `LORE_EVENT_COMPLETE`. From the apply to
+/// the end of the call it takes no cancel: it checks and writes the working tree, stores the staged
+/// changes, and commits the revert unless `no_commit` is set or it stops on conflicts, which the
+/// changes applied and the files committed bound. Events sent before the cancel are still
+/// delivered. On a virtual instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -7286,7 +7686,17 @@ pub type LoreRevisionRevertAbortArgs = crate::revision::LoreRevisionRevertAbortA
 
 /// Abort an in-progress revert operation and restore the previous state.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the reads of the merge it aborts, in the diff it reverts where it rolls back no link
+/// first, and once just before its first write. Stopped there, it writes nothing: the merge stays
+/// in progress as it was. The reads in flight finish first, which bounds the time from the cancel
+/// to `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it
+/// restores the working tree, the links and the staged changes, which the files and the links the
+/// merge changed bound. Events sent before the cancel are still delivered. On a virtual instance
+/// the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -7320,7 +7730,17 @@ pub extern "C" fn lore_revision_revert_abort(
 
 /// Asynchronous version of `lore_revision_revert_abort`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the reads of the merge it aborts, in the diff it reverts where it rolls back no link
+/// first, and once just before its first write. Stopped there, it writes nothing: the merge stays
+/// in progress as it was. The reads in flight finish first, which bounds the time from the cancel
+/// to `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it
+/// restores the working tree, the links and the staged changes, which the files and the links the
+/// merge changed bound. Events sent before the cancel are still delivered. On a virtual instance
+/// the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -7356,7 +7776,14 @@ pub type LoreRevisionRevertUnresolveArgs = crate::revision::LoreRevisionRevertUn
 
 /// Mark conflicting files in a revert operation as unresolved.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops before each path it marks and once before it stores the staged changes. Stopped there,
+/// nothing changes: the staged changes stay as they were. Storing the staged changes takes no
+/// cancel, and the staged changes bound it. Events sent before the cancel are still delivered. On a
+/// virtual instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -7389,7 +7816,14 @@ pub extern "C" fn lore_revision_revert_unresolve(
 
 /// Asynchronous version of `lore_revision_revert_unresolve`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops before each path it marks and once before it stores the staged changes. Stopped there,
+/// nothing changes: the staged changes stay as they were. Storing the staged changes takes no
+/// cancel, and the staged changes bound it. Events sent before the cancel are still delivered. On a
+/// virtual instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -7424,7 +7858,17 @@ pub type LoreRevisionRevertRestartArgs = crate::revision::LoreRevisionRevertRest
 
 /// Restart a revert operation, re-materializing files with conflicts.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the reads of the merge it restarts, in the three-way diff, and once just before its
+/// first write, the reset of the conflicting paths it names. Stopped there, it writes nothing: the
+/// working tree and the staged changes stay as they were. The reads in flight finish first, which
+/// bounds the time from the cancel to `LORE_EVENT_COMPLETE`. From its first write to the end of the
+/// call it takes no cancel: it writes the paths it names and stores the staged changes, which those
+/// paths bound. Events sent before the cancel are still delivered. On a virtual instance the call
+/// does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -7458,7 +7902,17 @@ pub extern "C" fn lore_revision_revert_restart(
 
 /// Asynchronous version of `lore_revision_revert_restart`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the reads of the merge it restarts, in the three-way diff, and once just before its
+/// first write, the reset of the conflicting paths it names. Stopped there, it writes nothing: the
+/// working tree and the staged changes stay as they were. The reads in flight finish first, which
+/// bounds the time from the cancel to `LORE_EVENT_COMPLETE`. From its first write to the end of the
+/// call it takes no cancel: it writes the paths it names and stores the staged changes, which those
+/// paths bound. Events sent before the cancel are still delivered. On a virtual instance the call
+/// does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -7494,7 +7948,17 @@ pub type LoreRevisionRevertResolveArgs = crate::revision::LoreRevisionRevertReso
 
 /// Resolve a revert conflict by marking conflicting files as resolved.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the reads of the merge and of the links it resolves, and once before it reads the files
+/// it resolves. Stopped there, it resolves nothing: the working tree and the staged changes stay as
+/// they were. The reads in flight finish first, which bounds the time from the cancel to
+/// `LORE_EVENT_COMPLETE`. From there to the end of the call it takes no cancel: it checks and marks
+/// each file resolved, settles the links, stores the staged changes and creates the branches of the
+/// links on the remote, which the paths named and the links bound. Events sent before the cancel
+/// are still delivered. On a virtual instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -7527,7 +7991,17 @@ pub extern "C" fn lore_revision_revert_resolve(
 
 /// Asynchronous version of `lore_revision_revert_resolve`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the reads of the merge and of the links it resolves, and once before it reads the files
+/// it resolves. Stopped there, it resolves nothing: the working tree and the staged changes stay as
+/// they were. The reads in flight finish first, which bounds the time from the cancel to
+/// `LORE_EVENT_COMPLETE`. From there to the end of the call it takes no cancel: it checks and marks
+/// each file resolved, settles the links, stores the staged changes and creates the branches of the
+/// links on the remote, which the paths named and the links bound. Events sent before the cancel
+/// are still delivered. On a virtual instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -7562,7 +8036,17 @@ pub type LoreRevisionRevertResolveMineArgs = crate::revision::LoreRevisionRevert
 
 /// Resolve a revert conflict by accepting the "mine" version of each conflicting file.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the reads of the paths it resolves and of the side it takes, and once just before its
+/// first write. Stopped there, it resolves nothing: the working tree and the staged changes stay as
+/// they were. The reads in flight finish first, which bounds the time from the cancel to
+/// `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it writes
+/// the side it takes over each path, settles the links and stores the staged changes, which the
+/// paths named and the links bound. Events sent before the cancel are still delivered. On a virtual
+/// instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -7595,7 +8079,17 @@ pub extern "C" fn lore_revision_revert_resolve_mine(
 
 /// Asynchronous version of `lore_revision_revert_resolve_mine`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the reads of the paths it resolves and of the side it takes, and once just before its
+/// first write. Stopped there, it resolves nothing: the working tree and the staged changes stay as
+/// they were. The reads in flight finish first, which bounds the time from the cancel to
+/// `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it writes
+/// the side it takes over each path, settles the links and stores the staged changes, which the
+/// paths named and the links bound. Events sent before the cancel are still delivered. On a virtual
+/// instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -7630,7 +8124,17 @@ pub type LoreRevisionRevertResolveTheirsArgs = crate::revision::LoreRevisionReve
 
 /// Resolve a revert conflict by accepting the "theirs" version of each conflicting file.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the reads of the paths it resolves and of the side it takes, and once just before its
+/// first write. Stopped there, it resolves nothing: the working tree and the staged changes stay as
+/// they were. The reads in flight finish first, which bounds the time from the cancel to
+/// `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it writes
+/// the side it takes over each path, settles the links and stores the staged changes, which the
+/// paths named and the links bound. Events sent before the cancel are still delivered. On a virtual
+/// instance the call does not take a cancel yet.
 ///
 /// # Events
 ///
@@ -7663,7 +8167,17 @@ pub extern "C" fn lore_revision_revert_resolve_theirs(
 
 /// Asynchronous version of `lore_revision_revert_resolve_theirs`.
 ///
-/// This call does not take a cancel yet.
+/// A cancel stops the call, as `lore_cancel` describes, and the call completes with
+/// `LORE_ERROR_CODE_CANCELLED`. The call stops while it waits for another call of the process that
+/// changes the instance, for another call or process to let go of the instance or of one of its
+/// stores, and for the connection to the remote to be established as it opens the instance. It also
+/// stops in the reads of the paths it resolves and of the side it takes, and once just before its
+/// first write. Stopped there, it resolves nothing: the working tree and the staged changes stay as
+/// they were. The reads in flight finish first, which bounds the time from the cancel to
+/// `LORE_EVENT_COMPLETE`. From its first write to the end of the call it takes no cancel: it writes
+/// the side it takes over each path, settles the links and stores the staged changes, which the
+/// paths named and the links bound. Events sent before the cancel are still delivered. On a virtual
+/// instance the call does not take a cancel yet.
 ///
 /// # Events
 ///

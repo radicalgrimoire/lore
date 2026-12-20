@@ -516,14 +516,24 @@ pub(crate) async fn context_with_remote(
     repository: RepositoryId,
     remote: RemoteState,
 ) -> Arc<RepositoryContext> {
-    let (immutable, mutable) = lore_revision::repository::create_client_memory_stores()
+    context_with_remote_over(repository, remote, |mutable| mutable).await
+}
+
+/// [`context_with_remote`] whose mutable store is the one `mutable` makes of its in-memory mutable
+/// store, such as a [`HookedStore`] over it.
+pub(crate) async fn context_with_remote_over(
+    repository: RepositoryId,
+    remote: RemoteState,
+    mutable: impl FnOnce(Arc<dyn lore_storage::MutableStore>) -> Arc<dyn lore_storage::MutableStore>,
+) -> Arc<RepositoryContext> {
+    let (immutable, in_memory) = lore_revision::repository::create_client_memory_stores()
         .await
         .expect("in-memory stores should be creatable");
     Arc::new(
         RepositoryContext::new_with_state(
             None,
             immutable,
-            mutable,
+            mutable(in_memory),
             repository,
             InstanceId::default(),
             remote,
@@ -676,16 +686,32 @@ pub(crate) fn reopened(
     tempdir: &TempDir,
     remote: Result<Arc<Connection>, ProtocolError>,
 ) -> Arc<RepositoryContext> {
+    reopened_over(repository, tempdir, RemoteState::from_result(remote))
+}
+
+/// `repository`, rooted at `tempdir`, opened again over a remote in the state `remote`.
+pub(crate) fn reopened_over(
+    repository: &RepositoryContext,
+    tempdir: &TempDir,
+    remote: RemoteState,
+) -> Arc<RepositoryContext> {
+    let args = default_repository_creation_args(
+        repository.immutable_store(),
+        repository.mutable_store.clone(),
+    )
+    .with_path(tempdir.path())
+    .with_id(repository.id)
+    .with_instance_id(repository.instance_id);
     Arc::new(
-        RepositoryContext::new(
-            default_repository_creation_args(
-                repository.immutable_store(),
-                repository.mutable_store.clone(),
-            )
-            .with_path(tempdir.path())
-            .with_id(repository.id)
-            .with_instance_id(repository.instance_id)
-            .with_remote(remote),
+        RepositoryContext::new_with_state(
+            args.paths,
+            args.immutable_store,
+            args.mutable_store,
+            args.id,
+            args.instance_id,
+            remote,
+            args.filter,
+            args.filesystem_provider,
         )
         .with_write_token(token_of(repository)),
     )
@@ -1926,7 +1952,7 @@ async fn refused_staged_instance(dropped: Dropped) -> (Arc<RepositoryContext>, T
 }
 
 /// The write token `repository` holds.
-fn token_of(repository: &RepositoryContext) -> RepositoryWriteToken {
+pub(crate) fn token_of(repository: &RepositoryContext) -> RepositoryWriteToken {
     repository
         .try_write_token()
         .expect("The repository was opened for writing")
