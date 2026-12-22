@@ -24,6 +24,7 @@ use lore_base::types::Partition;
 use lore_revision::metadata::Metadata;
 use lore_revision::repository::RemoteState;
 use lore_revision::repository::RepositoryContext;
+use lore_revision::repository::prefetch::StopWhen;
 use lore_revision::state::allow_all_repositories;
 use lore_storage::FlushOptions;
 use lore_storage::ImmutableStore;
@@ -76,10 +77,11 @@ struct Page {
 /// once [`Self::release_stalls`] is called, or once a list for an anchor registered with
 /// [`Self::releasing_stalls_at`] is asked for. A page item carries the state of a revision the
 /// remote holds, and no state otherwise. A remote with a `refusal` answers every branch query with
-/// it, one with a `first_refusal` answers its first branch query with it, and one built `deleted`
-/// answers that its branch is deleted. It records each name a branch query asks for, and each
-/// anchor a revision list asks for. It answers a branch create with its branch, at `latest` with
-/// its metadata at `metadata`, in the scope it holds as `assigned`, and records the scope each
+/// it, one with a `first_refusal` answers its first branch query with it, one with a
+/// `cancelled_query` cancels the call at that branch query and fails it as cancelled, and one built
+/// `deleted` answers that its branch is deleted. It records each name a branch query asks for, and
+/// each anchor a revision list asks for. It answers a branch create with its branch, at `latest`
+/// with its metadata at `metadata`, in the scope it holds as `assigned`, and records the scope each
 /// create names. A remote [`Self::recording`] records each list asked of it.
 pub(crate) struct PagedRemote {
     branch: BranchId,
@@ -109,6 +111,10 @@ pub(crate) struct PagedRemote {
     listed_metadata: Vec<(Hash, Hash)>,
     lists: AtomicUsize,
     refusal: Option<ProtocolError>,
+    /// The branch query, counted from one, that cancels the call and fails as cancelled, with the
+    /// call.
+    cancelled_query: Option<(usize, lore_revision::runtime::Cancellation)>,
+    queries: AtomicUsize,
     first_refusal: std::sync::Mutex<Option<ProtocolError>>,
     queried_names: std::sync::Mutex<Vec<String>>,
     listed_anchors: std::sync::Mutex<Vec<Anchor>>,
@@ -683,6 +689,8 @@ impl PagedRemote {
             listed_metadata: Vec::new(),
             lists: AtomicUsize::new(0),
             refusal: None,
+            cancelled_query: None,
+            queries: AtomicUsize::new(0),
             first_refusal: std::sync::Mutex::default(),
             queried_names: std::sync::Mutex::default(),
             listed_anchors: std::sync::Mutex::default(),
@@ -720,6 +728,17 @@ impl PagedRemote {
     /// Answer every branch query with `refusal`.
     pub(crate) fn refusing(mut self, refusal: ProtocolError) -> Self {
         self.refusal = Some(refusal);
+        self
+    }
+
+    /// Cancel `call` at the `nth` branch query, counted from one, and fail that query as cancelled,
+    /// as a query that a cancel of its call ends. Every other query is answered.
+    pub(crate) fn cancelling_query(
+        mut self,
+        nth: usize,
+        call: lore_revision::runtime::Cancellation,
+    ) -> Self {
+        self.cancelled_query = Some((nth, call));
         self
     }
 
@@ -1004,7 +1023,7 @@ pub(crate) struct Reads {
 /// names. After [`Self::report_durable_only`] it answers each query as a server's store does. The
 /// query [`Self::fail_query_of`] names fails once its gate opens, and the metadata read
 /// [`Self::fail_metadata_read_of`] names fails. It holds each payload read of the hashes
-/// [`Self::hold_reads_of`] names until [`Self::release_reads`], and each put of the hashes
+/// [`Self::hold_reads_of`] names until released, and each put of the hashes
 /// [`Self::hold_puts_of`] names until [`Self::release_puts`].
 pub(crate) struct CountingStore {
     inner: Arc<dyn ImmutableStore>,
@@ -1027,48 +1046,45 @@ pub(crate) struct CountingStore {
     puts_cut: AtomicUsize,
 }
 
-/// The hashes whose calls a [`CountingStore`] holds, until [`Self::release`].
+/// The hashes whose calls a [`CountingStore`] holds, each until it is released.
 struct HashGate {
-    hashes: Mutex<Vec<Hash>>,
-    /// Closed once the held calls are released.
-    release: tokio::sync::Semaphore,
+    /// The hashes held. A held call waits until its hash leaves the list.
+    hashes: tokio::sync::watch::Sender<Vec<Hash>>,
 }
 
 impl HashGate {
     fn new() -> Self {
         Self {
-            hashes: Mutex::new(Vec::new()),
-            release: tokio::sync::Semaphore::new(0),
+            hashes: tokio::sync::watch::Sender::new(Vec::new()),
         }
     }
 
     /// Hold each call naming one of `hashes` from now on.
     fn hold(&self, hashes: impl IntoIterator<Item = Hash>) {
-        self.hashes
-            .lock()
-            .expect("the held hashes are never poisoned")
-            .extend(hashes);
+        self.hashes.send_modify(|held| held.extend(hashes));
     }
 
     /// Whether a call naming `hash` is held.
     fn holds(&self, hash: &Hash) -> bool {
-        !self.release.is_closed()
-            && self
-                .hashes
-                .lock()
-                .expect("the held hashes are never poisoned")
-                .contains(hash)
+        self.hashes.borrow().contains(hash)
+    }
+
+    /// Let the held calls naming `hash` go on, and hold none of them from now on.
+    fn release_of(&self, hash: &Hash) {
+        self.hashes
+            .send_modify(|held| held.retain(|other| other != hash));
     }
 
     /// Let every held call go on, and hold none from now on.
     fn release(&self) {
-        self.release.close();
+        self.hashes.send_modify(Vec::clear);
     }
 
-    /// Waits for [`Self::release`].
-    async fn released(&self) {
-        // The semaphore has no permit: the wait ends when it closes.
-        self.release.acquire().await.ok();
+    /// Waits until the calls naming `hash` are released.
+    async fn released(&self, hash: &Hash) {
+        // The gate keeps the sender, so the wait ends only at a release.
+        let mut hashes = self.hashes.subscribe();
+        hashes.wait_for(|held| !held.contains(hash)).await.ok();
     }
 }
 
@@ -1108,7 +1124,8 @@ impl CountingStore {
             .extend(hashes);
     }
 
-    /// Hold each payload read of one of `hashes` from now on, until [`Self::release_reads`].
+    /// Hold each payload read of one of `hashes` from now on, until [`Self::release_reads_of`]
+    /// names its hash or [`Self::release_reads`].
     pub(crate) fn hold_reads_of(&self, hashes: impl IntoIterator<Item = Hash>) {
         self.held_reads.hold(hashes);
     }
@@ -1118,19 +1135,40 @@ impl CountingStore {
         self.most_held.load(Ordering::Relaxed)
     }
 
+    /// Let the held payload reads of `hash` go on, and hold none of them from now on.
+    pub(crate) fn release_reads_of(&self, hash: Hash) {
+        self.held_reads.release_of(&hash);
+    }
+
     /// Let every held payload read go on, and hold none from now on.
     pub(crate) fn release_reads(&self) {
         self.held_reads.release();
     }
 
-    /// Waits for [`Self::release_reads`] where `hash` is one whose reads are held.
+    /// A walk's stop that answers true each time it is asked once the store has held `reads`
+    /// payload reads at once, and the flag it sets the first time it does.
+    pub(crate) fn stop_once_held(self: &Arc<Self>, reads: usize) -> (StopWhen, Arc<AtomicBool>) {
+        let told = Arc::new(AtomicBool::new(false));
+        let store = self.clone();
+        let stop: StopWhen = {
+            let told = told.clone();
+            Arc::new(move || {
+                let stop = store.most_held() >= reads;
+                told.fetch_or(stop, Ordering::SeqCst);
+                stop
+            })
+        };
+        (stop, told)
+    }
+
+    /// Waits for the release of `hash` where it is one whose reads are held.
     async fn hold(&self, hash: &Hash) {
         if !self.held_reads.holds(hash) {
             return;
         }
         let now = self.held.fetch_add(1, Ordering::Relaxed) + 1;
         self.most_held.fetch_max(now, Ordering::Relaxed);
-        self.held_reads.released().await;
+        self.held_reads.released(hash).await;
         self.held.fetch_sub(1, Ordering::Relaxed);
     }
 
@@ -1164,7 +1202,7 @@ impl CountingStore {
             released: false,
         };
         self.put_held.notify_one();
-        self.held_puts.released().await;
+        self.held_puts.released(hash).await;
         put.released = true;
     }
 
@@ -1702,6 +1740,13 @@ impl Revision for PagedRemote {
         }
         if let Some(refusal) = &self.refusal {
             return Err(refusal.clone());
+        }
+        let asked = self.queries.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some((nth, call)) = &self.cancelled_query
+            && asked == *nth
+        {
+            call.cancel();
+            return Err(ProtocolError::from(lore_base::error::Cancelled));
         }
         assert!(
             branch.is_none_or(|branch| branch == self.branch),

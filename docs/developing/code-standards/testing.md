@@ -172,7 +172,7 @@ Every process of the binary runs its constructors. A `#[ctor::ctor]` that sets p
 
 ### A large crate splits `tests/unit/` into several binaries
 
-A crate whose unit test binary bounds the cold test build, or the rebuild after an edit of one of its tests, splits `tests/unit/` along module lines into several binaries that compile in parallel, sized by what they cost to compile rather than by their lines: today `lore-revision`, in eight. Each binary is a `[[test]]` of the crate's `Cargo.toml` with its root beside `main.rs`, which stays the root of `unit`, and each module's tests are in exactly one binary. The crate's table, `scripts/unit-test-roots/<crate>.json`, names the modules each binary holds, and `scripts/unit-test-roots/generate.py` writes the roots and the `[[test]]` entries from it. Its check refuses a table, or roots, that would declare a file holding a test in two roots, or twice in one, which runs its tests twice, or in none, which runs none of them, and a target of the crate's `Cargo.toml` outside the entries it writes whose file is in `tests/unit/`, which runs a root's tests a second time. The pre-commit hook runs the check.
+A crate whose unit test binary bounds the cold test build, or the rebuild after an edit of one of its tests, splits `tests/unit/` along module lines into several binaries that compile in parallel, sized by what they cost to compile rather than by their lines: today `lore-revision`, in eight, and `lore`, in two. Each binary is a `[[test]]` of the crate's `Cargo.toml` with its root beside `main.rs`, which stays the root of `unit`, and each module's tests are in exactly one binary. The crate's table, `scripts/unit-test-roots/<crate>.json`, names the modules each binary holds, and `scripts/unit-test-roots/generate.py` writes the roots and the `[[test]]` entries from it. Its check refuses a table, or roots, that would declare a file holding a test in two roots, or twice in one, which runs its tests twice, or in none, which runs none of them, and a target of the crate's `Cargo.toml` outside the entries it writes whose file is in `tests/unit/`, which runs a root's tests a second time. The pre-commit hook runs the check for each crate that has a table.
 
 ```bash
 # Write the roots and the [[test]] entries from the table, then check them
@@ -283,7 +283,7 @@ A crate may stop or fail its own code at a test point, so that its race tests ru
 
 ### One feature set for every command
 
-Cargo picks features per command, over the packages the command selects, and a dependency built with other features gives every crate above it another identity hash (`-C metadata`): the next command compiles them all again. So each crate's `Cargo.toml` ends with a generated dev-dependency section that turns on, for every dependency of its own test build, the features the workspace's `cargo test --release` turns on, the workspace crates' `test-util` among them. `lore-client` and `lore-server` get none, since they keep no dev-dependencies (see *A crate that holds a smoke binary keeps its tests in a package of their own*); `lore-client-tests` and `lore-server-tests` get it. `cargo test --release -p <crate>` then reuses what the full suite built, and the other way round. The section changes no normal build: dev-dependencies reach only builds that include them. The generator leaves off each feature that a crate's tests need off, which `TESTS_KEPT_OFF` in `scripts/workspace-hack/generate.py` lists, with the reason for each. `lore-integration-tests` needs `lore-aws`'s `test-util` off, so `cargo test --release -p lore-integration-tests` compiles `lore-aws`, and every crate above it, separately from the full suite's build.
+Cargo picks features per command, over the packages the command selects, and a dependency built with other features gives every crate above it another identity hash (`-C metadata`): the next command compiles them all again. So each crate's `Cargo.toml` ends with a generated dev-dependency section that turns on, for every dependency of its own test build, the features the workspace's `cargo test --release` turns on, the workspace crates' `test-util` among them. `lore-client` and `lore-server` get none, since they keep no dev-dependencies (see *A crate that holds a smoke binary keeps its tests in a package of their own*); `lore-client-tests` and `lore-server-tests` get it. `cargo test --release -p <crate>` then reuses what the full suite built, and the other way round. The section changes no normal build: dev-dependencies reach only builds that include them. The generator leaves off each feature that a crate's tests need off, which `TESTS_KEPT_OFF` in `scripts/workspace-hack/generate.py` lists, with the reason for each. The generator reads each crate's test build without features, so no generated section aligns the suite of `lore-integration-tests`, which is behind `integration_tests`: `cargo test --release -p lore-integration-tests --features integration_tests` compiles its dependencies separately from the full suite's build.
 
 `lore-workspace-hack` does the same for the dependencies compiled for the host (build scripts, procedural macros and what they use), which a dev-dependency can't reach: its build-dependencies list each of them with the union of the features the commands turn on. `lore-client` and `lore-server` depend on it, and every other crate's generated section names it, so the smoke binaries, `cargo build --release` and every test build compile the host dependencies with one feature set. A host library's features change what a build script or procedural macro can call, not the code it emits. A procedural macro's own features can change the code it emits, so the generator aligns them only where `PROC_MACRO_ALLOWED` names the feature and why the emitted code behaves the same. The crate's dependencies also turn on, in the smoke binaries' build, a target feature that `cargo build --release` turns on and that changes no code, as `TARGET_ALLOWED` says for each. A feature the generator leaves alone, it lists. [ADR-00068](../decisions/00068-one-feature-set-per-dependency-through-a-workspace-hack-crate.md) records the decision and its cost.
 
@@ -645,7 +645,7 @@ which the run then uses in place of starting one:
 ```bash
 service_dir=$(mktemp -d)
 LORE_SERVICE_SOCKET=lore_service-smoke LORE_GLOBAL_PATH=$service_dir \
-    LORE_AUTH_PATH=$service_dir LORE_AUTH_STORE=fallback \
+    LORE_AUTH_PATH=$service_dir LORE_AUTH_STORE=fallback LORE_LOG_FILE=0 \
     target/release/lore service run &
 LORE_TEST_SERVICE_SOCKET=lore_service-smoke uv run pytest scripts/test/ -m smoke -n 4
 ```
@@ -659,8 +659,14 @@ with a temporary directory of its own, so runs side by side share neither. A
 call that leaves `LORE_AUTH_STORE` unset uses the secure store, never the
 service's own, so the harness sets `LORE_AUTH_STORE=fallback` for every test
 process. Outside a call the service reads its own paths, so start it as the
-harness starts its shared service: with a directory of its own for both paths
-and `LORE_AUTH_STORE=fallback`.
+harness starts its shared service: with a directory of its own for both paths,
+`LORE_AUTH_STORE=fallback` and `LORE_LOG_FILE=0`.
+
+The commands and services that inherit the harness's environment write no log
+file: the harness sets `LORE_LOG_FILE=0` where the environment doesn't set the
+variable. Run with `LORE_LOG_FILE=1` to have them append to the user's log file.
+A test that builds an environment of its own, such as the machine server's
+container tests, doesn't inherit the setting.
 
 ### Running every test over virtual instances
 
@@ -713,7 +719,7 @@ is legitimately slower.
 | --- | --- |
 | `@pytest.mark.smoke` | Smoke tests for basic functionality |
 | `@pytest.mark.swfs` | Tests that need the EpicVFS driver, which is available only on Windows machines where it is installed. Deselect with `-m "smoke and not swfs"` if you don't have the driver. |
-| `@pytest.mark.slow` | Slow running tests |
+| `@pytest.mark.slow` | Slow running tests: mark a test that takes about 20 seconds or more on a CI runner. In a run on xdist workers (`-n`), with the `--dist loadgroup` that `addopts` sets, the tests marked `slow`, and the xdist groups that hold one, start first. The other groups and tests follow, those with the most tests first. A run without workers keeps the collection's order. The `--no-loadscope-reorder` that `addopts` sets for this also has a run with `--dist loadscope` or `--dist loadfile` start its scopes in collection order, not the largest first. |
 | `@pytest.mark.xdist_group(name)` | Tests that share a server, a service socket or a rig, which run on one worker. A test with several of these marks is in the group their names make, sorted and joined with `_`. In a run on xdist workers (`-n`), with the `--dist loadgroup` that `addopts` sets, a group whose tests ran on more than one worker fails the run, and the summary names the group and its workers. |
 | `@pytest.mark.disable_auto_server` | Tests requiring the `--disable-auto-server` flag |
 | `@pytest.mark.verified_volume` | Tests that move the external root: their global directory and scratch paths go on a volume Lore verifies, outside any Lore working tree, as [Scratch space on disk](#scratch-space-on-disk) describes |

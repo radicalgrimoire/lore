@@ -34,6 +34,7 @@ use lore_revision::relay::EventDispatcher;
 use lore_revision::service_state::ServiceStateImpl;
 use lore_revision::util::config::SaveableConfig;
 
+use crate::call::armed;
 use crate::call::no_repository_call;
 use crate::interface::LoreArray;
 use crate::interface::LoreEvent;
@@ -191,7 +192,8 @@ pub enum ServiceStopError {
 /// something holds it refuses the stop with `MountsBusy`, unless the global
 /// `force` argument is set, which detaches busy mounts lazily. Fails with
 /// `ServiceUnavailable` while a move of the external root holds the service
-/// socket.
+/// socket, and where the service closes the connection without answering, as a
+/// service of an earlier release or one that is stopping does.
 ///
 /// # Events
 ///
@@ -457,7 +459,12 @@ fn set_external_directory_local(
     args: LoreServiceSetExternalDirectoryArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    set_external_directory_until(globals, args, callback, std::future::pending())
+    armed(set_external_directory_until(
+        globals,
+        args,
+        callback,
+        std::future::pending(),
+    ))
 }
 
 /// [`set_external_directory`], with `termination`, which cancels the move: completed before the

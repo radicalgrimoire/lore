@@ -220,6 +220,16 @@ where
         .expect("Test task failed");
 }
 
+/// For a repository opened for writing, returns the write token `repository` holds.
+#[allow(dead_code)]
+pub fn write_token(
+    repository: &lore_revision::repository::RepositoryContext,
+) -> &lore_revision::repository::RepositoryWriteToken {
+    repository
+        .try_write_token()
+        .expect("The repository was opened for writing")
+}
+
 /// A context over `instance`, holding its write token, whose view holds `globs` and whose ignore
 /// slot is empty, a leading `!` re-including as it does in a view file.
 ///
@@ -766,17 +776,36 @@ pub fn execution_in_with(
     global: &std::path::Path,
     globals: lore_revision::interface::LoreGlobalArgs,
 ) -> std::sync::Arc<lore_revision::interface::ExecutionContext> {
+    std::sync::Arc::new(client_execution_in(global, globals))
+}
+
+/// A call as [`execution_in`] makes it, which `cancellation` cancels.
+#[allow(dead_code)]
+pub fn cancellable_execution_in(
+    global: &std::path::Path,
+    cancellation: lore_revision::runtime::Cancellation,
+) -> std::sync::Arc<lore_revision::interface::ExecutionContext> {
+    std::sync::Arc::new(
+        client_execution_in(global, lore_revision::interface::LoreGlobalArgs::default())
+            .with_cancellation(cancellation),
+    )
+}
+
+/// A client execution whose global data directory is `global` and whose global arguments are
+/// `globals`.
+fn client_execution_in(
+    global: &std::path::Path,
+    globals: lore_revision::interface::LoreGlobalArgs,
+) -> lore_revision::interface::ExecutionContext {
     let environment = lore_base::env::CallEnvironment {
         values: [Some(global.display().to_string()), None, None],
     };
-    std::sync::Arc::new(
-        lore_revision::interface::ExecutionContext::new_client_with_user_id(
-            globals,
-            lore_revision::relay::EventDispatcher::no_dispatch(),
-            "test-user".to_string(),
-        )
-        .with_environment(environment),
+    lore_revision::interface::ExecutionContext::new_client_with_user_id(
+        globals,
+        lore_revision::relay::EventDispatcher::no_dispatch(),
+        "test-user".to_string(),
     )
+    .with_environment(environment)
 }
 
 pub fn setup_test_execution() -> std::sync::Arc<lore_revision::interface::ExecutionContext> {
@@ -831,7 +860,7 @@ pub fn recorded<F: std::future::Future>(
     globals: lore_revision::interface::LoreGlobalArgs,
     body: F,
 ) -> impl std::future::Future<Output = (F::Output, Vec<lore_revision::interface::LoreEvent>)> {
-    recorded_as(globals, None, body)
+    recorded_as(globals, None, None, body)
 }
 
 /// [`recorded`] with the default global arguments, in a call whose global data directory is
@@ -848,15 +877,18 @@ pub fn recorded_in<F: std::future::Future>(
     recorded_as(
         lore_revision::interface::LoreGlobalArgs::default(),
         Some(environment),
+        None,
         body,
     )
 }
 
-/// [`recorded`], in a call with `environment` where one is given.
+/// [`recorded`], in a call with `environment` where one is given, which `cancellation` cancels
+/// where one is given.
 #[allow(dead_code)]
 async fn recorded_as<F: std::future::Future>(
     globals: lore_revision::interface::LoreGlobalArgs,
     environment: Option<lore_base::env::CallEnvironment>,
+    cancellation: Option<lore_revision::runtime::Cancellation>,
     body: F,
 ) -> (F::Output, Vec<lore_revision::interface::LoreEvent>) {
     fn log_to_context(level: lore_base::log::LoreLogLevel, _: &str, message: &str) {
@@ -884,8 +916,12 @@ async fn recorded_as<F: std::future::Future>(
         ))),
         "test-user".to_string(),
     );
-    let execution = std::sync::Arc::new(match environment {
+    let execution = match environment {
         Some(environment) => execution.with_environment(environment),
+        None => execution,
+    };
+    let execution = std::sync::Arc::new(match cancellation {
+        Some(cancellation) => execution.with_cancellation(cancellation),
         None => execution,
     });
     let output = lore_base::runtime::LORE_CONTEXT
@@ -909,6 +945,31 @@ pub fn warned<F: std::future::Future>(
         recorded(lore_revision::interface::LoreGlobalArgs::default(), body),
         |(output, events)| (output, warning_messages(&events)),
     )
+}
+
+/// [`recorded`] with the default global arguments, in a call that `cancellation` cancels.
+#[allow(dead_code)]
+pub fn recorded_in_call<F: std::future::Future>(
+    cancellation: lore_revision::runtime::Cancellation,
+    body: F,
+) -> impl std::future::Future<Output = (F::Output, Vec<lore_revision::interface::LoreEvent>)> {
+    recorded_as(
+        lore_revision::interface::LoreGlobalArgs::default(),
+        None,
+        Some(cancellation),
+        body,
+    )
+}
+
+/// [`warned`], in a call that `cancellation` cancels.
+#[allow(dead_code)]
+pub fn warned_in_call<F: std::future::Future>(
+    cancellation: lore_revision::runtime::Cancellation,
+    body: F,
+) -> impl std::future::Future<Output = (F::Output, Vec<String>)> {
+    futures::FutureExt::map(recorded_in_call(cancellation, body), |(output, events)| {
+        (output, warning_messages(&events))
+    })
 }
 
 /// The message of each warning among `events`, in the order they were sent.

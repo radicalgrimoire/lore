@@ -851,7 +851,7 @@ fn sync_local(
     args: LoreRevisionSyncArgs,
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
-    repository_call_write(
+    armed_on_ordinary_instance(repository_call_write(
         globals,
         callback,
         args,
@@ -894,7 +894,7 @@ fn sync_local(
 
             sync::sync_boxed(repository, &token, options).await
         },
-    )
+    ))
 }
 
 /// Arguments for bisecting the revision range between two revisions.
@@ -1319,7 +1319,9 @@ fn cherry_pick_abort_local(
         callback,
         args,
         cherry_pick_abort,
-        move |repository, _token, _args| revision::cherry_pick::cherry_pick_abort_boxed(repository),
+        move |repository, token, _args| async move {
+            revision::cherry_pick::cherry_pick_abort_boxed(repository, &token).await
+        },
     ))
 }
 
@@ -1636,7 +1638,9 @@ fn revert_abort_local(
         callback,
         args,
         revert_abort,
-        move |repository, _token, _args| revision::revert::revert_abort_boxed(repository),
+        move |repository, token, _args| async move {
+            revision::revert::revert_abort_boxed(repository, &token).await
+        },
     ))
 }
 

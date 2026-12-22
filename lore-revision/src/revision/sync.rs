@@ -23,11 +23,12 @@ use crate::filter::FilterInstance;
 use crate::filter::FilterMode;
 use crate::find;
 use crate::find::FindError;
-use crate::fs::filesystem_provider::FilesystemProvider;
 use crate::fs::filesystem_provider::FsError;
 use crate::fs::filesystem_provider::InstanceOperation;
 use crate::fs::filesystem_provider::InstanceOperationImpl;
-use crate::fs::filesystem_provider::with_operation;
+use crate::fs::filesystem_provider::InstanceReadOperation;
+use crate::fs::filesystem_provider::InstanceWriteOperation;
+use crate::fs::filesystem_provider::with_write_operation;
 use crate::fs::hold;
 use crate::fs::realize::realize_state;
 use crate::history;
@@ -50,6 +51,8 @@ use crate::repository::RepositoryContext;
 use crate::repository::RepositoryWriteToken;
 use crate::revision;
 use crate::revision::ResolveSearchLocation;
+use crate::runtime::check_cancelled;
+use crate::runtime::no_cancel;
 use crate::state;
 use crate::state::RecordedModifiedTimes;
 use crate::state::State;
@@ -621,6 +624,20 @@ async fn store_confirmed_latest(
 /// so a sync restricted to a dependency set and one carrying layers are refused there. It resets
 /// its local changes itself
 /// ([`HoldOptions::reset_local`](crate::fs::filesystem_provider::HoldOptions::reset_local)).
+///
+/// A cancel of the call stops the sync before it sends the sync target event, in its realize
+/// ([`realize_state`]), and at a check once the realize has ended. Where the branches have diverged
+/// it stops before the merge and in the merge up to its apply ([`merge::merge_start`]), from which
+/// the merge runs with no cancel to its end, and so does the read of the merge's result after it.
+/// The task that caches the target state's fragments runs beside the realize and is joined before
+/// the realize's result is returned, on every path, a failed or cancelled realize included
+/// ([`realize_joining`]). Past the check after the realize, the records that make the sync official
+/// run with no cancel ([`no_cancel`]) to their end: each layer, carried in full, the anchor's
+/// branch and revision, the modified times, the staged anchor, the view file, and the latest of the
+/// branch and of each link it moves. A sync with no change to make records its latest with no
+/// cancel too.
+///
+/// [`FilesystemProvider::holds_state`]: crate::fs::filesystem_provider::FilesystemProvider::holds_state
 pub(crate) async fn sync(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -724,9 +741,12 @@ pub(crate) async fn sync(
         .filter(|branch| !branch.is_zero())
         .unwrap_or(anchor_branch);
 
-    let local_latest = branch::load_latest(repository.clone(), anchor_branch)
-        .await
-        .unwrap_or_default();
+    let local_latest = absent_unless::<_, _, SyncError>(
+        branch::load_latest(repository.clone(), anchor_branch).await,
+        branch::BranchError::is_cancelled,
+        "reading the local latest revision",
+    )?
+    .unwrap_or_default();
     // Unreadable answers for divergent: what is not known to stand in the remote's
     // history is what the divergence handling below exists for.
     let mut local_latest_diverged =
@@ -921,6 +941,7 @@ pub(crate) async fn sync(
         location,
     );
 
+    check_cancelled()?;
     LoreEvent::RevisionSyncTarget(LoreRevisionSyncTargetEventData {
         remote: remote_url.into(),
         repository: repository.id,
@@ -947,6 +968,7 @@ pub(crate) async fn sync(
     if revision == current_revision && !force && !options.reset && !moves_branch && !view_change {
         // A working tree already at the revision is not the latest recording it.
         if !execution_context().globals().dry_run() {
+            let _records = no_cancel();
             if options.revision.is_some() && location == LoreBranchLocation::Remote {
                 sync_store_branch_latest(repository.clone(), target_branch, revision).await?;
             } else {
@@ -994,6 +1016,7 @@ pub(crate) async fn sync(
                 .into());
             }
 
+            check_cancelled()?;
             lore_info!("Remote and local branch have diverged, performing merge",);
             let merge_options = merge::MergeStartOptions {
                 message: String::new(),
@@ -1013,6 +1036,7 @@ pub(crate) async fn sync(
             .forward::<SyncError>(
                 "Synchronizing with local changes failed to merge with remote revision",
             )?;
+            let _tail = no_cancel();
 
             let state_staged = State::deserialize(repository.clone(), revision_staged)
                 .await
@@ -1042,7 +1066,8 @@ pub(crate) async fn sync(
     let cache_state = state_target.clone();
     let state_synced = state_target.clone();
     let state_synced_from = state_current.clone();
-    with_operation::<_, SyncError, _>(repository_current.file_system(), async |operation| {
+    let instance = &repository_current;
+    let _tail = with_write_operation::<_, SyncError, _>(instance, token, async |operation| {
         let cache_task = lore_spawn!(async move {
             // Ignore errors during caching
             let _ = cache_state.cache_fragments(cache_repository, false).await;
@@ -1059,6 +1084,8 @@ pub(crate) async fn sync(
             )),
         )
         .await?;
+        check_cancelled()?;
+        let tail = no_cancel();
 
         // Safe to handle error when cache task has finished
         let modified_times = operation.take_modified_times();
@@ -1066,7 +1093,7 @@ pub(crate) async fn sync(
         if !layers.is_empty() {
             Box::pin(sync_layers(
                 operation.clone(),
-                repository_current,
+                repository_current.clone(),
                 repository.clone(),
                 token,
                 layers,
@@ -1116,7 +1143,7 @@ pub(crate) async fn sync(
 
             state::rebase_staged_anchor(
                 repository.clone(),
-                &operation,
+                operation.read_operation(),
                 revision,
                 force && !view_change,
                 true,
@@ -1143,7 +1170,7 @@ pub(crate) async fn sync(
             }
         }
 
-        Ok(())
+        Ok(tail)
     })
     .await?;
 
@@ -1422,7 +1449,7 @@ async fn sync_layers(
 
             if rebases
                 && let Some(staged) = state::rebase_staged_state_in(
-                    &operation,
+                    operation.read_operation(),
                     layer_repository_target.clone(),
                     layer.staged,
                     layer_revision,
@@ -1477,17 +1504,18 @@ fn discard_modified_times<T>((result, modified_times): (T, RecordedModifiedTimes
     result
 }
 
-/// Runs `callback` against a filesystem operation, returning its result alongside the
-/// modified times the operation collected.
+/// Runs `callback` against a filesystem operation that `token` authorizes, returning its result
+/// alongside the modified times the operation collected.
 ///
 /// The times are only true once the revision the operation realized is the current one, so a
 /// caller that advances the current revision stores them and every other caller discards
 /// them.
 async fn shim_with_operation<T>(
-    filesystem: Arc<dyn FilesystemProvider>,
+    repository: &RepositoryContext,
+    token: &RepositoryWriteToken,
     callback: impl AsyncFnOnce(Arc<InstanceOperationImpl>) -> T,
-) -> Result<(T, RecordedModifiedTimes), FsError> {
-    with_operation(filesystem, async |operation| {
+) -> Result<(T, RecordedModifiedTimes), SyncError> {
+    with_write_operation(repository, token, async |operation| {
         let result = callback(operation.clone()).await;
         Ok((result, operation.take_modified_times()))
     })
@@ -1603,15 +1631,16 @@ impl LoreRevisionSyncProgressEventData {
 
 pub async fn realize_changes(
     repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
     changes: Arc<Vec<NodeChange>>,
     state_stage: Option<Arc<State>>,
     dry_run: bool,
     merge_current: Option<Arc<State>>,
     stats: Arc<SyncRealizeStats>,
 ) -> Result<(), SyncError> {
-    shim_with_operation(repository.file_system(), async |operation| {
+    shim_with_operation(&repository, token, async |operation| {
         crate::fs::realize::realize_changes(
-            repository,
+            repository.clone(),
             operation,
             changes,
             &[],
@@ -1632,6 +1661,7 @@ pub async fn realize_changes(
 #[allow(clippy::too_many_arguments)]
 pub async fn realize_conflicts(
     repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
     state_base: Arc<State>,
     state_from: Arc<State>,
     state_to: Arc<State>,
@@ -1641,9 +1671,9 @@ pub async fn realize_conflicts(
     stats: Arc<SyncRealizeStats>,
     merge_type: MergeType,
 ) -> Result<(), SyncError> {
-    shim_with_operation(repository.file_system(), async |operation| {
+    shim_with_operation(&repository, token, async |operation| {
         crate::fs::realize::realize_conflicts(
-            repository,
+            repository.clone(),
             operation,
             state_base,
             state_from,
@@ -1661,7 +1691,7 @@ pub async fn realize_conflicts(
 }
 
 /// Whether the working tree holds any of the copies a conflicted merge left beside `path`.
-pub async fn exist_merge_artifacts(operation: &InstanceOperationImpl, path: &RelativePath) -> bool {
+pub async fn exist_merge_artifacts(operation: &InstanceReadOperation, path: &RelativePath) -> bool {
     for suffix in MERGE_ARTIFACT_SUFFIXES {
         let artifact = path.append_into_buf(suffix).freeze();
         if operation

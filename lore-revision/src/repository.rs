@@ -83,6 +83,7 @@ use crate::protocol::RemoteFuture;
 use crate::revision;
 use crate::revision::sync;
 use crate::revision::sync::SyncOptions;
+use crate::runtime::check_cancelled;
 use crate::runtime::no_cancel;
 use crate::runtime::unless_cancelled;
 use crate::shared_store::get_shared_store_for_repo;
@@ -565,6 +566,10 @@ impl Clone for RepositoryRuntimeSettings {
 ///
 /// Tokens are stored as `Option<…>` on `RepositoryContext`; leaf write
 /// sites fetch via `repository.try_write_token().ok_or(WriteRequired)?`.
+/// The helpers that begin a write operation on the working tree
+/// ([`begin_write_operation`](crate::fs::filesystem_provider::begin_write_operation),
+/// [`with_write_operation`](crate::fs::filesystem_provider::with_write_operation))
+/// take the token as an argument, not from the context.
 #[must_use]
 pub enum RepositoryWriteToken {
     Client(Arc<tokio::sync::OwnedMutexGuard<()>>),
@@ -622,15 +627,24 @@ impl RepositoryWriteToken {
     ///
     /// Safe to expose: `share` does not circumvent the mutex (the guard is
     /// still held exactly once, just refcounted) and `acquire` and
-    /// `try_acquire` are the only ways to mint a fresh client token. The
-    /// intended uses are the multi-context setup of `lore clone` and integration tests
-    /// that mint a single token and hand siblings to the setup context(s)
-    /// plus the final test context.
+    /// `try_acquire` are the only ways to mint a fresh client token. A share
+    /// is for a holder that needs a token of its own while another keeps the
+    /// original, such as each context `lore clone` constructs in sequence.
     pub fn share(&self) -> Self {
         match self {
             Self::Client(guard) => Self::Client(guard.clone()),
             Self::Server => Self::Server,
             Self::InMemory => Self::InMemory,
+        }
+    }
+
+    /// Whether `other` has the same authority as this token. For a [`Client`](Self::Client) token,
+    /// they must be shares of the same guard. For other tokens, they must be the same kind.
+    pub fn is_same_authority(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Client(guard), Self::Client(other)) => Arc::ptr_eq(guard, other),
+            (Self::Server, Self::Server) | (Self::InMemory, Self::InMemory) => true,
+            (Self::Client(_) | Self::Server | Self::InMemory, _) => false,
         }
     }
 }
@@ -1518,6 +1532,17 @@ impl RepositoryContext {
     #[must_use]
     pub fn try_write_token(&self) -> Option<&RepositoryWriteToken> {
         self.write_token.as_ref()
+    }
+
+    /// In builds with debug assertions, if this context holds a write token, asserts that `token`
+    /// and the held token represent the same authority
+    /// ([`RepositoryWriteToken::is_same_authority`]).
+    pub(crate) fn debug_assert_write_token(&self, token: &RepositoryWriteToken) {
+        debug_assert!(
+            self.try_write_token()
+                .is_none_or(|held| held.is_same_authority(token)),
+            "the write token passed is not the authority the repository holds"
+        );
     }
 
     pub fn file_system(&self) -> Arc<dyn FilesystemProvider> {
@@ -3623,11 +3648,13 @@ pub fn load_and_connect_with_token(
 /// Opens the instance at `path` for writing where its Lore directory holds no instance file, which
 /// recovers its instance ID from the store, or gives it a new one, as a write command's open does,
 /// so that it can then be opened without its stores. Does nothing where the file is there, and in a
-/// dry run, which writes no file.
+/// dry run, which writes no file. The wait for another call of the process that writes to the
+/// instance ends at a cancel of the call; the open and its flush run as a write command's do.
 ///
 /// # Errors
 ///
-/// [`RepositoryError`] where the instance cannot be opened.
+/// [`RepositoryError`] where the instance cannot be opened, and `Cancelled` where the call is
+/// cancelled while it waits for another call of the process that writes to the instance.
 pub async fn recover_missing_instance_file(path: &Path) -> Result<(), RepositoryError> {
     let instance_file = get_dot_lore_path(path)
         .forward::<RepositoryError>("finding the Lore directory")?
@@ -3643,7 +3670,7 @@ pub async fn recover_missing_instance_file(path: &Path) -> Result<(), Repository
         // Any other failure is the plan's own open to report.
         _ => return Ok(()),
     }
-    let token = RepositoryWriteToken::acquire(path).await;
+    let token = unless_cancelled(RepositoryWriteToken::acquire(path)).await?;
     let repository = Box::pin(load_and_connect_with_token(
         path,
         RepositoryAccess::ReadWrite,
@@ -4835,6 +4862,10 @@ fn branch_switch_create_recurse(
     })
 }
 
+/// Creates `branch` locally at `latest`, as the remote's metadata `remote_metadata` describes it,
+/// its parent first where only the remote holds that too. A cancel stops it before the records of
+/// the branch, which run with no cancel ([`no_cancel`]) to their end, and after those of a parent
+/// it created.
 async fn branch_switch_create(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -4873,6 +4904,8 @@ async fn branch_switch_create(
 
     let user_id = execution_context().user_id().await;
 
+    check_cancelled()?;
+    let _records = no_cancel();
     branch::create(
         repository.clone(),
         token,
@@ -4922,6 +4955,15 @@ pub struct BranchSwitchOptions {
     pub bare: bool,
 }
 
+/// Switches the instance to `branch`, carrying the working tree to the revision
+/// [`branch_switch_target`] chooses unless the switch is bare, and records the branch's latest, the
+/// anchor and the staged anchor, then switches each layer to the branch.
+///
+/// A cancel of the call stops it where the choice of the revision and the sync stop, before it
+/// creates locally a branch only the remote holds, and a bare switch at a check once it has chosen
+/// the revision. Past the sync's check after its realize, or the bare switch's check, the records
+/// run with no cancel ([`no_cancel`]) to their end, each layer's switch included. The records of a
+/// branch the switch creates locally run with no cancel as well.
 pub async fn branch_switch(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -5001,7 +5043,10 @@ pub async fn branch_switch(
         sync::sync(repository.clone(), token, sync_options)
             .await
             .forward::<RepositoryError>("Failed to synchronize state during branch switch")?;
+    } else {
+        check_cancelled()?;
     }
+    let _records = no_cancel();
 
     if !global.dry_run() {
         // A switch republishes the branch's own local tip; the sync above may have
@@ -5096,7 +5141,7 @@ pub async fn branch_switch(
 /// [`branch_switch`] they would take space in its future while the layers switch as well.
 ///
 /// A read of the remote, or a walk of the history between the two latests, that ends `Cancelled`
-/// fails it with `Cancelled`.
+/// fails it with `Cancelled`, as does a cancel before it creates the local branch.
 #[lore_macro::test_pub]
 async fn branch_switch_target(
     repository: &Arc<RepositoryContext>,

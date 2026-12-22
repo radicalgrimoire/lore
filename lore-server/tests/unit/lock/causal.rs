@@ -21,8 +21,11 @@ use lore_revision::lock::causal::metrics::CausalLockInstrumentProvider;
 use lore_revision::lock::causal::metrics::CausalLockMetrics;
 use lore_revision::lock::causal::metrics::Operation;
 use lore_revision::lock::causal::suite::Harness;
+use lore_revision::lock::causal::transaction::Bounds;
+use lore_revision::lock::causal::transaction::GaveUp;
 use lore_revision::lock::causal::transaction::Reserve;
 use lore_revision::lock::causal::transaction::Reserved;
+use lore_revision::lock::causal::transaction::Transaction;
 use lore_revision::lock::causal::transaction::reserve_all;
 use lore_revision::lore::RepositoryId;
 use lore_server::lock::causal::CausalStore;
@@ -119,6 +122,7 @@ async fn the_local_count_is_every_item_in_the_map() {
         branch,
         &"alice".into(),
         repository,
+        scope,
         &Reservation {
             key: locked.key,
             file: locked.file,
@@ -160,6 +164,7 @@ async fn the_local_store_records_each_operation_with_its_outcome() {
             Context::from(uuid::Uuid::new_v4()),
             &"alice".into(),
             repository,
+            scope,
             &reservation(key),
         )
     };
@@ -197,6 +202,21 @@ fn reservation_of(key: Hash) -> Reservation {
     }
 }
 
+/// A transaction `id` of a fresh branch for alice in `scope` of `repository`, with one backoff.
+fn transaction_in(repository: RepositoryId, scope: Context, id: TransactionId) -> Transaction {
+    Transaction::new(
+        id,
+        Context::from(uuid::Uuid::new_v4()),
+        "alice".into(),
+        repository,
+        scope,
+        Bounds {
+            backoff: lore_base::retry::retry(1, 1, 1),
+            ..Bounds::default()
+        },
+    )
+}
+
 /// A key whose reservation the store fails keeps the failure as its outcome, and the transaction
 /// reserves the keys after it without holding the failed one: a key that names a backfill marker
 /// fails in the local store.
@@ -210,30 +230,32 @@ async fn reserve_all_keeps_a_failed_key_as_its_outcome_and_reserves_the_rest() {
         std::array::from_fn(|_| entry_key(repository, scope, Context::from(uuid::Uuid::new_v4())));
     store.mark_backfill_complete(repository).await.unwrap();
 
+    let entries = [
+        reservation_of(first),
+        reservation_of(backfill_key(repository)),
+        reservation_of(last),
+    ];
+    let mut transaction = transaction_in(repository, scope, TransactionId::now());
+    let mut failed = [None; 3];
+
     let reserved = reserve_all(
         &CausalStore::Local(Arc::clone(&harness.store)),
-        TransactionId::now(),
-        Context::from(uuid::Uuid::new_v4()),
-        &"alice".into(),
-        repository,
-        &[
-            reservation_of(first),
-            reservation_of(backfill_key(repository)),
-            reservation_of(last),
-        ],
-        lore_base::retry::retry(1, 1, 1),
+        &mut transaction,
+        &entries,
+        |index, outcome| {
+            failed[index] = Some(matches!(outcome, Err(ReservationFailure::Store(_))));
+            std::future::ready(())
+        },
     )
     .await
     .unwrap();
 
-    let Reserved::Settled { outcomes, held } = reserved else {
-        panic!("the transaction settles: {reserved:?}");
-    };
-    assert!(matches!(
-        &outcomes[..],
-        [Ok(_), Err(ReservationFailure::Store(_)), Ok(_)]
-    ));
-    assert_eq!(held, [first, last]);
+    assert_eq!(reserved, Reserved::Settled);
+    assert_eq!(failed, [Some(false), Some(true), Some(false)]);
+    assert_eq!(
+        transaction.held(&entries).collect::<Vec<_>>(),
+        [(first, false), (last, false)]
+    );
 }
 
 /// A store behind the trait reserves every key through `reserve_all` and cancels them, through
@@ -246,31 +268,26 @@ async fn reserve_all_reserves_and_cancels_through_a_plugin_store() {
     let scope = Context::from(uuid::Uuid::new_v4());
     let keys: [Hash; 2] =
         std::array::from_fn(|_| entry_key(repository, scope, Context::from(uuid::Uuid::new_v4())));
-    let transaction = TransactionId::now();
+    let id = TransactionId::now();
+    let entries = keys.map(reservation_of);
+    let mut transaction = transaction_in(repository, scope, id);
 
-    let reserved = reserve_all(
-        &store,
-        transaction,
-        Context::from(uuid::Uuid::new_v4()),
-        &"alice".into(),
-        repository,
-        &keys.map(reservation_of),
-        lore_base::retry::retry(1, 1, 1),
-    )
+    let reserved = reserve_all(&store, &mut transaction, &entries, |_, _| {
+        std::future::ready(())
+    })
     .await
     .unwrap();
 
-    let Reserved::Settled { held, .. } = reserved else {
-        panic!("the transaction settles: {reserved:?}");
-    };
-    assert_eq!(held, keys);
+    assert_eq!(reserved, Reserved::Settled);
+    let held: Vec<(Hash, bool)> = transaction.held(&entries).collect();
+    assert_eq!(held, keys.map(|key| (key, false)));
     let holders = store.holders(&keys).await.unwrap();
     assert!(
         holders
             .iter()
-            .all(|lock| matches!(lock, Some(lock) if lock.transaction == transaction))
+            .all(|lock| matches!(lock, Some(lock) if lock.transaction == id))
     );
-    store.cancel(transaction, &held).await.unwrap();
+    store.cancel(id, &held).await.unwrap();
     assert!(
         store
             .holders(&keys)
@@ -288,11 +305,8 @@ async fn reserve_all_cancels_nothing_while_it_holds_nothing() {
     let harness = harness_recording_into(CausalLockMetrics::new(&recorder));
     let store = &harness.store;
     let repository = RepositoryId::from(uuid::Uuid::new_v4());
-    let key = entry_key(
-        repository,
-        Context::from(uuid::Uuid::new_v4()),
-        Context::from(uuid::Uuid::new_v4()),
-    );
+    let scope = Context::from(uuid::Uuid::new_v4());
+    let key = entry_key(repository, scope, Context::from(uuid::Uuid::new_v4()));
     let older = TransactionId::now();
     let newer = TransactionId::now();
     let outcome = store.reserve_one(
@@ -300,23 +314,23 @@ async fn reserve_all_cancels_nothing_while_it_holds_nothing() {
         Context::from(uuid::Uuid::new_v4()),
         &"bob".into(),
         repository,
+        scope,
         &reservation_of(key),
     );
     assert!(outcome.is_ok());
 
+    let mut transaction = transaction_in(repository, scope, newer);
+
     let reserved = reserve_all(
         &CausalStore::Local(Arc::clone(&harness.store)),
-        newer,
-        Context::from(uuid::Uuid::new_v4()),
-        &"alice".into(),
-        repository,
+        &mut transaction,
         &[reservation_of(key)],
-        lore_base::retry::retry(1, 1, 1),
+        |_, _| std::future::ready(()),
     )
     .await
     .unwrap();
 
-    assert!(matches!(reserved, Reserved::GaveUp), "{reserved:?}");
+    assert_eq!(reserved, Reserved::GaveUp(GaveUp::Backoff));
     assert_eq!(
         recorder.histogram_count_where("test.store.latency", "operation", "cancel"),
         0
@@ -345,4 +359,257 @@ async fn a_timed_operation_that_fails_records_an_error() {
         recorder.histogram_count_where(latency, "operation", "confirm"),
         1
     );
+}
+
+/// Reserves a lock on a fresh file of `scope` in `repository` for `branch`, and returns its key.
+fn lock_one(
+    store: &LocalCausalLockStore,
+    repository: RepositoryId,
+    scope: Context,
+    branch: Context,
+) -> Hash {
+    let file = Context::from(uuid::Uuid::new_v4());
+    let key = entry_key(repository, scope, file);
+    let outcome = store.reserve_one(
+        TransactionId::now(),
+        branch,
+        &"alice".into(),
+        repository,
+        scope,
+        &Reservation {
+            file,
+            ..reservation_of(key)
+        },
+    );
+    assert!(outcome.is_ok());
+    key
+}
+
+/// A lock that moves to another branch after a branch listing has copied its key out of the index
+/// is left out of that listing, which judges each key by the holder branch its item carries.
+#[tokio::test]
+async fn a_branch_listing_leaves_out_a_lock_moved_after_it_copied_its_keys() {
+    use futures::TryStreamExt;
+    use lore_revision::lock::causal::HeldFilter;
+    use lore_revision::lock::causal::HeldRange;
+    use lore_revision::lock::causal::Move;
+
+    let harness = harness();
+    let store = &harness.store;
+    let repository = RepositoryId::from(uuid::Uuid::new_v4());
+    let scope = Context::from(uuid::Uuid::new_v4());
+    let [a, b] = std::array::from_fn(|_| Context::from(uuid::Uuid::new_v4()));
+    let file = Context::from(uuid::Uuid::new_v4());
+    let key = entry_key(repository, scope, file);
+    let session = TransactionId::now();
+    let reserved = store.reserve_one(
+        session,
+        a,
+        &"alice".into(),
+        repository,
+        scope,
+        &Reservation {
+            file,
+            ..reservation_of(key)
+        },
+    );
+    assert!(reserved.is_ok());
+    assert_eq!(store.confirm(session, &[(key, None)]).await.unwrap(), []);
+    store.after_held_keys(move |store| {
+        let moved = futures::executor::block_on(store.confirm_moves(
+            TransactionId::now(),
+            b,
+            "alice",
+            scope,
+            &[Move {
+                key,
+                file,
+                from: a,
+                from_transaction: session,
+                granted_content: None,
+                node_id: 1,
+                resolved_revision: Hash::from([3; 32]),
+            }],
+        ));
+        assert_eq!(moved.unwrap(), [], "the lock moves");
+    });
+
+    let listed: Vec<_> = store
+        .held(
+            repository,
+            HeldFilter::of(HeldRange::Branch { scope, branch: a }),
+        )
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+
+    assert!(listed.is_empty(), "listed {listed:?}");
+}
+
+/// Seeds a latest entry on `count` fresh files of `scope` in `repository`.
+async fn seed_chains(
+    store: &LocalCausalLockStore,
+    repository: RepositoryId,
+    scope: Context,
+    count: usize,
+) {
+    let seeds: Vec<Seed> = (0..count)
+        .map(|_| {
+            let file = Context::from(uuid::Uuid::new_v4());
+            Seed {
+                key: entry_key(repository, scope, file),
+                file,
+                latest: Latest {
+                    revision: Hash::from([1; 32]),
+                    content: Hash::from([2; 32]),
+                    deleted: None,
+                    off_protocol: None,
+                },
+            }
+        })
+        .collect();
+    store
+        .set_if_absent(repository, scope, &seeds)
+        .await
+        .unwrap();
+}
+
+/// The held listings, a scope's entries and a reap read only the keys they list, however many
+/// other items the store holds: chains of the same scope and of other scopes, and the locks of
+/// other branches, scopes and repositories.
+#[tokio::test]
+async fn listings_and_reaps_read_only_the_keys_they_list() {
+    use futures::TryStreamExt;
+    use lore_revision::lock::causal::HeldFilter;
+    use lore_revision::lock::causal::HeldRange;
+
+    let harness = harness();
+    let store = &harness.store;
+    let repository = RepositoryId::from(uuid::Uuid::new_v4());
+    let elsewhere = RepositoryId::from(uuid::Uuid::new_v4());
+    let [scope, other_scope] = std::array::from_fn(|_| Context::from(uuid::Uuid::new_v4()));
+    let [a, b] = std::array::from_fn(|_| Context::from(uuid::Uuid::new_v4()));
+    seed_chains(store, repository, scope, 4).await;
+    seed_chains(store, repository, other_scope, 1_000).await;
+    seed_chains(store, elsewhere, scope, 1_000).await;
+    for _ in 0..1_000 {
+        lock_one(store, elsewhere, scope, a);
+    }
+    for _ in 0..3 {
+        lock_one(store, repository, scope, a);
+    }
+    for _ in 0..2 {
+        lock_one(store, repository, scope, b);
+        lock_one(store, repository, other_scope, a);
+    }
+    let held = async |range: HeldRange| {
+        let before = store.visits();
+        let listed: Vec<_> = store
+            .held(repository, HeldFilter::of(range))
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        (listed.len(), store.visits() - before)
+    };
+
+    assert_eq!(held(HeldRange::Branch { scope, branch: a }).await, (3, 3));
+    assert_eq!(held(HeldRange::Scope(scope)).await, (5, 5));
+    assert_eq!(held(HeldRange::Repository).await, (7, 7));
+
+    let before = store.visits();
+    let entries: Vec<Hash> = store
+        .scope_entries(repository, scope)
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!((entries.len() as u64, store.visits() - before), (4, 4));
+
+    harness.clock.advance(harness.lease.reservation_ms + 1);
+    let before = store.visits();
+    let reaped = store.reap(&[repository]);
+    assert_eq!(
+        (reaped.released.len() as u64, store.visits() - before),
+        (7, 7)
+    );
+}
+
+/// A write that creates an item lists it in the index under the item's lock, so a clear racing
+/// the seed that creates the item never leaves the index listing a key whose item is gone.
+#[test]
+fn a_clear_racing_the_seed_that_creates_an_item_leaves_no_key_listed() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    use futures::TryStreamExt;
+    use futures::executor::block_on;
+
+    const ROUNDS: usize = 20_000;
+    let harness = harness();
+    let store = &harness.store;
+    let repository = RepositoryId::from(uuid::Uuid::new_v4());
+    let scope = Context::from(uuid::Uuid::new_v4());
+    let seeds: Vec<Seed> = (0..ROUNDS)
+        .map(|_| {
+            let file = Context::from(uuid::Uuid::new_v4());
+            Seed {
+                key: entry_key(repository, scope, file),
+                file,
+                latest: Latest {
+                    revision: Hash::from([1; 32]),
+                    content: Hash::from([2; 32]),
+                    deleted: None,
+                    off_protocol: None,
+                },
+            }
+        })
+        .collect();
+    let seeded = AtomicUsize::new(0);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let before_deadline = |waiting_for: &str, round: usize| {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "round {round} still waits for {waiting_for} at the deadline"
+        );
+    };
+
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            for (round, seed) in seeds.iter().enumerate() {
+                while seeded.load(Ordering::Acquire) < round {
+                    before_deadline("the previous seed", round);
+                    std::hint::spin_loop();
+                }
+                block_on(store.set_if_absent(repository, scope, std::slice::from_ref(seed)))
+                    .unwrap();
+                seeded.store(round + 1, Ordering::Release);
+            }
+        });
+        threads.spawn(|| {
+            for (round, seed) in seeds.iter().enumerate() {
+                while seeded.load(Ordering::Acquire) <= round {
+                    before_deadline("its seed", round);
+                    block_on(store.clear_latest(repository, scope, &[seed.key])).unwrap();
+                }
+            }
+        });
+    });
+    let keys: Vec<Hash> = seeds.iter().map(|seed| seed.key).collect();
+    block_on(store.clear_latest(repository, scope, &keys)).unwrap();
+
+    let listed: Vec<Hash> = block_on(async {
+        store
+            .scope_entries(repository, scope)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap()
+    });
+    assert_eq!(listed, []);
 }

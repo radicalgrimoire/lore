@@ -1676,7 +1676,7 @@ impl LinkReference {
     }
 
     /// Whether both store the same pin, branch and flags, as rows of one parent do.
-    pub(crate) fn stores_same(&self, other: &Self) -> bool {
+    pub fn stores_same(&self, other: &Self) -> bool {
         self.signature == other.signature
             && self.branch == other.branch
             && self.flags == other.flags
@@ -2858,7 +2858,7 @@ impl State {
         block_count: usize,
         write_options: impl Fn(Arc<RepositoryContext>) -> WriteOptions + Copy + Send + Sync + 'static,
     ) -> Result<(), StateError> {
-        lore_debug!("Serializing {} dirty blocks", block_dirty.len());
+        lore_trace!("Serializing {} dirty blocks", block_dirty.len());
         self.thread_unused_blocks(repository, block_dirty, block_count)
             .await?;
         let mut tasks: JoinSet<Result<(Address, usize), StateError>> = JoinSet::new();
@@ -7459,6 +7459,18 @@ impl State {
             Some(read) => read.await?,
             None => Vec::new(),
         };
+        self.link_register_into(loaded, rows)
+    }
+
+    /// [`Self::link_register`] into `listed`, which becomes the runtime copy where none is loaded:
+    /// the caller ensures it then holds the link list the State was serialized with, as
+    /// [`Self::link_list`] answers it. A loaded runtime copy, which carries every edit, is kept and
+    /// `listed` dropped.
+    pub fn link_register_into(
+        &self,
+        listed: Vec<LinkReference>,
+        rows: &[LinkReference],
+    ) -> Result<(), StateError> {
         let mut keys: Vec<(RepositoryId, NodeID, usize)> = rows
             .iter()
             .enumerate()
@@ -7469,7 +7481,7 @@ impl State {
 
         let mut runtime = self.runtime_write();
         let runtime = &mut *runtime;
-        let link_list = runtime.link_list.get_or_insert(loaded);
+        let link_list = runtime.link_list.get_or_insert(listed);
         let mut replacements = Vec::new();
         for (at, link) in link_list.iter().enumerate() {
             if let Ok(found) = keys.binary_search_by(|&(repository, local_node, _)| {
@@ -13400,7 +13412,7 @@ pub async fn collect_fragments(
         vec![]
     };
     let diff_block_address_len = diff_block_address.len();
-    lore_debug!(
+    lore_trace!(
         "Collecting fragments, from blocks {from_len}, to blocks {to_len} -> {diff_block_address_len} diff",
     );
 
@@ -13487,7 +13499,7 @@ pub async fn collect_fragments(
     } else {
         vec![]
     };
-    lore_debug!(
+    lore_trace!(
         "Collecting fragments, from state {from_len}, to state new {to_len} -> {} new",
         new_state_address.len()
     );
@@ -13567,7 +13579,7 @@ pub async fn collect_fragments(
         } else {
             (vec![], JoinSet::new(), None)
         };
-    lore_debug!(
+    lore_trace!(
         "Collecting fragments, from file metadata {from_file_metadata_block_len} blocks, to file metadata new {to_file_metadata_block_len} blocks -> {} new blocks",
         new_file_metadata_block_address.len()
     );
@@ -13616,7 +13628,7 @@ pub async fn collect_fragments(
             vec![]
         }
     };
-    lore_debug!(
+    lore_trace!(
         "Collected node block from {} diff -> {} new",
         diff_block_address_len,
         new_block_address.len(),
@@ -13632,13 +13644,13 @@ pub async fn collect_fragments(
             vec![]
         }
     };
-    lore_debug!(
+    lore_trace!(
         "Collected name block from {} diff -> {} new",
         diff_block_address_len,
         new_name_address.len(),
     );
 
-    lore_debug!(
+    lore_trace!(
         "Collected file metadata blobs from {} blocks -> {} new",
         to_file_metadata_block_len,
         new_file_metadata_blob_address.len(),
@@ -13658,7 +13670,7 @@ pub async fn collect_fragments(
     fragments.append(&mut new_file_metadata_block_address);
     fragments.append(&mut new_file_metadata_blob_address);
 
-    lore_debug!("Collected {} new addresses from state", fragments.len());
+    lore_trace!("Collected {} new addresses from state", fragments.len());
 
     // Add branch metadata
     let branch_metadata_fragments = tracker
@@ -13707,7 +13719,7 @@ pub async fn collect_fragments(
             vec![]
         }
     };
-    lore_debug!(
+    lore_trace!(
         "Collected {} new addresses from files",
         new_file_address.len()
     );
@@ -13725,7 +13737,7 @@ pub async fn collect_fragments(
             vec![]
         }
     };
-    lore_debug!(
+    lore_trace!(
         "Collected {} new addresses from revision metadata",
         new_revision_metadata_address.len()
     );
@@ -14469,8 +14481,8 @@ impl ListsSeen {
     }
 
     /// The deepest depth a reference reached the list at `address` at, where one has.
-    #[lore_macro::test_pub]
-    fn depth_of(&self, address: Address) -> Option<u8> {
+    #[cfg(feature = "test-util")]
+    pub fn depth_of(&self, address: Address) -> Option<u8> {
         self.0.lock().get(&address).map(|seen| seen.depth)
     }
 }

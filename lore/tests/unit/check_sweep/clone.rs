@@ -38,18 +38,16 @@ use lore_base::types::BranchId;
 use lore_base::types::Hash;
 use lore_error_set::FfiError;
 use lore_revision::event::LoreEvent;
-use lore_revision::instance::InstanceId;
-use lore_revision::instance::instance_key;
 use lore_revision::interface::LoreFileAction;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::interface::LoreNodeType;
 use lore_revision::repository;
 use lore_revision::repository::LoreSharedStoreMode;
 use lore_revision::repository::RepositoryAccess;
-use lore_revision::repository::SALT_LORE;
 use lore_revision::runtime::Cancellation;
 use lore_revision::util::path::RelativePath;
 
+use super::LostRegistrations;
 use super::Recorded;
 use super::add_and_commit_link;
 use super::assert_completed_once;
@@ -187,7 +185,7 @@ async fn served_source(root: &Path) -> ServedRemote {
 
 /// Arguments of a call that clones `url`, over the shared store at `shared_store` where given, and
 /// with a store of the instance's own otherwise.
-fn clone_args(url: &str, shared_store: Option<&Path>) -> LoreRepositoryCloneArgs {
+pub(super) fn clone_args(url: &str, shared_store: Option<&Path>) -> LoreRepositoryCloneArgs {
     LoreRepositoryCloneArgs {
         repository_url: url.into(),
         use_shared_store: match shared_store {
@@ -203,7 +201,7 @@ fn clone_args(url: &str, shared_store: Option<&Path>) -> LoreRepositoryCloneArgs
 
 /// Clones with `args` into `target`, forcing where `force`, carrying `token`, and answers the
 /// status with the events the call delivered.
-async fn clone_with(
+pub(super) async fn clone_with(
     target: &Path,
     token: u32,
     force: bool,
@@ -372,87 +370,9 @@ struct CloneSweep<'a> {
     expected: Tree,
     /// Each file the call checks or waits in, with how many times it does so there run to its end.
     checks: &'static [(&'static str, usize)],
-    /// Registrations of instances whose data the shared store lacks, stored before each run.
-    lost: Option<&'a LostRegistrations>,
-}
-
-/// Registrations of instances whose data a shared store lacks, which a call that clones over that
-/// store removes: each instance's key, with the value it holds until removed.
-struct LostRegistrations {
-    /// An instance over the store, through which the registrations are stored and read.
-    instance: PathBuf,
-    keys: Vec<(Hash, Hash)>,
-}
-
-impl LostRegistrations {
-    /// `count` registrations, stored through the instance at `instance`.
-    async fn new(instance: &Path, count: usize) -> Self {
-        let keys = (0..count)
-            .map(|index| {
-                let (key, _) = instance_key(SALT_LORE, InstanceId::generate());
-                (key, Hash::hash_buffer(format!("lost {index}").as_bytes()))
-            })
-            .collect();
-        let lost = Self {
-            instance: instance.to_path_buf(),
-            keys,
-        };
-        lost.store().await;
-        lost
-    }
-
-    /// Stores each registration with its value.
-    async fn store(&self) {
-        let execution = lore::call::setup_execution(globals_at(&self.instance), None);
-        LORE_CONTEXT
-            .scope(execution, async {
-                let instance =
-                    repository::load_and_connect(&self.instance, RepositoryAccess::ReadWrite)
-                        .await
-                        .expect("open the instance over the store");
-                for &(key, value) in &self.keys {
-                    instance
-                        .mutable_store
-                        .clone()
-                        .store(instance.id, key, value, lore_base::types::KeyType::Instance)
-                        .await
-                        .expect("store a registration");
-                }
-                instance
-                    .flush(lore_storage::FlushOptions::default())
-                    .await
-                    .expect("flush the registrations");
-            })
-            .await;
-    }
-
-    /// How many of the registrations are removed. Each is removed or holds its value.
-    async fn removed(&self) -> usize {
-        let execution = lore::call::setup_execution(globals_at(&self.instance), None);
-        LORE_CONTEXT
-            .scope(execution, async {
-                let instance =
-                    repository::load_and_connect(&self.instance, RepositoryAccess::ReadOnly)
-                        .await
-                        .expect("open the instance over the store");
-                let mut removed = 0;
-                for &(key, value) in &self.keys {
-                    let held = instance
-                        .mutable_store
-                        .clone()
-                        .load(instance.id, key, lore_base::types::KeyType::Instance)
-                        .await
-                        .unwrap_or_default();
-                    assert!(
-                        held == value || held.is_zero(),
-                        "a registration is removed or holds its value"
-                    );
-                    removed += usize::from(held.is_zero());
-                }
-                removed
-            })
-            .await
-    }
+    /// Registrations of instances whose data the shared store lacks, stored before each run through
+    /// the instance at the path beside them.
+    lost: Option<(&'a Path, &'a LostRegistrations)>,
 }
 
 /// The registrations of instances a clone call reports removing.
@@ -643,8 +563,8 @@ async fn count_clone(
     settled(root).await;
     let within = lore::cancel::find(token).expect("the token exists");
     let (target, before) = prepare_target(root, swept, 0);
-    if let Some(lost) = swept.lost {
-        lost.store().await;
+    if let Some((instance, lost)) = swept.lost {
+        lost.store(instance).await;
     }
     let counting = start_sweep(&within, 0);
     let (status, events) = clone_with(&target, token, swept.over.is_some(), &swept.args).await;
@@ -653,9 +573,9 @@ async fn count_clone(
     assert_eq!(status, 0, "the counted clone call succeeds");
     let left = assert_clone_left(&target, swept, records, &before, false).await;
     assert!(left.is_some(), "the counted clone call leaves an instance");
-    if let Some(lost) = swept.lost {
+    if let Some((instance, lost)) = swept.lost {
         assert_eq!(
-            lost.removed().await,
+            lost.removed(instance).await,
             lost.keys.len(),
             "every lost registration"
         );
@@ -688,8 +608,8 @@ async fn stop_clone(
     let records = swept.remote.served.records().await;
     let within = lore::cancel::find(token).expect("the token exists");
     let (target, before) = prepare_target(root, swept, run);
-    if let Some(lost) = swept.lost {
-        lost.store().await;
+    if let Some((instance, lost)) = swept.lost {
+        lost.store(instance).await;
     }
     let sweep = start(&within);
     let (status, events) = clone_with(&target, token, swept.over.is_some(), &swept.args).await;
@@ -701,9 +621,9 @@ async fn stop_clone(
     } else {
         assert_eq!(status, 0, "a clone call not stopped reports its own status");
     }
-    if let Some(lost) = swept.lost {
+    if let Some((instance, lost)) = swept.lost {
         assert_eq!(
-            lost.removed().await,
+            lost.removed(instance).await,
             removals_reported(&events),
             "each removal the clone call made is reported, stopped at {stop:?}"
         );
@@ -815,7 +735,8 @@ async fn the_sweep_stops_a_clone_over_a_shared_store_at_each_of_its_checks() {
     let first = root.path().join("first");
     let (status, _events) = clone_with(&first, 0, false, &args).await;
     assert_eq!(status, 0, "the clone call that makes the shared store");
-    let lost = LostRegistrations::new(&first, LOST).await;
+    let lost = LostRegistrations::generate(LOST);
+    lost.store(&first).await;
     sweep_clone(
         root.path(),
         CloneSweep {
@@ -826,7 +747,7 @@ async fn the_sweep_stops_a_clone_over_a_shared_store_at_each_of_its_checks() {
             over: None,
             expected: source_files(),
             checks: CLONE_OVER_A_SHARED_STORE_CHECKS,
-            lost: Some(&lost),
+            lost: Some((&first, &lost)),
         },
     )
     .await;
@@ -887,10 +808,12 @@ async fn the_sweep_stops_a_clone_forced_over_an_instance_at_each_of_its_checks()
 
 /// Where a call that clones [`ROOT_FILE`] and the files it depends on checks: before it resolves
 /// the repository, loads its metadata, creates the instance, resolves the revision, loads the
-/// revision's state, opens a session with the remote and once its files are written; before the
-/// root file and each of its two dependencies it walks, and before each dependency it follows;
-/// before each of the three files it writes; and between the fragments of the large file.
+/// revision's state, opens a session with the remote and once its files are written; before it
+/// reads the root file; before the root file and each of its two dependencies it walks, and before
+/// each dependency it follows; before each of the three files it writes; and between the fragments
+/// of the large file.
 const DEPENDENCY_CLONE_CHECKS: &[(&str, usize)] = &[
+    ("lore-revision/src/dependency/resolve.rs", 1),
     ("lore-revision/src/repository/clone.rs", 15),
     ("lore-storage/src/defragment.rs", 18),
 ];
@@ -923,8 +846,8 @@ async fn the_sweep_stops_a_clone_of_a_file_and_its_dependencies_at_each_of_its_c
     .await;
 }
 
-/// The path at which the source of [`served_source_with_link`] mounts the linked repository.
-const LINK: &str = "lib";
+/// The path at which a source instance mounts the linked repository.
+pub(super) const LINK: &str = "lib";
 
 /// Bytes of the file of the linked repository stored as several fragments.
 const LINKED_LARGE_FILE_BYTES: usize = 320 * 1024;
@@ -950,7 +873,7 @@ fn linked_files() -> Tree {
 
 /// An instance at `root` of a repository named `name`, created offline, whose first revision holds
 /// [`linked_files`], and whose second, its latest, changes one of them.
-async fn linked_instance(root: &Path, name: &str) {
+pub(super) async fn linked_instance(root: &Path, name: &str) {
     let created = lore::repository::create(globals_at(root), create_args(name), None).await;
     assert_eq!(created, 0, "create the linked repository");
     write_tree(root, &linked_files());
@@ -975,20 +898,50 @@ fn files_with_link() -> Tree {
     files
 }
 
+/// A remote serving a source instance and a linked instance, and the paths of the two instances.
+pub(super) struct SourceAndLinked {
+    pub(super) remote: ServedRemote,
+    pub(super) source: PathBuf,
+    pub(super) linked: PathBuf,
+}
+
+impl SourceAndLinked {
+    /// The repositories the remote serves, as [`serve`] takes them.
+    pub(super) fn served(&self) -> [(&Path, &str); 2] {
+        source_and_linked(&self.source, &self.linked)
+    }
+}
+
+/// The repositories of the source instance at `source` and the linked instance at `linked`, each
+/// with the name a remote serves it under.
+fn source_and_linked<'a>(source: &'a Path, linked: &'a Path) -> [(&'a Path, &'a str); 2] {
+    [(source, "source"), (linked, "linked")]
+}
+
 /// A remote serving a source instance ([`source_instance`]) and a linked instance
-/// ([`linked_instance`]) made under `root`, whose source's latest revision mounts the first
-/// revision of the linked repository at [`LINK`]. The source adds the link through the remote,
-/// pinned at that revision's number, which the remote's listing of the linked repository's
-/// revisions resolves, and commits it.
-async fn served_source_with_link(root: &Path) -> ServedRemote {
+/// ([`linked_instance`]) made under `root`, named as the remote of the source.
+pub(super) async fn served_source_and_linked(root: &Path) -> SourceAndLinked {
     let source = root.join("source");
     let linked = root.join("linked");
     source_instance(&source, "source").await;
     linked_instance(&linked, "linked").await;
-    let remote = serve(&[(&source, "source"), (&linked, "linked")]).await;
+    let remote = serve(&source_and_linked(&source, &linked)).await;
     super::name_the_remote_at(&source, &remote.server);
-    add_and_commit_link(&source, LINK, true).await;
-    remote
+    SourceAndLinked {
+        remote,
+        source,
+        linked,
+    }
+}
+
+/// A remote serving the source and the linked instance of [`served_source_and_linked`] made under
+/// `root`, whose source's latest revision mounts the first revision of the linked repository at
+/// [`LINK`]. The source adds the link through the remote, pinned at that revision's number, which
+/// the remote's listing of the linked repository's revisions resolves, and commits it.
+pub(super) async fn served_source_with_link(root: &Path) -> ServedRemote {
+    let served = served_source_and_linked(root).await;
+    add_and_commit_link(&served.source, LINK, true).await;
+    served.remote
 }
 
 /// Where the call that clones [`files_with_link`] into a new path checks: as [`CLONE_CHECKS`] says,

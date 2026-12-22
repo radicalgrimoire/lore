@@ -14,7 +14,10 @@ mod commands;
 #[cfg(feature = "test-util")]
 pub mod commands;
 mod config;
+#[cfg(not(feature = "test-util"))]
 mod logging;
+#[cfg(feature = "test-util")]
+pub mod logging;
 mod pager;
 mod print_macros;
 mod progress_bar;
@@ -30,3 +33,6 @@ mod util;
 pub mod util;
 
 pub use client_main::client_main;
+// Names the workspace-hack crate, which sets the features of the workspace's dependencies
+// (scripts/workspace-hack/generate.py), so that cargo counts the dependency as used.
+use lore_workspace_hack as _;

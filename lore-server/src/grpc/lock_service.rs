@@ -50,6 +50,7 @@ use crate::grpc::forwarded_requests::ForwardedRequests;
 use crate::grpc::hook_user_agent;
 use crate::grpc::no_repository_access_status;
 use crate::grpc::require_action;
+use crate::grpc::warn_error_to_status;
 use crate::hooks::HookContext;
 use crate::hooks::HookDispatcher;
 use crate::hooks::HookPoint;
@@ -467,9 +468,13 @@ async fn lock_as_user(
 /// The status a failed lock store call answers.
 pub(crate) fn handle_lock_error(error: LockError) -> Status {
     match error {
+        LockError::Cancelled(_) => Status::cancelled(error.to_string()),
         LockError::LockNotFound(_) => Status::not_found(error.to_string()),
         LockError::LockNotOwned(_) => Status::failed_precondition(error.to_string()),
         LockError::SlowDown(_) => Status::resource_exhausted(error.to_string()),
+        LockError::Unavailable(_) => {
+            warn_error_to_status(&error, |error| Status::unavailable(error.to_string()))
+        }
         LockError::InvalidArguments(_) => Status::invalid_argument(error.to_string()),
         LockError::Internal(_) => {
             warn!(error = ?error, "LockData operation failed");
