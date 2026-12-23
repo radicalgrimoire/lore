@@ -791,11 +791,10 @@ async fn commit_staged_with_layers(
     // This is placed before expensive commit work (fragmenting, rehashing) so
     // the user gets a fast failure. The mutable store filesystem lock ensures
     // atomicity regardless of check placement.
-    let branch_latest =
-        observed_latest(branch::load_latest_local(repository.clone(), current_branch).await)?;
-    if !globals.force() && !branch_latest.is_zero() && branch_latest != current_revision {
-        return Err(BranchAdvanced::SYNC.into());
-    }
+    let branch_latest = latest_unless_advanced(
+        branch::load_latest_local(repository.clone(), current_branch).await,
+        current_revision,
+    )?;
 
     check_cancelled()?;
     let state_staged =
@@ -898,7 +897,7 @@ async fn commit_staged_with_layers(
             signature = committed;
 
             tail = Some(no_cancel());
-            if let Err(err) = finalize_commit(
+            if let Err(failure) = finalize_commit(
                 repository.clone(),
                 &state_current,
                 &state_staged,
@@ -910,10 +909,10 @@ async fn commit_staged_with_layers(
             )
             .await
             {
-                link_commits
-                    .roll_back_unpublished((&repository, current_branch, signature))
-                    .await;
-                return Err(err);
+                if let FinalizeFailure::LatestUnchanged(_) = failure {
+                    link_commits.roll_back().await;
+                }
+                return Err(failure.into_error());
             }
 
             modified_times.store(repository.clone()).await;
@@ -1209,12 +1208,10 @@ async fn commit_layer_only(
         "reading the branch the layer's revision records",
     )?
     .unwrap_or_default();
-    let layer_branch_latest = observed_latest(
+    latest_unless_advanced(
         branch::load_latest_local(layer_state.repository.clone(), layer_branch).await,
+        layer.current,
     )?;
-    if !globals.force() && !layer_branch_latest.is_zero() && layer_branch_latest != layer.current {
-        return Err(BranchAdvanced::SYNC.into());
-    }
 
     // Build metadata using the resolved (per-layer or fallback) message and
     // forward any custom metadata key/value/format args from the caller —
@@ -1731,7 +1728,9 @@ async fn commit_link_only_moving(
 }
 
 /// [`finalize_commit`] of `signature`, a linked repository's revision a link's commit commits on
-/// `branch` over `previous`, recorded in `link_commits`.
+/// `branch` over `previous`. Records the move in `link_commits` once `signature` is the branch
+/// latest, also where the finalize then fails. A failed read of the branch's latest status fails
+/// the commit before the branch moves.
 async fn commit_link_finalize(
     link_commits: &LinkCommits,
     (repository, branch): (&Arc<RepositoryContext>, BranchId),
@@ -1741,7 +1740,7 @@ async fn commit_link_finalize(
 ) -> Result<(), CommitError> {
     let divergent = branch::load_latest_divergent(repository.clone(), branch)
         .await
-        .unwrap_or_default();
+        .forward::<CommitError>("reading the latest status of the link's branch")?;
     let finalized = finalize_commit(
         repository.clone(),
         state_current,
@@ -1753,10 +1752,8 @@ async fn commit_link_finalize(
         None,
     )
     .await;
-    // The branch latest is stored first, so a finalize failing after it has moved the branch.
     if !execution_context().globals().dry_run()
-        && (finalized.is_ok()
-            || branch::load_latest(repository.clone(), branch).await.ok() == Some(signature))
+        && !matches!(finalized, Err(FinalizeFailure::LatestUnchanged(_)))
     {
         link_commits.record(MovedLinkBranch {
             repository: repository.clone(),
@@ -1766,7 +1763,7 @@ async fn commit_link_finalize(
             divergent,
         });
     }
-    finalized
+    finalized.map_err(FinalizeFailure::into_error)
 }
 
 /// Pins every mount of `linked` in `state` at `signature`, which a commit of `linked` alone made on
@@ -1917,21 +1914,25 @@ async fn build_commit_metadata(
 /// second parent is the current revision is such a merge; its merge flag is cleared by then.
 ///
 /// `branch_previous` is what the pointer write compares against, so it must be
-/// the tip observed for `branch`, not the revision the caller built on: a prior
+/// the latest observed for `branch`, not the revision the caller built on: a prior
 /// link commit can advance the branch without committing the parent, which
 /// leaves that pin stale.
 ///
 /// `reconciling` is the operation the commit read its files through, with the times it collected,
 /// `None` for a link's own commit, which makes no revision of the instance current. Outside a dry
 /// run, where its provider holds its state, it owes the provider's settle from before the revision
-/// may become current ([`store_branch_latest_and_make_current`]), and, once the revision is current
-/// and the times are stored in the instance's records, is handed `state_staged` as stored
-/// ([`hand_over_committed`]), before it is reused as the staged anchor.
+/// may become current ([`InstanceOperationImpl::owe_settle`]), released where the branch latest is
+/// not stored, and, once the revision is current and the times are stored in the instance's
+/// records, is handed `state_staged` as stored ([`hand_over_committed`]), before it is reused as
+/// the staged anchor.
 ///
-/// The instance's own commit publishes its branch latest under a commit intent, cleared once the
-/// anchors are on disk ([`clear_commit_intent`]). A link's commit writes its branch latest and
-/// current anchor with no intent: the commit that follows reads a link's revision from its branch
-/// latest or its pin, not from its anchor.
+/// The instance's own commit publishes its branch latest under a commit intent and makes the
+/// revision current in the order [`store_branch_latest_and_make_current`] states, and clears the
+/// intent once the anchors are on disk ([`clear_commit_intent`]). A link's commit writes its branch
+/// latest and current anchor with no intent: the commit that follows reads a link's revision from
+/// its branch latest or its pin, not from its anchor.
+///
+/// A failure says whether the branch latest was stored before it ([`FinalizeFailure`]).
 #[allow(clippy::too_many_arguments)]
 async fn finalize_commit(
     repository: Arc<RepositoryContext>,
@@ -1942,21 +1943,16 @@ async fn finalize_commit(
     branch: BranchId,
     token: &RepositoryWriteToken,
     reconciling: Option<(&InstanceOperationImpl, &RecordedModifiedTimes)>,
-) -> Result<(), CommitError> {
-    let dry_run = execution_context().globals().dry_run();
-
-    if !dry_run {
-        if let Some((operation, _)) = reconciling {
-            store_branch_latest_and_make_current(
-                repository.clone(),
-                branch_previous,
-                signature,
-                branch,
-                Some(operation),
-            )
-            .await?;
-        } else {
-            branch::store_latest(
+) -> Result<(), FinalizeFailure> {
+    if !execution_context().globals().dry_run() {
+        match reconciling {
+            Some((operation, _)) => {
+                operation.owe_settle().await;
+                publish_branch_latest(&repository, branch_previous, signature, branch)
+                    .await
+                    .inspect_err(|_| operation.release_settle_owed())
+            }
+            None => branch::store_latest(
                 repository.clone(),
                 branch,
                 branch_previous,
@@ -1964,55 +1960,19 @@ async fn finalize_commit(
                 BranchLatestStatus::Divergent,
             )
             .await
-            .forward::<CommitError>("Failed to store current branch latest")?;
-            crate::instance::store_current_anchor(&repository, signature)
-                .await
-                .forward::<CommitError>("Failed to serialize current revision anchor")?;
+            .forward::<CommitError>("Failed to store current branch latest"),
         }
-        if let Some((operation, modified_times)) = reconciling
-            && operation.holds_state()
-        {
-            modified_times.store(repository.clone()).await;
-            if let Err(error) = hand_over_committed(&repository, operation, state_staged).await {
-                lore_warn!(
-                    "The filesystem provider did not take revision {signature} as committed: {error}"
-                );
-            }
-        }
-
-        if state_staged.parent_other() == state_current.revision()
-            && !state_current.revision().is_zero()
-        {
-            branch::store_last_sync(repository.clone(), branch, state_staged.parent_self()).await;
-        }
-
-        // Check if any dirty-only nodes remain in the staged state.
-        // If so, preserve them in a new staged anchor re-parented to the new revision.
-        let has_dirty = state_staged
-            .node_has_dirty_children(repository.clone(), crate::node::ROOT_NODE)
-            .await
-            .forward::<CommitError>("Failed deserializing state node block")?;
-
-        if has_dirty {
-            lore_debug!("Dirty nodes remain after commit, preserving in new staged anchor");
-            state_staged.reparent_onto(signature);
-            state_staged.mark_dirty();
-
-            let staged_signature =
-                state_staged
-                    .serialize(repository.clone(), token)
-                    .await
-                    .forward::<CommitError>("Failed to serialize staged revision state")?;
-            crate::instance::store_staged_anchor(&repository, staged_signature)
-                .await
-                .forward::<CommitError>("Failed to serialize staged anchor")?;
-        } else {
-            let _ = crate::instance::delete_staged_anchor(&repository).await;
-        }
-
-        if reconciling.is_some() {
-            clear_commit_intent(&repository).await?;
-        }
+        .map_err(FinalizeFailure::LatestUnchanged)?;
+        record_commit_after_latest(
+            &repository,
+            (state_current, state_staged),
+            signature,
+            branch,
+            token,
+            reconciling,
+        )
+        .await
+        .map_err(FinalizeFailure::LatestStored)?;
     }
 
     event::LoreEvent::RevisionCommitRevision(LoreRevisionCommitRevisionEventData {
@@ -2025,6 +1985,88 @@ async fn finalize_commit(
     })
     .send();
 
+    Ok(())
+}
+
+/// A failure of [`finalize_commit`], by whether it came before or after the commit's revision was
+/// stored as the branch latest.
+enum FinalizeFailure {
+    /// The branch latest is as it was: [`branch::store_latest`] reports no failure after its
+    /// compare-and-swap of the latest, which the instance's local mutable store fails only before
+    /// it swaps.
+    LatestUnchanged(CommitError),
+    /// The branch latest holds the commit's revision.
+    LatestStored(CommitError),
+}
+
+impl FinalizeFailure {
+    /// The error [`finalize_commit`] failed with.
+    fn into_error(self) -> CommitError {
+        match self {
+            Self::LatestUnchanged(error) | Self::LatestStored(error) => error,
+        }
+    }
+}
+
+/// What [`finalize_commit`] records once the latest of `branch` holds `signature`: the current
+/// anchor, the modified-time records and the hand-over where the provider holds its state, the sync
+/// point, the staged anchor or its deletion, and, for the instance's own commit, the cleared commit
+/// intent.
+async fn record_commit_after_latest(
+    repository: &Arc<RepositoryContext>,
+    (state_current, state_staged): (&Arc<State>, &Arc<State>),
+    signature: Hash,
+    branch: BranchId,
+    token: &RepositoryWriteToken,
+    reconciling: Option<(&InstanceOperationImpl, &RecordedModifiedTimes)>,
+) -> Result<(), CommitError> {
+    if let Some((operation, modified_times)) = reconciling {
+        make_published_current(repository, signature).await?;
+        if operation.holds_state() {
+            modified_times.store(repository.clone()).await;
+            if let Err(error) = hand_over_committed(repository, operation, state_staged).await {
+                lore_warn!(
+                    "The filesystem provider did not take revision {signature} as committed: {error}"
+                );
+            }
+        }
+    } else {
+        crate::instance::store_current_anchor(repository, signature)
+            .await
+            .forward::<CommitError>("Failed to serialize current revision anchor")?;
+    }
+
+    if state_staged.parent_other() == state_current.revision()
+        && !state_current.revision().is_zero()
+    {
+        branch::store_last_sync(repository.clone(), branch, state_staged.parent_self()).await;
+    }
+
+    let has_dirty = state_staged
+        .node_has_dirty_children(repository.clone(), crate::node::ROOT_NODE)
+        .await
+        .forward::<CommitError>("Failed deserializing state node block")?;
+
+    if has_dirty {
+        lore_debug!("Dirty nodes remain after commit, preserving in new staged anchor");
+        state_staged.reparent_onto(signature);
+        state_staged.mark_dirty();
+
+        let staged_signature =
+            state_staged
+                .serialize(repository.clone(), token)
+                .await
+                .forward::<CommitError>("Failed to serialize staged revision state")?;
+        crate::instance::store_staged_anchor(repository, staged_signature)
+            .await
+            .forward::<CommitError>("Failed to serialize staged anchor")?;
+    } else {
+        let _ = crate::instance::delete_staged_anchor(repository).await;
+    }
+
+    if reconciling.is_some() {
+        clear_commit_intent(repository).await?;
+    }
     Ok(())
 }
 
@@ -2317,9 +2359,25 @@ pub(crate) fn observed_latest(
     }
 }
 
-/// Publish `signature` as `branch`'s tip and anchor it as the current revision.
+/// The latest of a branch a commit replaces, from `read`, as [`observed_latest`] answers it. Fails
+/// with `BranchAdvanced` where that latest is a revision other than `current`, the revision the
+/// caller builds on, unless the command is forced.
 ///
-/// `previous` is the tip the caller observed when it decided to commit; the
+/// Takes the read rather than making it, so each caller awaits the read in its own future.
+pub(crate) fn latest_unless_advanced(
+    read: Result<Hash, branch::BranchError>,
+    current: Hash,
+) -> Result<Hash, CommitError> {
+    let latest = observed_latest(read)?;
+    if !execution_context().globals().force() && !latest.is_zero() && latest != current {
+        return Err(BranchAdvanced::SYNC.into());
+    }
+    Ok(latest)
+}
+
+/// Publish `signature` as `branch`'s latest and anchor it as the current revision.
+///
+/// `previous` is the latest the caller observed when it decided to commit; the
 /// pointer write compares against it, so a branch that advanced in the meantime
 /// fails with `BranchAdvanced` instead of orphaning the other committer's
 /// revision.
@@ -2330,34 +2388,14 @@ pub(crate) fn observed_latest(
 /// wherever the branch latest names `signature`, which is what the next commit needs to finish the
 /// work ([`complete_interrupted_commit`]). The caller clears the intent once the anchors it writes
 /// are on disk ([`clear_commit_intent`]).
-///
-/// `reconciling`, where given, is the operation the commit read its files through. It owes the
-/// provider's settle from before the revision may become current
-/// ([`InstanceOperationImpl::owe_settle`]), released where the branch latest was not stored.
 pub(crate) async fn store_branch_latest_and_make_current(
     repository: Arc<RepositoryContext>,
     previous: Hash,
     signature: Hash,
     branch: BranchId,
-    reconciling: Option<&InstanceOperationImpl>,
 ) -> Result<(), CommitError> {
-    if let Some(operation) = reconciling {
-        operation.owe_settle().await;
-    }
-    if let Err(error) = publish_branch_latest(&repository, previous, signature, branch).await {
-        if let Some(operation) = reconciling {
-            operation.release_settle_owed();
-        }
-        return Err(error);
-    }
-    repository
-        .flush(execution_context().globals().flush_options())
-        .await
-        .forward_any::<CommitError>("flushing the branch latest")?;
-
-    crate::instance::store_committed_current_anchor(&repository, signature)
-        .await
-        .forward::<CommitError>("Failed to serialize current revision anchor")
+    publish_branch_latest(&repository, previous, signature, branch).await?;
+    make_published_current(&repository, signature).await
 }
 
 /// Stores the commit intent naming `signature` and flushes it, then stores `signature` as
@@ -2385,6 +2423,21 @@ async fn publish_branch_latest(
     )
     .await
     .forward::<CommitError>("Failed to store current branch latest")
+}
+
+/// Flushes the branch latest [`publish_branch_latest`] stored, then stores `signature` as the
+/// current anchor.
+async fn make_published_current(
+    repository: &Arc<RepositoryContext>,
+    signature: Hash,
+) -> Result<(), CommitError> {
+    repository
+        .flush(execution_context().globals().flush_options())
+        .await
+        .forward_any::<CommitError>("flushing the branch latest")?;
+    crate::instance::store_committed_current_anchor(repository, signature)
+        .await
+        .forward::<CommitError>("Failed to serialize current revision anchor")
 }
 
 /// Clears the commit intent ([`crate::instance::store_commit_intent`]) once the anchors a commit
@@ -3803,21 +3856,6 @@ impl LinkCommits {
     #[lore_macro::test_pub]
     pub(crate) fn record_made(&self, linked: Arc<RepositoryContext>, branch: BranchId, pin: Hash) {
         self.made.lock().push((linked, branch, pin));
-    }
-
-    /// [`Self::roll_back`], unless the failed commit published `published`, its revision, as the
-    /// latest of `branch` of `repository`.
-    #[lore_macro::test_pub]
-    async fn roll_back_unpublished(
-        &self,
-        (repository, branch, published): (&Arc<RepositoryContext>, BranchId, Hash),
-    ) {
-        if branch::load_latest(repository.clone(), branch)
-            .await
-            .is_ok_and(|latest| latest != published)
-        {
-            self.roll_back().await;
-        }
     }
 
     /// Moves each linked branch the commit moved back to the latest it replaced, newest first,
@@ -7593,7 +7631,7 @@ async fn commit_link(
     };
     let link_divergent = branch::load_latest_divergent(repository.clone(), branch)
         .await
-        .unwrap_or_default();
+        .forward::<CommitError>("reading the latest status of the link's branch")?;
 
     let work_tracker = link_tracker.clone();
     let work_result: Result<Option<Hash>, CommitError> = {

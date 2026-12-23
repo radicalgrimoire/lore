@@ -34,6 +34,8 @@ use crate::lore_warn;
 use crate::node::Node;
 use crate::repository::LocalReads;
 use crate::repository::RepositoryContext;
+#[cfg(target_family = "windows")]
+use crate::repository::WrittenTime;
 use crate::store::ImmutableStore;
 use crate::store::StoreError;
 use crate::store::StoreMatch;
@@ -185,6 +187,8 @@ pub fn read_options_from_repository(repository: &RepositoryContext) -> ReadOptio
         strict_local: local_reads == LocalReads::Strict,
         direct_write: repository.direct_file_write(),
         write_in_place: repository.write_in_place(),
+        #[cfg(target_family = "windows")]
+        stamp_written_time: repository.written_time() == WrittenTime::SettledAtClose,
         sync_data,
         trust_remote: repository.remote_trust.unwrap_or(globals_trust_remote),
         ..Default::default()
@@ -490,7 +494,7 @@ pub fn read_into_file(
     path: &Path,
     range: Option<Range<usize>>,
     options: ReadOptions,
-) -> impl Future<Output = Result<(Fragment, Option<std::fs::Metadata>), ImmutableError>> {
+) -> impl Future<Output = Result<(Fragment, Option<lore_io::Stat>), ImmutableError>> {
     let store = repository.immutable_store();
     let partition = repository.id;
     let temp_ext = crate::repository::TEMP_FILE_EXTENSION;

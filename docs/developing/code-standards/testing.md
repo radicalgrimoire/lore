@@ -52,7 +52,7 @@ Build and run tests on the `release` profile, one test or a full suite alike. It
 
 ```bash
 # One unit test, in whichever test binary of its package holds it
-cargo unit -p lore-telemetry observe::result::can_observe_success_no_callback -- --exact
+cargo unit -p lore-telemetry -- observe::result::can_observe_success_no_callback --exact
 
 # One unit test, or the tests a name matches, by its test binary
 cargo test --release -p lore-telemetry --test unit observe::result::can_observe_success_no_callback
@@ -71,6 +71,8 @@ python3 scripts/build-both.py --unit --smoke
 cargo unit
 ```
 
+Without `--test`, the test name goes after `--`, as in the first command. With the name before `--`, cargo also builds the package's library as a test, whatever `[lib] test = false` says. That build compiles the crate a second time, and in `lore` it fails to link.
+
 The two suites need two builds: the smoke binaries without test hooks, and the unit tests with them. A test build writes no smoke binary (see [A crate that holds a smoke binary keeps its tests in a package of their own](#a-crate-that-holds-a-smoke-binary-keeps-its-tests-in-a-package-of-their-own)), so the smoke tests run what the smoke build built. Cargo locks the `release` directory of a target directory for the whole of a build, so in one target directory a second release build waits for the first. The smoke binaries therefore build into a target directory of their own, `target/smoke`.
 
 `scripts/build-both.py` runs the two builds at once, within one job limit: `--jobs`, else `CARGO_BUILD_JOBS`, else `build.jobs` in a cargo configuration file (not in a file it includes), else the processors available. Both cargo processes take their jobs from one job server that the script creates, so together they run no more jobs than one build would. `--unit` then runs `cargo unit`, which runs the test binaries of the unit tests' build, and `--smoke` runs the smoke suite against the smoke binaries, with the options after `--`, such as `-- -n 8 -k <expression>`. A test file or node ID among them, such as `-- "scripts/test/<file>.py::<test>"`, runs in place of the whole suite. `target/smoke` holds a build of every dependency of the smoke binaries, so the first build into empty target directories compiles the dependencies that the two builds share twice, once in each.
@@ -85,12 +87,6 @@ uv run pytest scripts/test/
 ```
 
 `cargo unit`, an alias in `.cargo/config.toml` for the workspace's `lore-test-launcher`, takes the options and test name filter of `cargo test`, and the options after `--` of the test binaries, and builds as `cargo test --release` builds. It then runs the test binaries in parallel, longest first, within one budget of test threads (`RUST_TEST_THREADS`, else the processors) shared out among the binaries running at once, while cargo runs the doc tests, each in a process of its own as under `cargo test`. It runs every binary whether or not another failed, as `cargo test --no-fail-fast` does, prints each binary's output whole, then each failed test with the command that runs it again, and exits as `cargo test` does. `cargo test --release` runs the same tests, one binary after another. The launcher's documentation in `lore-test-launcher/src/lib.rs` covers its environment variables and the files it keeps in `<target dir>/release/test-launcher/`: each binary's output in the last run, its wall time and its wall time times its threads, which order the next run and share out its threads, the report of the run, and the lock a run holds while it uses them, so a second run in the same target directory waits for the first.
-
-None of these builds turns on `lore-server`'s `failure_generator`, so the smoke tests that inject faults into the server skip: they ask the server for its features and need that one. CI builds the two binaries with it, and so does a local smoke build that should run those tests:
-
-```bash
-cargo build --release --target-dir target/smoke -p lore-client -p lore-server --features lore-server/failure_generator --bin lore --bin loreserver
-```
 
 ### The State node operations' scenarios
 
@@ -112,6 +108,16 @@ The scenarios cover the interleavings written for them. A change to the node ope
 # A chaos campaign of the State node operations, after building the stress harness
 python3 scripts/state-stress/stress.py build
 python3 scripts/state-stress/stress.py chaos --minutes 30
+```
+
+### The check sweeps
+
+`lore`'s check sweeps, `lore/tests/unit/check_sweep.rs` and the tests in `lore/tests/unit/check_sweep/`, stop each call they cover once at each place it checks for a cancel, and check the events the call delivers, how often it checks in each file, and that the process carries on. On CI's runners they take about 15 minutes on one thread, so the table marks their binary, `unit_check_sweep`, `by_hand`: `cargo test` and `cargo unit` build and run it only when `--test` names it, and CI doesn't run it. Neither does the pre-commit hook's clippy, which lints what `cargo test` builds. When a change touches a call the sweeps cover, the events it delivers, where or how often it checks for a cancel, the files its checks are in included, what it does at a cancel, or the sweeps themselves, also run them and lint them:
+
+```bash
+# The check sweeps of the C API's calls, and their lint
+cargo unit -p lore --test unit_check_sweep
+cargo clippy -p lore --test unit_check_sweep -- -D warnings --no-deps
 ```
 
 ### Branch and scope race tests
@@ -172,7 +178,7 @@ Every process of the binary runs its constructors. A `#[ctor::ctor]` that sets p
 
 ### A large crate splits `tests/unit/` into several binaries
 
-A crate whose unit test binary bounds the cold test build, or the rebuild after an edit of one of its tests, splits `tests/unit/` along module lines into several binaries that compile in parallel, sized by what they cost to compile rather than by their lines: today `lore-revision`, in eight, and `lore`, in two. Each binary is a `[[test]]` of the crate's `Cargo.toml` with its root beside `main.rs`, which stays the root of `unit`, and each module's tests are in exactly one binary. The crate's table, `scripts/unit-test-roots/<crate>.json`, names the modules each binary holds, and `scripts/unit-test-roots/generate.py` writes the roots and the `[[test]]` entries from it. Its check refuses a table, or roots, that would declare a file holding a test in two roots, or twice in one, which runs its tests twice, or in none, which runs none of them, and a target of the crate's `Cargo.toml` outside the entries it writes whose file is in `tests/unit/`, which runs a root's tests a second time. The pre-commit hook runs the check for each crate that has a table.
+A crate whose unit test binary bounds the cold test build, or the rebuild after an edit of one of its tests, splits `tests/unit/` along module lines into several binaries that compile in parallel, sized by what they cost to compile rather than by their lines: today `lore-revision`, in eight, and `lore`, in two. Each binary is a `[[test]]` of the crate's `Cargo.toml` with its root beside `main.rs`, which stays the root of `unit`, and each module's tests are in exactly one binary. The crate's table, `scripts/unit-test-roots/<crate>.json`, names the modules each binary holds, and `scripts/unit-test-roots/generate.py` writes the roots and the `[[test]]` entries from it. Its check refuses a table, or roots, that would declare a file holding a test in two roots, or twice in one, which runs its tests twice, or in none, which runs none of them, and a target of the crate's `Cargo.toml` outside the entries it writes whose file is in `tests/unit/`, which runs a root's tests a second time. The pre-commit hook runs the check for each crate that has a table. A binary the table marks `by_hand` gets `test = false`: `cargo test` and `cargo unit` build and run it only when `--test` names it, as `lore`'s check sweeps do.
 
 ```bash
 # Write the roots and the [[test]] entries from the table, then check them
@@ -186,7 +192,7 @@ A new test goes in a module a binary already holds. A new module goes where its 
 
 A fixture that tests of several binaries use goes in a `fixture` child module of the module that holds it, which the module re-exports (`pub(crate) use fixture::*;`). The table lists it among the helpers, which each binary that doesn't hold the module declares, with no test of its own. A helper allows its dead code, since each binary uses a part of it. Process-wide setup, such as the `#[ctor::ctor]` that gives the tests a global directory of their own, goes in a module that every root declares.
 
-Each binary compiles again the generic code its tests reach, the futures they await among it, so a split pays only where the binaries reach different code. Before choosing a binary count, measure at each count the cold build of the crate's unit test binaries and the rebuild after an edit of one test, at the build job counts developers and CI use: `scripts/unit-test-roots/sweep.py` writes the roots from a table of each count and measures both. Run one test by its binary (`--test unit_stage`), or let `cargo unit -p <crate> <name>` find it.
+Each binary compiles again the generic code its tests reach, the futures they await among it, so a split pays only where the binaries reach different code. Before choosing a binary count, measure at each count the cold build of the crate's unit test binaries and the rebuild after an edit of one test, at the build job counts developers and CI use: `scripts/unit-test-roots/sweep.py` writes the roots from a table of each count and measures both. Run one test by its binary (`--test unit_stage`), or let `cargo unit -p <crate> -- <name>` find it in the binaries that don't run by hand.
 
 ### A crate that holds a smoke binary keeps its tests in a package of their own
 
@@ -330,6 +336,10 @@ async fn test_example() {
 
 Only those crates can build an `ExecutionContext`, the type of the value `LORE_CONTEXT` carries in production, since `lore-revision` defines it.
 
+### A test awaits its body in its own task
+
+A `lore-revision` unit test awaits its body in its own task. Helpers that run a test's body, such as `in_execution` or `run` in `tests/unit/revision/instance.rs`, await it in the test's task too. The test or helper passes the scoped body to `in_place` in `tests/support/helper.rs` and awaits the future it returns. A production entry point spawns the body (see [Task spawning](tasks.md#server-crate-lore-server)). A test needs the scope but not a separate task, so it doesn't spawn the body. At every spawn, the compiler must prove that the body's whole future is `Send`. For the large futures of a merge, a branch switch or a commit, these proofs account for most of the cost of checking the crate's unit test binaries. `in_place` boxes the body to keep it out of the future that awaits it. With a large body, the awaiting future would otherwise exceed clippy's `large_futures` limit. A helper that runs a test's body doesn't require the body to be `Send` or `'static`. A test spawns its body and immediately awaits the handle only when it tests the spawn itself, such as whether a spawned task inherits the caller's execution context. Tasks that a body spawns to run beside it, such as racing operations or parallel cases, are still spawned (see [ADR-00071](../decisions/00071-a-test-awaits-its-body-in-its-own-task.md)).
+
 ### Test independence
 
 Tests MUST be independent and isolated. Avoid:
@@ -359,7 +369,7 @@ async fn test_with_isolated_state() {
 
 **Key files:**
 
-- `lore-revision/tests/support/helper.rs` — `test_store_create()`, `setup_test_execution()`.
+- `lore-revision/tests/support/helper.rs` — `test_store_create()`, `setup_test_execution()`, `in_place()`.
 - `lore-revision/tests/standalone/` — Tests that need a process of their own, each run in a process of its own.
 - `lore-integration-tests/` — Tests against real infrastructure, without mocking
 
@@ -743,7 +753,7 @@ Wall-clock benchmarks on a shared machine vary by more than the regressions wort
 1. **Target risk, not line count** — spend test effort on business logic; leave plumbing and trivial code with few or no tests.
 2. **Test every fix and every behavior change** with a test that fails without it (see [What a change tests](#what-a-change-tests)).
 3. **All Lore commands must have smoke tests** in `scripts/test/`.
-4. **Use `LORE_CONTEXT.scope()`** for every async Rust test in `lore-revision` or a crate that depends on it, of code that relies on its caller to set `LORE_CONTEXT`.
+4. **Use `LORE_CONTEXT.scope()`** for every async Rust test in `lore-revision` or a crate that depends on it, of code that relies on its caller to set `LORE_CONTEXT`. In `lore-revision`'s unit tests, pass the scoped body to `in_place` and await it in the test's own task. Don't spawn it. See [A test awaits its body in its own task](#a-test-awaits-its-body-in-its-own-task).
 5. **Keep tests independent** — Avoid `#[serial]` and test dependencies; use isolated fixtures.
 6. **Poll instead of sleeping** for async state; reserve fixed sleeps for time-based behavior or sub-20ms task startup.
 7. **Use the `new_lore_repo` fixture** for smoke tests, and `scratch_dir` for anything
