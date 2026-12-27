@@ -16,7 +16,7 @@ use lore_proto::lore::thin_client::v1::revision_diff_response::Payload;
 use lore_revision::branch;
 use lore_revision::branch::BranchError;
 use lore_revision::change::NodeChange;
-use lore_revision::diff::diff_revision_paths;
+use lore_revision::diff::diff_revision_paths_stacked_in_debug;
 use lore_revision::link;
 use lore_revision::lore::BranchId;
 use lore_revision::lore::RepositoryId;
@@ -156,48 +156,47 @@ pub async fn handler(
         can_read,
     ));
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            // Resolve both sides up-front so unary errors surface before
-            // the stream opens.
-            let (from_sig, from_id) = resolve_to_identifier(
-                &repository,
-                query_from.into(),
-                history_step_size,
-                acceleration,
-            )
-            .await?;
-            let (to_sig, to_id) = resolve_to_identifier(
-                &repository,
-                query_to.into(),
-                history_step_size,
-                acceleration,
-            )
-            .await?;
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        // Resolve both sides up-front so unary errors surface before
+        // the stream opens.
+        let (from_sig, from_id) = resolve_to_identifier(
+            &repository,
+            query_from.into(),
+            history_step_size,
+            acceleration,
+        )
+        .await?;
+        let (to_sig, to_id) = resolve_to_identifier(
+            &repository,
+            query_to.into(),
+            history_step_size,
+            acceleration,
+        )
+        .await?;
 
-            let (tx, rx) = mpsc::channel(256);
+        let (tx, rx) = mpsc::channel(256);
 
-            lore_spawn!(
-                async move {
-                    stream_diff(
-                        repository,
-                        from_sig,
-                        from_id,
-                        to_sig,
-                        to_id,
-                        autoresolve,
-                        config,
-                        tx,
-                    )
-                    .await;
-                }
-                .in_current_span()
-            );
+        lore_spawn!(
+            async move {
+                stream_diff(
+                    repository,
+                    from_sig,
+                    from_id,
+                    to_sig,
+                    to_id,
+                    autoresolve,
+                    config,
+                    tx,
+                )
+                .await;
+            }
+            .in_current_span()
+        );
 
-            let stream: RevisionDiffStream = Box::pin(ReceiverStream::from(rx));
-            Ok(Response::new(stream))
-        })
-        .await
+        let stream: RevisionDiffStream = Box::pin(ReceiverStream::from(rx));
+        Ok(Response::new(stream))
+    })
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -311,7 +310,7 @@ async fn branch_stack_contains(
     branch_id: BranchId,
     revision: Hash,
 ) -> Result<bool, Status> {
-    let metadata = match branch::metadata(repository.clone(), branch_id)
+    let metadata = match branch::metadata_stacked_in_debug(repository.clone(), branch_id)
         .await
         .filter_slow_down()?
     {
@@ -395,9 +394,13 @@ async fn run_two_way(
     let repo_clone = repository.clone();
     let from_sig_clone = from_sig;
     let to_sig_clone = to_sig;
-    let producer = lore_spawn!(async move {
-        diff_revision_paths(repo_clone, from_state, to_state, None, producer_tx).await
-    });
+    let producer = lore_spawn!(diff_revision_paths_stacked_in_debug(
+        repo_clone,
+        from_state,
+        to_state,
+        None,
+        producer_tx
+    ));
     while let Some(item) = producer_rx.recv().await {
         let change = item
             .filter_slow_down()?
@@ -478,7 +481,7 @@ async fn run_three_way(
     // sets present (see `docs/specs/streaming-revision-diff.md`
     // "Limitations"). We can't change that here, but we can keep the
     // *handler* a pure passthrough.
-    let (base, merges) = branch::resolve_diff3_base_and_merges(
+    let (base, merges) = branch::resolve_diff3_base_and_merges_stacked_in_debug(
         repository.clone(),
         from_branch,
         from_sig,
@@ -524,25 +527,22 @@ async fn run_three_way(
     // through the request's cancellation rather than aborted, so no store read is cut off part way.
     let (producer_tx, producer_rx) = mpsc::channel::<Result<DiffItem, BranchError>>(256);
     let repo_clone = repository.clone();
-    let producer = lore_spawn!(async move {
-        Box::pin(branch::diff3_with_base(
-            repo_clone,
-            base,
-            merges,
-            from_sig,
-            to_sig,
-            None,
-            false,
-            autoresolve,
-            Some(config.source_cap),
-            config.history_walk_concurrency,
-            // The display diff reports every changed path individually.
-            None,
-            LinkSettlement::Display,
-            producer_tx,
-        ))
-        .await
-    });
+    let producer = lore_spawn!(branch::diff3_with_base_stacked_in_debug(
+        repo_clone,
+        base,
+        merges,
+        from_sig,
+        to_sig,
+        None,
+        false,
+        autoresolve,
+        Some(config.source_cap),
+        config.history_walk_concurrency,
+        // The display diff reports every changed path individually.
+        None,
+        LinkSettlement::Display,
+        producer_tx,
+    ));
 
     let forwarded = async {
         let (base_id, (touched_links, branch_changes)) = tokio::try_join!(
@@ -796,7 +796,7 @@ async fn link_pins(
     repository: &Arc<RepositoryContext>,
     state: &Arc<State>,
 ) -> Result<Vec<link::LinkAtPath>, Status> {
-    link::link_pins_by_path(state, repository.clone())
+    link::link_pins_by_path_stacked_in_debug(state, repository.clone())
         .await
         .filter_slow_down()?
         .map_err(|err| {

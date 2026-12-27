@@ -27,6 +27,10 @@ A future awaited inline is part of its parent's state, so a byte a callee holds 
 - Box only a cold path: a cache miss, an error or recovery path, a rarely taken branch. State in the function's doc comment that the path is cold.
 - Remove a box whose future fits in its parent's largest state. The box costs an allocation and saves nothing.
 - Use `async fn`, or `fn` returning `impl Future`, in a trait that is never used as `dyn`. `#[async_trait]` boxes every call.
+- In `lore-revision` and `lore`, don't implement a method that a trait of the same crate declares `async fn` or with `impl` in its return type: one such impl method has rustc 1.100 borrow-check every async fn of the crate on one thread before its parallel borrow check ([ADR-00076](../decisions/00076-an-impl-of-a-crates-own-trait-implements-no-method-returning-impl-trait.md)). A provided method no impl overrides, an impl of another crate's trait, and code only `test-util` builds compile are allowed. Where only a dispatching enum calls the impls, make the methods inherent. Where code is generic over the trait, name each future as an associated type: a named future where the impl has one, such as a ready future that holds nothing, and otherwise pass the impl's `async fn` as a value, through a helper trait with an associated future type and a blanket impl over `Fn` types, as `find::ReadWalkMetadata` does. Don't replace such a trait with an enum, or with provided methods that branch on a constant, where an impl's future is on a per-item or per-request path: either makes every impl's future as large as the largest. `scripts/check-local-trait-futures.py`, a pre-commit hook, fails a change that adds such a method.
+- Implement a trait declared with `#[async_trait]` with `#[lore_macro::async_trait_impl]` in place of `#[async_trait]`, where the impl is for a type of its own crate, has no generic parameters and isn't a test double ([ADR-00074](../decisions/00074-an-async-trait-impl-proves-its-futures-send-under-no-where-clauses.md)). It proves each method's future `Send` in an inherent function with no where-clauses, where the compiler shares the proof with every other such function, rather than under the method's where-clauses, where it proves the whole future again. A call allocates one box either way. Write a trait's default `async fn` whose future is large in the form `#[async_trait]` gives it, returning a box made in such a function.
+- Spawn or box a large future in a function with no type parameters and no where-clauses, and leave `+ Send` off an `impl Future` that a generic function returns, so the proof is made where it is shared.
+- Await another crate's high-level operation, one expected to take 10 ms or more, through a plain, non-generic form in the crate that defines it, so its future is compiled once, there, in a build with debug assertions ([ADR-00072](../decisions/00072-a-crate-awaits-another-crates-operation-through-a-boxed-or-stacked-form.md)). Write the form once, as a function whose body builds the operation's future and that returns `impl Future<Output = T>`, with `#[lore_macro::boxed_in_debug]` or `#[lore_macro::stacked_in_debug]`. Where debug assertions are off, as in `release-lto`, the function is as written and its callers compile the future again, as they would awaiting the operation itself. Where the caller awaits the operation once per client command or C API call and boxes it to keep its own future small in the builds with debug assertions, the form is `*_boxed_in_debug`, which with debug assertions returns the future boxed; without them the caller holds the future inline, as awaiting the operation directly does. Where the caller boxes the future as a cold path, the form is `*_boxed`, which boxes it in every build, as do the `*_boxed` forms written before the switch. Otherwise, per command, per item or per request alike, the form is `*_stacked_in_debug`, which with debug assertions is an `#[inline(never)]` function that returns `lore_base::stack_future::StackFuture`, built with `StackFuture::new`, whose buffer is `returned_size` of the function whose future it stores, that future's exact size on every build. Make it `extern "C"` where that removes a copy at its callers in the `release` disassembly; the version without debug assertions has no ABI. A caller that awaits a `*_stacked_in_debug` form in its own state copies the future there once, in a build with debug assertions. An operation generic over its caller's future or closure takes them in its stacked form as `Pin<&mut (dyn Future<Output = ()> + Send)>`, `&mut (dyn FnMut(..) + Send)` and `fn` pointers, as `move_root_stacked_in_debug` does, in both versions.
 - Build large shared data in its allocation with `Arc::new_uninit` and a write per field, as `State::new_shared` does. `Arc::new(value)` can build `value` on the stack and copy it.
 
 ```rust
@@ -123,16 +127,15 @@ loop {
 - Dispatch over many variants by pinning each variant's future in a non-inlined frame of its own and awaiting it as `Pin<&mut dyn Future>`. An enum future is as large as its largest variant.
 - Take a large value by reference. Passing it by value copies it onto the stack.
 - Mark `#[inline]` a plain `fn` that does work before returning a large future. Called from another codegen unit without inlining, it makes its caller build the future in a stack temporary and copy it.
+- Build a large future that a per-item path awaits in place, in the awaiting future's state: bind the call with `let`, and shadow the binding at once, in the same block, with `unsafe { Pin::new_unchecked(&mut future) }`, as `commit_file` does with its file write. `pin!(call())` builds the future in a stack temporary and copies it into the awaiting future's state. `tokio::pin!` and `call().await` also take it by value; their copies weren't measured. Have the callee return the future itself: a combinator such as `map` around it copies it once more, in whole or in part, when the combinator is built. A size test can't see the copy. Pin in place only where a count of the copies against the base shows it, and keep the safety argument of [ADR-00073](../decisions/00073-pin-a-large-per-item-future-in-place-where-pin-copies-it.md) in a `// SAFETY:` comment at the site. The ADR describes the count.
 
 ```rust
 #[inline(never)]
-pub(crate) fn run_handler<A: InvokableLoreArgs>(
+pub(crate) fn run_handler<F: Future<Output = i32>>(
     command: LoreCommand,
-    globals: LoreGlobalArgs,
-    callback: LoreEventCallback,
-    take_args: impl FnOnce(LoreCommand) -> A,
+    start: impl FnOnce(LoreCommand) -> F,
 ) -> i32 {
-    block_on_command(pin!(take_args(command).invoke_local(globals, callback)))
+    block_on_command(pin!(start(command)))
 }
 ```
 
@@ -271,6 +274,17 @@ check goes only where the statement holds.
   python3 scripts/allocations/compare.py target/type-sizes/base-lore target/type-sizes/change-lore \
       --cwd <repository> -- <lore arguments>
   ```
+
+- Measure plain builds: run these scripts outside `scripts/lore-crate-flags/cargo.py`, with neither `RUSTC_WRAPPER` nor `RUSTC_WORKSPACE_WRAPPER` naming its compiler wrapper, whose options slow CPU-bound code, and time binaries a plain build built into a target directory of its own ([The fastest `release` builds](testing.md#the-fastest-release-builds)).
+- For a change to a `*_boxed_in_debug` or `*_stacked_in_debug` form or its callers, also check at `release-lto`, which alone compiles the versions without debug assertions, and measure the sizes with that profile's settings:
+
+  ```sh
+  cargo check --profile release-lto --workspace --all-targets
+  CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=false CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=false \
+      CARGO_PROFILE_RELEASE_PANIC=abort python3 scripts/type-sizes.py build <label>
+  ```
+
+  The instruction gate builds with debug assertions, so it counts the erased versions.
 
 - Add a size test only where the smaller layout depends on a structure a later edit could undo unnoticed: a hand-written future, a `let`-`else` in place of a `while let`, a future pinned by its caller, a boxed cold path.
 - Make a size test relative: construct the future without polling and compare `size_of_val` with the futures and types it must not hold. Do not use a fixed byte budget. Layouts differ per platform.

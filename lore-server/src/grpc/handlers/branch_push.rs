@@ -32,7 +32,7 @@ use lore_revision::repository::RepositoryContext;
 use lore_revision::repository::RepositoryMetadata;
 use lore_revision::repository::prefetch::PrefetchCounts;
 use lore_revision::repository::prefetch::PrefetchTracker;
-use lore_revision::repository::prefetch::prefetch_changed_node_blocks;
+use lore_revision::repository::prefetch::prefetch_changed_node_blocks_stacked_in_debug;
 use lore_revision::state;
 use lore_revision::state::State;
 use lore_revision::state::allow_all_repositories;
@@ -486,14 +486,13 @@ impl PushReport {
         execution: Arc<ExecutionContext>,
         body: impl AsyncFnOnce(&mut PushReport) -> Result<T, Status>,
     ) -> Result<T, Status> {
-        LORE_CONTEXT
-            .scope(execution, async move {
-                let result = body(&mut self).await;
-                self.failure = PushFailure::of(&result);
-                self.finish();
-                result
-            })
-            .await
+        lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+            let result = body(&mut self).await;
+            self.failure = PushFailure::of(&result);
+            self.finish();
+            result
+        })
+        .await
     }
 
     /// Closes the running phase and marks the push as returned rather than cancelled.
@@ -1515,15 +1514,16 @@ async fn refuse_introduced_names(
     state: &Arc<State>,
     parent: &Arc<State>,
 ) -> Result<(), Status> {
-    let refused = introduced_names::first_refused_introduced_name(repository, state, parent)
-        .await
-        .filter_cancelled()?
-        .filter_slow_down()?
-        .warn_map_err(|err| {
-            Status::internal(format!(
-                "Failed to check the node names of the incoming revision: {err}"
-            ))
-        })?;
+    let refused =
+        introduced_names::first_refused_introduced_name_stacked_in_debug(repository, state, parent)
+            .await
+            .filter_cancelled()?
+            .filter_slow_down()?
+            .warn_map_err(|err| {
+                Status::internal(format!(
+                    "Failed to check the node names of the incoming revision: {err}"
+                ))
+            })?;
     match refused {
         None => Ok(()),
         Some(refused) => Err(Status::invalid_argument(format!(
@@ -1567,7 +1567,7 @@ async fn store_new_head(
         incoming.set_revision_number(revision_number);
         let write_token = get_write_token();
         new_head = incoming
-            .serialize(repository.clone(), &write_token)
+            .serialize_stacked_in_debug(repository.clone(), &write_token)
             .await
             .filter_slow_down()?
             .warn_map_err(|err| Status::internal(format!("Failed to serialize state: {err}")))?;
@@ -1646,6 +1646,12 @@ async fn store_new_head(
 /// repository or moves a link's pin, returns failure for the user to merge locally.
 ///
 /// Retries via CAS loop if the branch head moves again during processing.
+///
+/// A cancelled push stops at its checks, among them the one at the start of each pass, the one
+/// before the merge is applied, those of the merge's history weave (before it reads the incoming
+/// revision, before each change it records from either parent, and in the diff it can run), and
+/// the one before the merge is stored as the latest. Each leaves what the pass wrote unreferenced,
+/// as a push stopped after uploading leaves its fragments.
 #[allow(clippy::too_many_arguments)]
 #[instrument(level = "debug", skip_all)]
 async fn try_fast_forward_merge(
@@ -1688,7 +1694,7 @@ async fn try_fast_forward_merge(
             "Computing diff3 for fast-forward merge"
         );
         let diffed = {
-            let diff = pin!(lore_revision::revision::diff3_collect(
+            let diff = pin!(lore_revision::revision::diff3_collect_stacked_in_debug(
                 repository.clone(),
                 original_base,
                 incoming_revision,
@@ -1697,7 +1703,7 @@ async fn try_fast_forward_merge(
                 true,
             ));
             let prefetch = pin!(local_tier.map(|local| {
-                prefetch_changed_node_blocks(
+                prefetch_changed_node_blocks_stacked_in_debug(
                     repository.clone(),
                     local.clone(),
                     original_base,
@@ -1747,9 +1753,8 @@ async fn try_fast_forward_merge(
         report.fast_forward_merge_changes = Some(diff_result.changes.len() as u64);
         #[cfg(feature = "test-util")]
         crate::test_util::push_step(crate::test_util::PushStep::MergeDiffed).await;
-        // Applying the merge writes its tree, so a dropped push stops here rather than write a
-        // merge. A pass that loses the swap stops at the loop's next check, leaving the merge it
-        // wrote unreferenced, as a push stopped after uploading leaves its fragments.
+        // Applying the merge writes its node delta, so a cancelled push stops here rather than
+        // write any of the merge.
         check_request_cancelled()?;
 
         // Deserialize the current head state to use as base for the new merge revision
@@ -1762,7 +1767,7 @@ async fn try_fast_forward_merge(
                 ))
             })?;
 
-        lore_revision::commit::merge_tree_changes(
+        lore_revision::commit::merge_tree_changes_stacked_in_debug(
             repository.clone(),
             state_current.clone(),
             &incoming_state,
@@ -1770,6 +1775,7 @@ async fn try_fast_forward_merge(
         )
         .await
         .filter_slow_down()?
+        .filter_cancelled()?
         .warn_map_err(|err| {
             Status::internal(format!(
                 "Failed to merge tree changes for fast-forward merge: {err}"
@@ -1827,7 +1833,7 @@ async fn try_fast_forward_merge(
         // Serialize the new merge state
         let write_token = get_write_token();
         let new_revision = state_current
-            .serialize(repository.clone(), &write_token)
+            .serialize_stacked_in_debug(repository.clone(), &write_token)
             .await
             .filter_slow_down()?
             .warn_map_err(|err| {
@@ -1835,6 +1841,11 @@ async fn try_fast_forward_merge(
                     "Failed to serialize fast-forward merge state: {err}"
                 ))
             })?;
+        #[cfg(feature = "test-util")]
+        crate::test_util::push_step(crate::test_util::PushStep::MergeWritten).await;
+        // The last check before the store: once a store lands, the push returns without checking
+        // again.
+        check_request_cancelled()?;
 
         // CAS: attempt to set the new revision as branch head
         report.enter(PushPhase::Commit);
@@ -1898,7 +1909,7 @@ async fn repins_a_link(
     {
         return Ok(false);
     }
-    link::links_repinned(repository.clone(), base, incoming)
+    link::links_repinned_stacked_in_debug(repository.clone(), base, incoming)
         .await
         .filter_slow_down()?
         .filter_cancelled()?
@@ -1978,7 +1989,7 @@ async fn collect_new_addresses(
                          collected: Arc<Mutex<Vec<Address>>>,
                          store_requests: Arc<StoreRequestTracker>| {
         let parent = parent_state.revision();
-        let mut fragments = state::collect_new_fragments(
+        let mut fragments = state::collect_new_fragments_stacked_in_debug(
             repository,
             parent_state,
             to_state,
@@ -2098,7 +2109,7 @@ async fn verify_fragments(
             report.store_requests.clone(),
         ));
         let prefetch = pin!(local_tier.map(|local| {
-            prefetch_changed_node_blocks(
+            prefetch_changed_node_blocks_stacked_in_debug(
                 repository.clone(),
                 local.clone(),
                 pushed,

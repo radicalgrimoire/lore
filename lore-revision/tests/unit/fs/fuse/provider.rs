@@ -383,7 +383,7 @@ async fn listing_trusts_local_node_blocks() {
         .iter()
         .map(|(path, contents)| (path.as_str(), contents.as_slice()))
         .collect();
-    let fixture = fuse_fixture::committed(&files).await;
+    let fixture = fuse_fixture::committed_over_test_stores(&files).await;
     lore_base::runtime::LORE_CONTEXT
         .scope(
             fuse_fixture::setup_test_execution(),
@@ -2049,7 +2049,7 @@ fn a_scoped_future_holds_its_work_once() {
         tokio::task::yield_now().await;
         held.len()
     };
-    let scoped = lore_revision::fs::fuse::filesystem::scoped_in(Some(&context), work());
+    let scoped = lore_revision::runtime::scoped_in(Some(&context), work());
 
     assert!(
         size_of_val(&scoped) < 2 * size_of_val(&work()),

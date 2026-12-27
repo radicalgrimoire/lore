@@ -314,7 +314,7 @@ pub(super) fn copying_as<F: Future>(
     run: Option<CopyRun>,
     future: F,
 ) -> impl Future<Output = F::Output> {
-    COPY_RUN.scope(run, future)
+    lore_base::task_local::scope(&COPY_RUN, run, future)
 }
 
 /// How a step renames a root.
@@ -516,6 +516,12 @@ pub async fn recover_at_start(global: &Path, poll: Duration) -> AtStart {
     at
 }
 
+/// Boxed version of [`recover_at_start`] for cross-crate use, in every build: the service takes it
+/// only where a move of the external root is recorded, a recovery path.
+pub fn recover_at_start_boxed(global: &Path, poll: Duration) -> crate::BoxFuture<'_, AtStart> {
+    Box::pin(recover_at_start(global, poll))
+}
+
 /// What an attempt of recovery in the service logs: a warning or an informational message.
 #[derive(Debug, PartialEq, Eq)]
 struct Report {
@@ -664,9 +670,13 @@ pub async fn recover_in_background(global: PathBuf, mount: impl Future<Output = 
     };
     let mut reported = None;
     while at == AtStart::Retry {
-        tokio::time::sleep(RETRY_INTERVAL).await;
         #[cfg(feature = "test-util")]
-        crate::test_util::move_step(crate::test_util::MoveStep::Retry).await;
+        let waits = crate::test_util::move_step(crate::test_util::MoveStep::Retry).await;
+        #[cfg(not(feature = "test-util"))]
+        let waits = true;
+        if waits {
+            tokio::time::sleep(RETRY_INTERVAL).await;
+        }
         let report;
         (at, report) = attempt_at_start(&global, LOCK_POLL).await;
         if report.is_some() {

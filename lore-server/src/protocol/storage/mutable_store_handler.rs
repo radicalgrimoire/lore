@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Hash;
@@ -93,24 +92,23 @@ pub async fn handle_mutable_store(
         key, key_type, repository
     );
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            match mutable_store.store(repository, key, value, key_type).await {
-                Ok(()) => {
-                    debug!("Successfully stored mutable key: {}", key);
-                    Ok(LoreResponse::MutableStore(MutableStoreResponse::default()))
-                }
-                Err(StoreError::SlowDown(_)) => Err(MessageHandleError::SlowDown),
-                Err(err) => {
-                    warn!(error = ?err, "Failed to store mutable key: {}", key);
-                    Err(MessageHandleError::StoreFailure)
-                }
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        match mutable_store.store(repository, key, value, key_type).await {
+            Ok(()) => {
+                debug!("Successfully stored mutable key: {}", key);
+                Ok(LoreResponse::MutableStore(MutableStoreResponse::default()))
             }
-        })
-        .await
+            Err(StoreError::SlowDown(_)) => Err(MessageHandleError::SlowDown),
+            Err(err) => {
+                warn!(error = ?err, "Failed to store mutable key: {}", key);
+                Err(MessageHandleError::StoreFailure)
+            }
+        }
+    })
+    .await
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Message for MutableStoreOp {
     async fn handle_mutable(
         &self,

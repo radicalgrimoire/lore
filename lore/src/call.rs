@@ -64,20 +64,20 @@ enum Armed {
 /// cancels it. A function is armed at its entry point once it is audited.
 #[lore_macro::test_pub]
 pub(crate) fn armed<F: Future>(call: F) -> impl Future<Output = F::Output> {
-    ARMED.scope(Armed::Everywhere, call)
+    lore_base::task_local::scope(&ARMED, Armed::Everywhere, call)
 }
 
 /// [`armed`] for a function audited on ordinary instances alone: on a virtual instance, which
 /// holds its state, the command runs with no cancellation, as an unarmed one does.
 #[lore_macro::test_pub]
 pub(crate) fn armed_on_ordinary_instance<F: Future>(call: F) -> impl Future<Output = F::Output> {
-    ARMED.scope(Armed::OrdinaryInstance, call)
+    lore_base::task_local::scope(&ARMED, Armed::OrdinaryInstance, call)
 }
 
 /// Runs `call`, handed back by the move reply, here: an open that finds no Lore directory fails
 /// with the move's `ServiceUnavailable`, as the stopped service has unmounted its instances.
 pub(crate) fn during_external_root_move<F: Future>(call: F) -> impl Future<Output = F::Output> {
-    EXTERNAL_ROOT_MOVE.scope((), call)
+    lore_base::task_local::scope(&EXTERNAL_ROOT_MOVE, (), call)
 }
 
 /// Whether the running call is one the move reply handed back, which runs here.
@@ -92,7 +92,7 @@ pub(crate) fn with_relayed_environment<F: Future>(
     environment: CallEnvironment,
     call: F,
 ) -> impl Future<Output = F::Output> {
-    RELAYED_ENVIRONMENT.scope(environment, call)
+    lore_base::task_local::scope(&RELAYED_ENVIRONMENT, environment, call)
 }
 
 /// Refusal of a call made with `no_block` where opening the instance would wait.
@@ -121,9 +121,6 @@ pub(crate) trait PreparedStoreOpen {
     /// The directory that holds the immutable store on disk the open opens, `None` where it opens
     /// none.
     fn immutable_store_directory(&self) -> Option<&Path>;
-
-    /// The rest of the open, from the step where it takes the immutable store's lock.
-    fn finish(self) -> impl Future<Output = Result<Self::Opened, Self::Error>>;
 }
 
 impl PreparedStoreOpen for repository::PreparedOpen<'_> {
@@ -133,13 +130,10 @@ impl PreparedStoreOpen for repository::PreparedOpen<'_> {
     fn immutable_store_directory(&self) -> Option<&Path> {
         repository::PreparedOpen::immutable_store_directory(self)
     }
-
-    fn finish(self) -> impl Future<Output = Result<Self::Opened, Self::Error>> {
-        repository::PreparedOpen::finish(self)
-    }
 }
 
-/// Opens what `prepare` prepares, for a call made with `no_block`. Where the prepared open opens
+/// Opens what `prepare` prepares, for a call made with `no_block`, `finish` doing the rest of the
+/// open from the step where it takes the immutable store's lock. Where the prepared open opens
 /// stores on disk, takes a hold on the lock of its immutable store without waiting, at the step
 /// where the open takes that lock, and finishes the open only where it got the hold or there is
 /// nothing to hold, keeping the hold until the open returns, by when the open's own claims keep the
@@ -149,12 +143,14 @@ impl PreparedStoreOpen for repository::PreparedOpen<'_> {
 ///
 /// Boxed by its callers, as only a call made with `no_block` opens through it: inline, it would add
 /// the hold to the future of every call.
-pub(crate) async fn open_without_waiting<P, Fut>(
+pub(crate) async fn open_without_waiting<P, Fut, Finish>(
     prepare: impl FnOnce() -> Fut,
+    finish: impl FnOnce(P) -> Finish,
 ) -> Result<P::Opened, LoreErrorDetail>
 where
     P: PreparedStoreOpen,
     Fut: Future<Output = Result<P, P::Error>>,
+    Finish: Future<Output = Result<P::Opened, P::Error>>,
 {
     let prepared = prepare()
         .await
@@ -166,7 +162,7 @@ where
     if matches!(hold, ImmutableStoreHold::Busy) {
         return Err(would_block());
     }
-    let opened = prepared.finish().await;
+    let opened = finish(prepared).await;
     drop(hold);
     opened.map_err(|err| LoreErrorDetail::from_error(&err))
 }
@@ -252,9 +248,11 @@ where
     Fut: Future<Output = Result<ResT, ErrT>> + 'static,
 {
     prepare_repository_call(globals, callback).then(move |prepared| match prepared {
-        Ok((repository_path, execution)) => Either::Left(
-            LORE_CONTEXT.scope(execution, read_call(repository_path, args, caller, command)),
-        ),
+        Ok((repository_path, execution)) => Either::Left(lore_base::task_local::scope(
+            &LORE_CONTEXT,
+            execution,
+            read_call(repository_path, args, caller, command),
+        )),
         Err(status) => Either::Right(std::future::ready(status)),
     })
 }
@@ -281,16 +279,23 @@ where
 
         let (detail, weak_repository) = 'call: {
             let repository = if opens_without_waiting() {
-                match Box::pin(open_without_waiting(|| {
-                    repository::prepare_open(&repository_path, RepositoryAccess::ReadOnly, None)
-                }))
+                match Box::pin(open_without_waiting(
+                    || {
+                        repository::prepare_open_boxed_in_debug(
+                            &repository_path,
+                            RepositoryAccess::ReadOnly,
+                            None,
+                        )
+                    },
+                    repository::PreparedOpen::finish_boxed_in_debug,
+                ))
                 .await
                 {
                     Ok(repository) => repository,
                     Err(detail) => break 'call (detail, None),
                 }
             } else {
-                match repository::load_and_connect_with_token(
+                match repository::load_and_connect_with_token_boxed_in_debug(
                     &repository_path,
                     RepositoryAccess::ReadOnly,
                     None,
@@ -343,72 +348,74 @@ where
         Err(status) => return status,
     };
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            log_command_info(&caller, &args);
-            let token = if execution_context().globals().no_block() {
-                match RepositoryWriteToken::try_acquire(&repository_path) {
-                    Some(token) => token,
-                    None => return execution_context().dispatcher.complete(would_block()).await,
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        log_command_info(&caller, &args);
+        let token = if execution_context().globals().no_block() {
+            match RepositoryWriteToken::try_acquire(&repository_path) {
+                Some(token) => token,
+                None => return execution_context().dispatcher.complete(would_block()).await,
+            }
+        } else {
+            match unless_cancelled(RepositoryWriteToken::acquire(&repository_path)).await {
+                Ok(token) => token,
+                Err(cancelled) => {
+                    return execution_context()
+                        .dispatcher
+                        .complete(cancelled_before_open(cancelled))
+                        .await;
                 }
-            } else {
-                match unless_cancelled(RepositoryWriteToken::acquire(&repository_path)).await {
-                    Ok(token) => token,
-                    Err(cancelled) => {
-                        return execution_context()
-                            .dispatcher
-                            .complete(cancelled_before_open(cancelled))
-                            .await;
-                    }
-                }
-            };
-            let context_token = token.share();
+            }
+        };
+        let context_token = token.share();
 
-            let time_start = Instant::now();
+        let time_start = Instant::now();
 
-            let (detail, weak_repository) = 'call: {
-                let repository = if opens_without_waiting() {
-                    match Box::pin(open_without_waiting(|| {
-                        repository::prepare_open(
+        let (detail, weak_repository) = 'call: {
+            let repository = if opens_without_waiting() {
+                match Box::pin(open_without_waiting(
+                    || {
+                        repository::prepare_open_boxed_in_debug(
                             &repository_path,
                             RepositoryAccess::ReadWrite,
                             Some(context_token),
                         )
-                    }))
-                    .await
-                    {
-                        Ok(repository) => repository,
-                        Err(detail) => {
-                            // Released before the call completes, so a call retried at once finds
-                            // the token free.
-                            drop(token);
-                            break 'call (detail, None);
-                        }
+                    },
+                    repository::PreparedOpen::finish_boxed_in_debug,
+                ))
+                .await
+                {
+                    Ok(repository) => repository,
+                    Err(detail) => {
+                        // Released before the call completes, so a call retried at once finds
+                        // the token free.
+                        drop(token);
+                        break 'call (detail, None);
                     }
-                } else {
-                    match repository::load_and_connect_with_token(
-                        &repository_path,
-                        RepositoryAccess::ReadWrite,
-                        Some(context_token),
-                    )
-                    .await
-                    {
-                        Ok(repository) => repository,
-                        Err(err) => break 'call (LoreErrorDetail::from_error(&err), None),
-                    }
-                };
-                let detail =
-                    LoreErrorDetail::from_result(&command(repository.clone(), token, args).await);
-                let detail = held_back_writes_outcome(&repository, detail).await;
-                (detail, Some(post_command_cleanup(repository)))
+                }
+            } else {
+                match repository::load_and_connect_with_token_boxed_in_debug(
+                    &repository_path,
+                    RepositoryAccess::ReadWrite,
+                    Some(context_token),
+                )
+                .await
+                {
+                    Ok(repository) => repository,
+                    Err(err) => break 'call (LoreErrorDetail::from_error(&err), None),
+                }
             };
+            let detail =
+                LoreErrorDetail::from_result(&command(repository.clone(), token, args).await);
+            let detail = held_back_writes_outcome(&repository, detail).await;
+            (detail, Some(post_command_cleanup(repository)))
+        };
 
-            check_no_lingering_repository(weak_repository);
+        check_no_lingering_repository(weak_repository);
 
-            log_command_done(&caller, time_start);
-            execution_context().dispatcher.complete(detail).await
-        })
-        .await
+        log_command_done(&caller, time_start);
+        execution_context().dispatcher.complete(detail).await
+    })
+    .await
 }
 
 /// Write repository call that holds the instance's repository lock alone, in three steps.
@@ -450,79 +457,77 @@ where
         Err(status) => return status,
     };
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            log_command_info(&caller, &args);
-            let time_start = Instant::now();
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        log_command_info(&caller, &args);
+        let time_start = Instant::now();
 
-            let detail = 'call: {
-                if let Err(err) =
-                    Box::pin(repository::recover_missing_instance_file(&repository_path)).await
+        let detail = 'call: {
+            if let Err(err) =
+                repository::recover_missing_instance_file_boxed(&repository_path).await
+            {
+                break 'call LoreErrorDetail::from_error(&err);
+            }
+            let planned = {
+                let unlocked = match repository::load_and_connect_with_token_boxed_in_debug(
+                    &repository_path,
+                    RepositoryAccess::NoStore,
+                    None,
+                )
+                .await
                 {
-                    break 'call LoreErrorDetail::from_error(&err);
-                }
-                let planned = {
-                    let unlocked = match repository::load_and_connect_with_token(
-                        &repository_path,
-                        RepositoryAccess::NoStore,
-                        None,
-                    )
-                    .await
-                    {
-                        Ok(repository) => repository,
-                        Err(err) => break 'call LoreErrorDetail::from_error(&err),
-                    };
-                    let planned = plan(unlocked.clone(), args).await;
-                    let weak = Arc::downgrade(&unlocked);
-                    drop(unlocked);
-                    check_no_lingering_repository(Some(weak));
-                    planned
-                };
-                let plan = match planned {
-                    Ok(Some(plan)) => plan,
-                    Ok(None) => break 'call LoreErrorDetail::default(),
+                    Ok(repository) => repository,
                     Err(err) => break 'call LoreErrorDetail::from_error(&err),
                 };
-
-                let token =
-                    match unless_cancelled(RepositoryWriteToken::acquire(&repository_path)).await {
-                        Ok(token) => token,
-                        Err(cancelled) => {
-                            finish(plan).await;
-                            break 'call cancelled_before_open(cancelled);
-                        }
-                    };
-                let (detail, weak_repository) = 'locked: {
-                    let context_token = token.share();
-                    let repository = match repository::load_and_connect_exclusive(
-                        &repository_path,
-                        context_token,
-                    )
-                    .await
-                    {
-                        Ok(repository) => repository,
-                        Err(err) => {
-                            // Released before `finish`, as the command releases it when it ends.
-                            drop(token);
-                            break 'locked (LoreErrorDetail::from_error(&err), None);
-                        }
-                    };
-                    let detail = LoreErrorDetail::from_result(
-                        &command(repository.clone(), token, &plan).await,
-                    );
-                    let detail = held_back_writes_outcome(&repository, detail).await;
-                    (detail, Some(post_command_cleanup(repository)))
-                };
-                check_no_lingering_repository(weak_repository);
-
-                finish(plan).await;
-                detail
+                let planned = plan(unlocked.clone(), args).await;
+                let weak = Arc::downgrade(&unlocked);
+                drop(unlocked);
+                check_no_lingering_repository(Some(weak));
+                planned
+            };
+            let plan = match planned {
+                Ok(Some(plan)) => plan,
+                Ok(None) => break 'call LoreErrorDetail::default(),
+                Err(err) => break 'call LoreErrorDetail::from_error(&err),
             };
 
-            log_command_done(&caller, time_start);
-            execution_context().dispatcher.complete(detail).await
-        })
-        .await
+            let token =
+                match unless_cancelled(RepositoryWriteToken::acquire(&repository_path)).await {
+                    Ok(token) => token,
+                    Err(cancelled) => {
+                        finish(plan).await;
+                        break 'call cancelled_before_open(cancelled);
+                    }
+                };
+            let (detail, weak_repository) = 'locked: {
+                let context_token = token.share();
+                let repository = match repository::load_and_connect_exclusive_boxed_in_debug(
+                    &repository_path,
+                    context_token,
+                )
+                .await
+                {
+                    Ok(repository) => repository,
+                    Err(err) => {
+                        // Released before `finish`, as the command releases it when it ends.
+                        drop(token);
+                        break 'locked (LoreErrorDetail::from_error(&err), None);
+                    }
+                };
+                let detail =
+                    LoreErrorDetail::from_result(&command(repository.clone(), token, &plan).await);
+                let detail = held_back_writes_outcome(&repository, detail).await;
+                (detail, Some(post_command_cleanup(repository)))
+            };
+            check_no_lingering_repository(weak_repository);
+
+            finish(plan).await;
+            detail
+        };
+
+        log_command_done(&caller, time_start);
+        execution_context().dispatcher.complete(detail).await
+    })
+    .await
 }
 
 /// Repository call that doesn't open stores. For notification /
@@ -546,32 +551,31 @@ where
         Err(status) => return status,
     };
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            log_command_info(&caller, &args);
-            let time_start = Instant::now();
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        log_command_info(&caller, &args);
+        let time_start = Instant::now();
 
-            let (detail, weak_repository) = 'call: {
-                let repository = match repository::load_and_connect_with_token(
-                    &repository_path,
-                    RepositoryAccess::NoStore,
-                    None,
-                )
-                .await
-                {
-                    Ok(repository) => repository,
-                    Err(err) => break 'call (LoreErrorDetail::from_error(&err), None),
-                };
-                let detail = LoreErrorDetail::from_result(&command(repository.clone(), args).await);
-                (detail, Some(post_command_cleanup(repository)))
+        let (detail, weak_repository) = 'call: {
+            let repository = match repository::load_and_connect_with_token_boxed_in_debug(
+                &repository_path,
+                RepositoryAccess::NoStore,
+                None,
+            )
+            .await
+            {
+                Ok(repository) => repository,
+                Err(err) => break 'call (LoreErrorDetail::from_error(&err), None),
             };
+            let detail = LoreErrorDetail::from_result(&command(repository.clone(), args).await);
+            (detail, Some(post_command_cleanup(repository)))
+        };
 
-            check_no_lingering_repository(weak_repository);
+        check_no_lingering_repository(weak_repository);
 
-            log_command_done(&caller, time_start);
-            execution_context().dispatcher.complete(detail).await
-        })
-        .await
+        log_command_done(&caller, time_start);
+        execution_context().dispatcher.complete(detail).await
+    })
+    .await
 }
 
 /// Resolves `globals.repository_path` against the call's working directory and records the result
@@ -623,22 +627,20 @@ async fn prepare_repository_call(
     // Inside the call's scope, so the external root of a virtual instance is the one of the global
     // data directory the call carries: a service relaying calls for another global data directory
     // would otherwise look in its own.
-    let missing = LORE_CONTEXT
-        .scope(execution.clone(), async {
-            missing_repository(&repository_path)
-        })
-        .await;
+    let missing = lore_base::task_local::scope(&LORE_CONTEXT, execution.clone(), async {
+        missing_repository(&repository_path)
+    })
+    .await;
     let Some(failure) = missing else {
         return Ok((repository_path, execution));
     };
     // A pre-command failure reports the same status, return value, and
     // detail as a command failure. Complete inside the execution scope so
     // the failure log routes to the dispatcher.
-    let status = LORE_CONTEXT
-        .scope(execution, async move {
-            execution_context().dispatcher.complete(failure).await
-        })
-        .await;
+    let status = lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        execution_context().dispatcher.complete(failure).await
+    })
+    .await;
     Err(status)
 }
 
@@ -701,16 +703,15 @@ where
 {
     let execution = setup_execution(globals, callback);
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            log_command_info(&caller, &args);
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        log_command_info(&caller, &args);
 
-            let time_start = Instant::now();
+        let time_start = Instant::now();
 
-            let detail = LoreErrorDetail::from_result(&command(args).await);
+        let detail = LoreErrorDetail::from_result(&command(args).await);
 
-            log_command_done(&caller, time_start);
-            execution_context().dispatcher.complete(detail).await
-        })
-        .await
+        log_command_done(&caller, time_start);
+        execution_context().dispatcher.complete(detail).await
+    })
+    .await
 }

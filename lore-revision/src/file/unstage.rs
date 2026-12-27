@@ -20,7 +20,6 @@ use crate::file::stage::route_layer_paths;
 use crate::filter::Filter;
 use crate::filter::FilterMode;
 use crate::filter::FilterStates;
-use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::with_write_operation;
 use crate::interface::LoreArray;
@@ -213,6 +212,17 @@ pub async fn unstage(
 ) -> Result<(), UnstageError> {
     let relative_paths = resolve_user_paths(&repository, &paths).await?;
     unstage_paths(repository, token, relative_paths, options).await
+}
+
+/// [`unstage`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn unstage_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    paths: LoreArray<LoreString>,
+    options: UnstageOptions,
+) -> impl Future<Output = Result<(), UnstageError>> + Send + '_ {
+    unstage(repository, token, paths, options)
 }
 
 /// [`unstage`] of `relative_paths`, paths of the working tree.

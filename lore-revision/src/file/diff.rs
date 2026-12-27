@@ -16,7 +16,6 @@ use crate::change::NodeChangeState;
 use crate::diff;
 use crate::errors::*;
 use crate::event;
-use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::fs::filesystem_provider::InstanceReadOperationImpl;
 use crate::fs::filesystem_provider::with_read_operation;
 use crate::immutable;
@@ -245,6 +244,26 @@ pub async fn diff(
     } else {
         file_diff2(repository, state_source, state_target, paths, options).await
     }
+}
+
+/// [`diff`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn diff_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    source_revision: Option<String>,
+    target_revision: Option<String>,
+    paths: Vec<RelativePath>,
+    diff3: bool,
+    options: DiffOptions,
+) -> impl Future<Output = Result<(), DiffError>> + Send + 'static {
+    diff(
+        repository,
+        source_revision,
+        target_revision,
+        paths,
+        diff3,
+        options,
+    )
 }
 
 /// Refuses a diff against the working tree from a context holding no path to one.

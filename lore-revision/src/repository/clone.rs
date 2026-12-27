@@ -43,8 +43,6 @@ use crate::filter;
 use crate::filter::FilterMode;
 use crate::filter::FilterStates;
 use crate::fs::filesystem_provider::HoldOptions;
-use crate::fs::filesystem_provider::InstanceReadOperation;
-use crate::fs::filesystem_provider::InstanceWriteOperation;
 use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::begin_write_operation;
 use crate::fs::filesystem_provider::match_node_executable;
@@ -1451,6 +1449,28 @@ pub async fn clone(
     }
 
     result
+}
+
+/// [`clone`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn clone_boxed_in_debug<'a>(
+    repository_url: &'a str,
+    identity: &'a str,
+    path: &'a Path,
+    revision: Option<String>,
+    view: Option<&'a Path>,
+    layer: Option<CloneLayer>,
+    options: CloneOptions,
+) -> impl Future<Output = Result<(), CloneError>> + Send + 'a {
+    clone(
+        repository_url,
+        identity,
+        path,
+        revision,
+        view,
+        layer,
+        options,
+    )
 }
 
 /// Sets on `repository`, the context a clone materializes its files through, what the clone's

@@ -29,12 +29,9 @@ use lore_revision::lore::RepositoryId;
 use lore_revision::metadata::MetadataInherit;
 use lore_revision::node::Node;
 use lore_revision::node::NodeDelta;
-use lore_revision::node::NodeFileMetadata;
-use lore_revision::node::NodeFileMetadataBlock;
 use lore_revision::node::NodeFileMode;
 use lore_revision::node::NodeID;
 use lore_revision::node::ROOT_NODE;
-use lore_revision::node::node_to_file_metadata;
 use lore_revision::relay::EventDispatcher;
 use lore_revision::repository;
 use lore_revision::repository::BranchSwitchOptions;
@@ -50,10 +47,10 @@ use lore_revision::state::StateError;
 
 use crate::helper::create_branch_on_instance;
 use crate::helper::in_place;
-use crate::helper::test_file_write;
 use crate::helper::test_store_create;
 
-/// A repository on a working tree of its own, its stores in the tree's `.lore` directory.
+/// A repository on a working tree of its own, its stores in memory or in the tree's `.lore`
+/// directory.
 pub(super) struct Instance {
     pub(super) repository: Arc<RepositoryContext>,
     pub(super) write_token: RepositoryWriteToken,
@@ -64,15 +61,57 @@ pub(super) struct Instance {
 
 /// Runs `test` offline on an instance with `tree` committed on the main branch and returns the
 /// result of `test`. Each file contains its own path. The instance's directory name starts with
-/// `name`, the calling test's name.
+/// `name`, the calling test's name. It runs under the global `in_memory`, so its stores are in memory,
+/// where an open of its path also reaches them, and its working tree and `.lore` directory are on
+/// disk. Under [`lore_base::test_util::stores_on_disk`], it is [`run_on_disk`].
 pub(super) async fn run<F, Fut>(name: &str, tree: &'static [&'static str], test: F) -> Fut::Output
+where
+    F: FnOnce(Instance) -> Fut,
+    Fut: Future,
+{
+    if lore_base::test_util::stores_on_disk() {
+        return run_on_disk(name, tree, test).await;
+    }
+    run_under(
+        name,
+        tree,
+        LoreGlobalArgs {
+            in_memory: 1,
+            ..LoreGlobalArgs::default().set_offline()
+        },
+        test,
+    )
+    .await
+}
+
+/// [`run`] with the instance's stores on disk, in its `.lore` directory, for a test of a commit or a
+/// push cut short, or of the checks for a cancel the stores' flush makes.
+pub(super) async fn run_on_disk<F, Fut>(
+    name: &str,
+    tree: &'static [&'static str],
+    test: F,
+) -> Fut::Output
+where
+    F: FnOnce(Instance) -> Fut,
+    Fut: Future,
+{
+    run_under(name, tree, LoreGlobalArgs::default().set_offline(), test).await
+}
+
+/// [`run`] under the global arguments `globals`.
+async fn run_under<F, Fut>(
+    name: &str,
+    tree: &'static [&'static str],
+    globals: LoreGlobalArgs,
+    test: F,
+) -> Fut::Output
 where
     F: FnOnce(Instance) -> Fut,
     Fut: Future,
 {
     test_store_create().await.expect("Failed to create stores");
     let execution = Arc::new(ExecutionContext::new_client(
-        LoreGlobalArgs::default().set_offline(),
+        globals,
         EventDispatcher::no_dispatch(),
     ));
     execution.set_user_id("operator@example.com").await;
@@ -80,6 +119,7 @@ where
     in_place(LORE_CONTEXT.scope(execution, async move {
         let tempdir = TempDir::new(&prefix);
         let path = tempdir.to_path_buf();
+        let _release = ReleasedOnDrop(path.clone());
         let main = BranchId::from(uuid::Uuid::now_v7());
         let write_token = RepositoryWriteToken::acquire(&path).await;
         let repository = repository::create_local(
@@ -109,12 +149,40 @@ where
     .await
 }
 
-/// Writes `content` to the file at `path` in the working tree, creating its directory.
+/// Releases the in-memory stores this process caches for the instance at its path
+/// ([`repository::repository_release`]) when dropped, whether the test passed or failed.
+struct ReleasedOnDrop(PathBuf);
+
+impl Drop for ReleasedOnDrop {
+    fn drop(&mut self) {
+        repository::repository_release(&self.0);
+    }
+}
+
+/// Writes `content` to the file at `path` in the working tree, creating its directory where a
+/// first write fails.
 pub(super) fn write(instance: &Instance, path: &str, content: &str) {
     let absolute = instance.path.join(path);
+    if std::fs::write(&absolute, content).is_ok() {
+        return;
+    }
     std::fs::create_dir_all(absolute.parent().expect("A parent directory"))
         .expect("Failed to create the directory");
-    test_file_write(&absolute, content.as_bytes());
+    std::fs::write(&absolute, content).expect("Failed to write the file");
+}
+
+/// Writes `count` files below `Wide/`, 500 to a directory, each holding its index. A branch
+/// committing [`SOURCE_FILTER_THRESHOLD`](lore_revision::revision::SOURCE_FILTER_THRESHOLD) of them
+/// changes more paths than the threshold, so a 3-way diff of it walks the target's changes
+/// unscoped.
+pub(super) fn write_wide(instance: &Instance, count: usize) {
+    for index in 0..count {
+        write(
+            instance,
+            &format!("Wide/{}/{index}.txt", index / 500),
+            &index.to_string(),
+        );
+    }
 }
 
 /// Removes the file at `path` from the working tree.
@@ -125,6 +193,16 @@ pub(super) fn remove(instance: &Instance, path: &str) {
 /// `path` in the working tree, as a command names it.
 pub(super) fn named(instance: &Instance, path: &str) -> LoreArray<LoreString> {
     LoreArray::from_vec(vec![LoreString::from(instance.path.join(path).as_path())])
+}
+
+/// Each of `paths` in the working tree, as a command names them.
+pub(super) fn named_all(instance: &Instance, paths: &[&str]) -> LoreArray<LoreString> {
+    LoreArray::from_vec(
+        paths
+            .iter()
+            .map(|path| LoreString::from(instance.path.join(path).as_path()))
+            .collect(),
+    )
 }
 
 /// Every file under `root` by its path, spelled as the file system holds it, with its content.
@@ -260,28 +338,32 @@ pub(crate) enum Edit {
     Unmergeable(&'static str, u16),
 }
 
-/// Makes `edits` in the working tree, stages each move as one, and commits them, answering the
-/// revision.
+/// Moves the file or directory at `from` to `to` in the working tree and stages the move, as
+/// `lore stage move` does.
+pub(super) async fn stage_move(instance: &Instance, from: &str, to: &str) {
+    let (from, to) = (instance.path.join(from), instance.path.join(to));
+    std::fs::rename(&from, &to).expect("rename");
+    file::stage::stage_move(
+        instance.repository.clone(),
+        &instance.write_token,
+        from.to_string_lossy().into_owned(),
+        to.to_string_lossy().into_owned(),
+        StageOptions {
+            case_change: StageCaseChange::Rename,
+            scan: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("Failed to stage the move");
+}
+
+/// Makes `edits` in the working tree, stages each move as one ([`stage_move`]), and commits them,
+/// answering the revision.
 pub(super) async fn commit_edits(instance: &Instance, edits: &[Edit], message: &str) -> Hash {
     for edit in edits {
         match *edit {
-            Edit::Move(from, to) => {
-                let (from, to) = (instance.path.join(from), instance.path.join(to));
-                std::fs::rename(&from, &to).expect("rename");
-                file::stage::stage_move(
-                    instance.repository.clone(),
-                    &instance.write_token,
-                    from.to_string_lossy().into_owned(),
-                    to.to_string_lossy().into_owned(),
-                    StageOptions {
-                        case_change: StageCaseChange::Rename,
-                        scan: true,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .expect("Failed to stage the move");
-            }
+            Edit::Move(from, to) => stage_move(instance, from, to).await,
             Edit::Write(path, content) => write(instance, path, content),
             Edit::Delete(path) => {
                 let absolute = instance.path.join(path);
@@ -365,7 +447,6 @@ pub(super) async fn delta(instance: &Instance, revision: Hash) -> Vec<(u32, u16,
         .delta_block(instance.repository.clone())
         .await
         .expect("the delta")
-        .to_aligned::<NodeDelta>()
         .as_type_slice::<NodeDelta>()
         .iter()
         .map(|entry| (entry.node, entry.action, entry.flags))
@@ -483,7 +564,12 @@ pub(super) async fn names_along(instance: &Instance, revision: Hash, path: &str)
 /// sync to the view does.
 pub(super) fn exclude(instance: &mut Instance, directory: &str) {
     set_view(instance, &format!("/{directory}\n"));
-    std::fs::remove_dir_all(instance.path.join(directory)).expect("Failed to remove the directory");
+    remove_directory(instance, directory);
+}
+
+/// Removes the directory at `path` from the working tree, with everything in it.
+pub(super) fn remove_directory(instance: &Instance, path: &str) {
+    std::fs::remove_dir_all(instance.path.join(path)).expect("Failed to remove the directory");
 }
 
 /// Gives the instance the view filter `view`, its lines, leaving the working tree as it is.
@@ -543,22 +629,35 @@ pub(super) async fn first_parent_history(
     revision: Hash,
     path: &str,
 ) -> (Hash, NodeID) {
+    parent_history(instance, revision, path, 0).await
+}
+
+/// The revision and the node in it that the history of the file at `path` names on the line of
+/// parent `parent`, 0 the first and 1 the second, in the tree of `revision`.
+pub(super) async fn parent_history(
+    instance: &Instance,
+    revision: Hash,
+    path: &str,
+    parent: usize,
+) -> (Hash, NodeID) {
     let state = revision_state(instance, revision).await;
     let node = state
         .find_node_link(instance.repository.clone(), path)
         .await
         .expect("Failed to find the file")
         .node;
-    let metadata_node = node_to_file_metadata(node);
-    let block = state
-        .block_file_metadata(
-            instance.repository.clone(),
-            NodeFileMetadataBlock::index(metadata_node),
-        )
-        .await
-        .expect("Failed to read the file metadata");
-    let history = block.node(NodeFileMetadata::index(metadata_node));
-    (history.revision[0], history.node[0])
+    node_history(instance, &state, node, parent).await
+}
+
+/// The revision and the node in it that the history of node `node` of `state` names on the line
+/// of parent `parent`, 0 the first and 1 the second.
+pub(super) async fn node_history(
+    instance: &Instance,
+    state: &State,
+    node: NodeID,
+    parent: usize,
+) -> (Hash, NodeID) {
+    crate::helper::node_history(&instance.repository, state, node, parent).await
 }
 
 /// Runs `command` under the offline global arguments `flags` sets, as a command given those flags

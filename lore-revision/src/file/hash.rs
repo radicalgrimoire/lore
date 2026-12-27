@@ -9,7 +9,6 @@ use serde::Serialize;
 use crate::errors::InvalidArguments;
 use crate::event;
 use crate::fs::filesystem_provider::FileInfo;
-use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::fs::filesystem_provider::with_read_operation;
 use crate::immutable;
 use crate::interface::LoreString;
@@ -94,6 +93,25 @@ pub async fn hash(
     .send();
 
     Ok(hash)
+}
+
+/// [`hash`] at the argument types of [`hash_stacked_in_debug`], whose future's size is that of the
+/// future it stores.
+#[cfg(debug_assertions)]
+fn static_hash(
+    repository: Arc<RepositoryContext>,
+    path: &'static str,
+) -> impl Future<Output = Result<Hash, HashError>> {
+    hash(repository, path)
+}
+
+/// [`hash`] for cross-crate use.
+#[lore_macro::stacked_in_debug(returned_size_of = static_hash)]
+pub extern "C" fn hash_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    path: &str,
+) -> impl Future<Output = Result<Hash, HashError>> + Send + '_ {
+    hash(repository, path)
 }
 
 /// The size of the file `file_info` describes, refusing a path holding anything else: it has no

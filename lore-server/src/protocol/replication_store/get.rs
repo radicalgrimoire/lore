@@ -129,7 +129,7 @@ pub struct GetHandler {
     message_context: &'static str,
 }
 
-#[async_trait::async_trait]
+#[lore_macro::async_trait_impl]
 impl RequestHandler for GetHandler {
     fn span(&self) -> Span {
         info_span!("get",
@@ -150,13 +150,12 @@ impl RequestHandler for GetHandler {
             REPLICATION_SERVICE_USER_ID.to_string(),
         );
 
-        let result = LORE_CONTEXT
-            .scope(execution, async move {
-                self.immutable_store
-                    .get(self.request.header.repository.into(), self.request.address)
-                    .await
-            })
-            .await?;
+        let result = lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+            self.immutable_store
+                .get(self.request.header.repository.into(), self.request.address)
+                .await
+        })
+        .await?;
 
         Ok(serialize_response(result))
     }

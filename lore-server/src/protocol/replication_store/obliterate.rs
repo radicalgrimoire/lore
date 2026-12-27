@@ -111,7 +111,7 @@ pub struct ObliterateHandler {
     pub request: Obliterate,
 }
 
-#[async_trait::async_trait]
+#[lore_macro::async_trait_impl]
 impl RequestHandler for ObliterateHandler {
     fn span(&self) -> Span {
         info_span!("obliterate",
@@ -132,17 +132,16 @@ impl RequestHandler for ObliterateHandler {
         let stats = Arc::new(StoreObliterateStats::default());
         {
             let stats = stats.clone();
-            LORE_CONTEXT
-                .scope(execution, async move {
-                    self.immutable_store
-                        .obliterate(
-                            self.request.header.repository.into(),
-                            self.request.address,
-                            stats,
-                        )
-                        .await
-                })
-                .await?;
+            lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+                self.immutable_store
+                    .obliterate(
+                        self.request.header.repository.into(),
+                        self.request.address,
+                        stats,
+                    )
+                    .await
+            })
+            .await?;
         }
 
         let response = ObliterateResponse {

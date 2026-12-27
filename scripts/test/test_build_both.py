@@ -161,8 +161,9 @@ def test_the_job_limit_reads_build_jobs_in_the_cargo_configuration(
 ):
     """Where neither `--jobs` nor `CARGO_BUILD_JOBS` sets the job limit, `build.jobs` does, as
     for a cargo build: one job, with which the builds run one after the other, or a number of
-    processors to leave free. The configuration file is UTF-8, as cargo reads it, whatever the
-    locale's encoding, and one that is not TOML ends the script."""
+    processors to leave free, also from a file the configuration file includes. The configuration
+    file is UTF-8, as cargo reads it, whatever the locale's encoding, and one that is not TOML ends
+    the script."""
     if _set_in_or_above_the_repository("jobs"):
         pytest.skip(
             "a cargo configuration file in or above the repository sets the job limit"
@@ -179,6 +180,9 @@ def test_the_job_limit_reads_build_jobs_in_the_cargo_configuration(
     assert build_both.job_limit(None) == 1
     config.write_text("[build]\njobs = -2\n")
     assert build_both.job_limit(None) == 6
+    (cargo_home / "jobs.toml").write_text("[build]\njobs = 2\n")
+    config.write_text('include = ["jobs.toml"]\n')
+    assert build_both.job_limit(None) == 2
     config.write_text("[build\njobs = 1\n")
     with pytest.raises(SystemExit):
         build_both.job_limit(None)
@@ -330,9 +334,9 @@ class _Ended:
 
 @pytest.mark.smoke
 def test_a_process_a_console_event_ended_stops_the_script(monkeypatch):
-    """On Windows the script can see a process it started end of the console's Ctrl+C or
-    Ctrl+Break before its own handler has run, since the console sends the event to each process
-    on a thread of its own."""
+    """On Windows the script can see a process it started end of the console's Ctrl+Break before
+    its own handler has run, since the console sends the event to each process on a thread of its
+    own."""
     build_both = _build_both()
     monkeypatch.setattr(build_both, "STOPPED_BY", None)
     assert build_both.wait(_Ended(1)) == 1
@@ -366,6 +370,22 @@ LATER_STEPS = {
     "output-held": ["unit-suite", "smoke-suite"],
     "unit-suite": ["smoke-suite"],
 }
+
+
+# How long a step the script stopped may take to end once the script has exited. On Windows a
+# step started through the venv's `python.exe`, a launcher, is the launcher's child, which ends a
+# moment after the launcher does.
+STEP_ENDS_WITHIN_SECONDS = 5
+
+
+def _ends_within(pid: int, seconds: float) -> bool:
+    """Whether the process `pid` has ended or ends within `seconds`."""
+    deadline = time.monotonic() + seconds
+    while _running(pid):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
 
 
 def _running(pid: int) -> bool:
@@ -402,6 +422,8 @@ def _start_build_both(
     output_wait: float = LONGER_THAN_THE_TEST,
     sigint: str = "default",
     fails: str = "",
+    interrupted_start: str = "",
+    interrupted_alone: str = "",
     output=subprocess.DEVNULL,
 ) -> subprocess.Popen:
     """Starts `build-both.py --jobs <jobs> --unit --smoke` against the stand-ins of
@@ -412,7 +434,8 @@ def _start_build_both(
         group = {"start_new_session": True}
     return subprocess.Popen(
         [sys.executable, str(STAND_IN), str(directory), blocks, on_signal, str(grace)]
-        + [str(output_wait), sigint, fails, "--jobs", jobs, "--unit", "--smoke"],
+        + [str(output_wait), sigint, fails, interrupted_start, interrupted_alone]
+        + ["--jobs", jobs, "--unit", "--smoke"],
         stdout=output,
         stderr=subprocess.STDOUT,
         **group,
@@ -487,7 +510,7 @@ def _stop_build_both(
         expected = 130 if interrupt else 128 + signal.SIGTERM
         assert script.wait(timeout=EXITS_WITHIN_SECONDS) == expected
         for started in blocked:
-            assert not _running(int(started.read_text()))
+            assert _ends_within(int(started.read_text()), STEP_ENDS_WITHIN_SECONDS)
         for step in later:
             assert not (directory / f"{step}-started").exists()
     finally:
@@ -498,11 +521,9 @@ def _stop_build_both(
 @pytest.mark.parametrize("jobs", ["1", "4"])
 @pytest.mark.parametrize("blocks", ["metadata", "smoke-build", "unit-suite"])
 def test_ctrl_c_stops_the_script_before_the_next_step(scratch_dir, blocks, jobs):
-    """The interrupt reaches each running step as it reaches the script; the script waits for the
-    steps to end, starts nothing more and exits. Where the interrupt comes during the builds and
-    they run at once, it comes while both run: a Windows console can stop delivering a control
-    event at a process of the group that has ended but that it still lists, so the smoke build
-    would miss an interrupt that comes as the unit tests' build ends."""
+    """The interrupt reaches each running step, from the terminal on Linux and macOS and from the
+    script on Windows; the script waits for the steps to end, starts nothing more and exits. Where
+    the interrupt comes during the builds and they run at once, it comes while both run."""
     if blocks == "smoke-build" and jobs != "1":
         blocks = "smoke-build,test-build"
     _stop_build_both(
@@ -513,6 +534,116 @@ def test_ctrl_c_stops_the_script_before_the_next_step(scratch_dir, blocks, jobs)
         grace=LONGER_THAN_THE_TEST,
         jobs=jobs,
     )
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    "step, jobs",
+    [("metadata", "1"), ("smoke-build", "1"), ("test-build", "4"), ("unit-suite", "4")],
+)
+def test_ctrl_c_that_comes_as_the_script_starts_a_step_ends_that_step(
+    scratch_dir, step, jobs
+):
+    """The interrupt comes after the script has looked for one and before the step's process
+    exists, so it can't reach the step. The script kills the step at once, starts nothing more and
+    exits."""
+    directory = scratch_dir("build-both-stand-in", create=True)
+    script = _start_build_both(
+        directory,
+        blocks=step,
+        on_signal="ends",
+        grace=LONGER_THAN_THE_TEST,
+        jobs=jobs,
+        interrupted_start=step,
+    )
+    later = LATER_STEPS[step]
+    if step == "smoke-build":
+        later = ["test-build", *later]
+    try:
+        _wait_for_step(script, directory / f"{step}-starting")
+        _send(script, interrupt=True)
+        assert script.wait(timeout=EXITS_WITHIN_SECONDS) == 130
+        assert _ends_within(
+            int((directory / f"{step}-process").read_text()), STEP_ENDS_WITHIN_SECONDS
+        )
+        for later_step in later:
+            assert not (directory / f"{later_step}-started").exists()
+    finally:
+        _end(script)
+
+
+@pytest.mark.smoke
+@pytest.mark.skipif(sys.platform == "win32", reason=NO_SIGTERM_ON_WINDOWS)
+@pytest.mark.parametrize(
+    "step, jobs",
+    [("metadata", "1"), ("smoke-build", "1"), ("test-build", "4"), ("unit-suite", "4")],
+)
+def test_sigterm_that_comes_as_the_script_starts_a_step_reaches_that_step(
+    scratch_dir, step, jobs
+):
+    """SIGTERM reaches the script alone, after it has looked for a stop and before the step's
+    process exists. The script sends it on to the step it started, which runs its cleanup before it
+    ends, starts nothing more and exits."""
+    directory = scratch_dir("build-both-stand-in", create=True)
+    script = _start_build_both(
+        directory,
+        blocks=step,
+        on_signal="cleans-up",
+        grace=LONGER_THAN_THE_TEST,
+        jobs=jobs,
+        interrupted_start=step,
+    )
+    later = LATER_STEPS[step]
+    if step == "smoke-build":
+        later = ["test-build", *later]
+    try:
+        _wait_for_step(script, directory / f"{step}-starting")
+        _send(script, interrupt=False)
+        assert script.wait(timeout=EXITS_WITHIN_SECONDS) == 128 + signal.SIGTERM
+        assert (directory / f"{step}-cleaned-up").exists()
+        for later_step in later:
+            assert not (directory / f"{later_step}-started").exists()
+    finally:
+        _end(script)
+
+
+@pytest.mark.smoke
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="on Linux and macOS the terminal's SIGINT reaches every process of the group, and "
+    "the script passes none on",
+)
+@pytest.mark.parametrize(
+    "blocks, jobs",
+    [("metadata", "1"), ("smoke-build,test-build", "4"), ("unit-suite", "4")],
+)
+def test_ctrl_c_that_reaches_the_script_alone_stops_the_steps(
+    scratch_dir, blocks, jobs
+):
+    """The interrupt reaches the script alone, as a Ctrl+C that the console delivered to no step.
+    The script passes it on to each step as Ctrl+Break, waits for the steps to end, starts nothing
+    more and exits."""
+    directory = scratch_dir("build-both-stand-in", create=True)
+    script = _start_build_both(
+        directory,
+        blocks=blocks,
+        on_signal="ends",
+        grace=LONGER_THAN_THE_TEST,
+        jobs=jobs,
+        interrupted_alone=blocks,
+    )
+    steps = blocks.split(",")
+    try:
+        assert script.wait(timeout=STARTS_WITHIN_SECONDS + EXITS_WITHIN_SECONDS) == 130
+        for step in steps:
+            assert _ends_within(
+                int((directory / f"{step}-started").read_text()),
+                STEP_ENDS_WITHIN_SECONDS,
+            )
+        for step in LATER_STEPS[steps[-1]]:
+            assert not (directory / f"{step}-started").exists()
+    finally:
+        _end(script)
 
 
 @pytest.mark.smoke
@@ -626,7 +757,7 @@ def test_a_terminated_script_exits_while_its_output_is_full_and_unread(
         _fill(filler)
         _send(script, interrupt=False)
         assert script.wait(timeout=EXITS_WITHIN_SECONDS) == 128 + signal.SIGTERM
-        assert not _running(int(blocked.read_text()))
+        assert _ends_within(int(blocked.read_text()), STEP_ENDS_WITHIN_SECONDS)
     finally:
         if script is not None:
             _end(script)
@@ -670,7 +801,7 @@ def test_a_terminated_script_exits_while_a_build_s_line_waits_for_its_output(
         _wait_for_step(script, blocked)
         _send(script, interrupt=False)
         assert script.wait(timeout=EXITS_WITHIN_SECONDS) == 128 + signal.SIGTERM
-        assert not _running(int(blocked.read_text()))
+        assert _ends_within(int(blocked.read_text()), STEP_ENDS_WITHIN_SECONDS)
         assert not (directory / "test-build-started").exists()
     finally:
         if script is not None:
@@ -893,6 +1024,107 @@ def test_the_builds_run_without_a_job_server_the_script_inherits(
             given = json.loads((directory / f"{build}-environment").read_text())
             assert set(given) == (set() if jobs == "1" else {"CARGO_MAKEFLAGS"})
             assert inherited not in given.values()
+    finally:
+        _end(script)
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("jobs", ["1", "4"])
+def test_the_builds_and_the_unit_suite_compile_through_the_compiler_wrapper(
+    scratch_dir, jobs
+):
+    """Both builds and the unit suite name the wrapper as both compiler wrappers, with the
+    repository's root: compiled into the smoke build's own target directory for the smoke build,
+    where `cargo.py` with that `--target-dir` compiles it, so either command reuses the other's
+    build, and into the target directory for the unit tests' build and the unit suite."""
+    directory = scratch_dir("build-both-stand-in", create=True)
+    script = _start_build_both(
+        directory, blocks="none", on_signal="ends", grace=SHORT, jobs=jobs
+    )
+    try:
+        assert script.wait(timeout=EXITS_WITHIN_SECONDS) == 0
+        for step in ("smoke-build", "test-build", "unit-suite"):
+            given = json.loads(
+                (directory / f"{step}-crate-flags-environment").read_text()
+            )
+            wrapper = Path(given["RUSTC_WRAPPER"])
+            assert given["RUSTC_WORKSPACE_WRAPPER"] == str(wrapper)
+            assert wrapper.is_file()
+            wrappers = (
+                directory / "target" / "smoke"
+                if step == "smoke-build"
+                else directory / "target"
+            ) / "lore-crate-flags"
+            assert wrapper.is_relative_to(wrappers)
+            assert given["LORE_CRATE_FLAGS_ROOT"] == str(conftest.REPOSITORY_ROOT)
+    finally:
+        _end(script)
+
+
+@pytest.mark.smoke
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="the failing compiler is /bin/false, which Windows lacks",
+)
+def test_a_wrapper_that_fails_to_compile_ends_the_script_before_the_builds(
+    scratch_dir, monkeypatch
+):
+    monkeypatch.setenv("RUSTC", "/bin/false")
+    directory = scratch_dir("build-both-stand-in", create=True)
+    script = _start_build_both(
+        directory, blocks="none", on_signal="ends", grace=SHORT, jobs="4"
+    )
+    try:
+        assert script.wait(timeout=EXITS_WITHIN_SECONDS) == 1
+        assert not (directory / "smoke-build-started").exists()
+        assert not (directory / "test-build-started").exists()
+    finally:
+        _end(script)
+
+
+# A compiler that writes its process ID to the file `started` names, whole before the file
+# appears, and then waits to be ended.
+BLOCKING_COMPILER = """#!{python}
+import os
+import time
+from pathlib import Path
+started = Path({started!r})
+partial = started.with_name(started.name + ".partial")
+partial.write_text(str(os.getpid()))
+os.replace(partial, started)
+time.sleep(600)
+"""
+
+
+@pytest.mark.smoke
+@pytest.mark.skipif(sys.platform == "win32", reason=NO_SIGTERM_ON_WINDOWS)
+def test_sigterm_while_the_wrapper_compiles_ends_the_compiler_before_the_builds(
+    scratch_dir, monkeypatch
+):
+    """No wrapper is compiled yet, and SIGTERM comes while the compiler runs. The script ends the
+    compiler, starts neither build and exits."""
+    directory = scratch_dir("build-both-stand-in", create=True)
+    started = directory / "compiler-started"
+    compiler = directory / "rustc"
+    compiler.write_text(
+        BLOCKING_COMPILER.format(python=sys.executable, started=str(started))
+    )
+    compiler.chmod(0o755)
+    monkeypatch.setenv("RUSTC", str(compiler))
+    script = _start_build_both(
+        directory,
+        blocks="none",
+        on_signal="ends",
+        grace=LONGER_THAN_THE_TEST,
+        jobs="4",
+    )
+    try:
+        _wait_for_step(script, started)
+        _send(script, interrupt=False)
+        assert script.wait(timeout=EXITS_WITHIN_SECONDS) == 128 + signal.SIGTERM
+        assert not _running(int(started.read_text()))
+        assert not (directory / "smoke-build-started").exists()
+        assert not (directory / "test-build-started").exists()
     finally:
         _end(script)
 

@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_storage::CorrelationHold;
@@ -210,7 +209,7 @@ impl StorageServiceV4 {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl QuicService for StorageServiceV4 {
     type ParsedRequestType = ParsedStorageRequestV4;
     type RequestParseErrorType = MessageParseError;
@@ -471,16 +470,12 @@ impl QuicService for StorageServiceV4 {
                         .await
                     }
                     crate::quic::storage_service::ParsedStorageRequest::Query(query) => {
-                        LORE_CONTEXT
-                            .scope(
-                                setup_execution(module_path!(), correlation_id, user_id),
-                                handle_query(
-                                    &query.address,
-                                    repository,
-                                    self.immutable_store.clone(),
-                                ),
-                            )
-                            .await
+                        lore_base::task_local::scope(
+                            &LORE_CONTEXT,
+                            setup_execution(module_path!(), correlation_id, user_id),
+                            handle_query(&query.address, repository, self.immutable_store.clone()),
+                        )
+                        .await
                     }
                     crate::quic::storage_service::ParsedStorageRequest::Verify(verify) => {
                         handle_verify(

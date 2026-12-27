@@ -45,6 +45,7 @@ use lore_revision::runtime::Cancellation;
 use lore_revision::util::path::RelativePath;
 
 use super::fast_forward_merge::fast_forward_merge;
+use super::fast_forward_merge::recorded_outside_wide;
 use super::instance::Edit;
 use super::instance::Instance;
 use super::instance::cherry_pick;
@@ -66,10 +67,15 @@ use super::instance::try_merge_branch;
 use super::instance::try_revert;
 use super::instance::working_tree;
 use super::instance::write;
+use super::instance::write_wide;
+use super::merge_deletions::delta_entries;
 use super::merge_moves::Conflicted;
+use super::merge_moves::Side;
 use super::merge_moves::assert_conflicted;
 use super::merge_moves::held_among;
 use super::merge_moves::nodes;
+use super::merge_moves::try_resolve_plainly;
+use super::merge_moves::try_resolve_to;
 use crate::helper::cancellable_test_execution;
 
 /// The files every fixture starts from, each holding its own path.
@@ -256,19 +262,6 @@ fn renamed_tree(content: &str) -> BTreeMap<String, Vec<u8>> {
             path => (path.to_string(), path.as_bytes().to_vec()),
         })
         .collect()
-}
-
-/// Writes [`SOURCE_FILTER_THRESHOLD`] files in directories of their own below `Wide/`, so that a
-/// branch committing them changes more paths than the threshold and a 3-way diff of it walks the
-/// target's changes unnarrowed.
-fn write_wide(instance: &Instance) {
-    for index in 0..SOURCE_FILTER_THRESHOLD {
-        write(
-            instance,
-            &format!("Wide/{}/{index}.txt", index / 500),
-            &index.to_string(),
-        );
-    }
 }
 
 /// An edit merged into a branch that renamed the file and renumbered it into any slot follows the
@@ -807,42 +800,41 @@ async fn file_history(instance: &Instance, revision: Hash, path: &str) -> Vec<Hi
         .collect()
 }
 
-/// What `kept`, a run with the file's node ID kept, leaves as the same run with the file renumbered
-/// leaves it, where the renumbered run's add at `path` pairs with nothing and joins as an add
-/// against the other side's add. The kept run joins the current branch's move of the file against
-/// that add instead. At `path`, where the current branch already holds the file, the kept run
-/// stages the file moved, keeps it staged moved once resolved as mine, records it as moved with the
-/// merge flag, and lists that move, from `path` itself, first in the file's history. The renumbered
-/// run stages the file unmoved, and modified once resolved as mine, records it as kept with an edit
-/// and the merge flag, and lists it first as kept. Checks that `kept` holds that move, and answers
-/// `kept` with these entries of the renumbered run in its place.
-fn as_renumbered_leaves(kept: &ResolvedAsMine, path: &str) -> ResolvedAsMine {
-    fn unmoved(flags: Option<&mut Vec<NodeFlags>>, into: NodeFlags) {
-        let Some([flags]) = flags.map(Vec::as_mut_slice) else {
-            panic!("one node staged at the path");
+/// Checks that `kept`, a run with the file's node ID kept, leaves the file unmoved at `path`, where
+/// the current branch already holds it and the add the run merges pairs with nothing: the run
+/// stages the file there unmoved, and modified once resolved as mine, records it as kept with an
+/// edit and the merge flag, and lists it first in the file's history as kept.
+fn assert_unmoved(kept: &ResolvedAsMine, path: &str) {
+    for (flags, modified) in [
+        (&kept.staged.staged_flags, false),
+        (&kept.resolved_flags, true),
+    ] {
+        let Some([flags]) = flags.get(path).map(Vec::as_slice) else {
+            panic!("{path}: one node staged at the path: {kept:?}");
         };
-        assert!(flags.contains(NodeFlags::StagedMove), "{flags:?}");
-        *flags = flags.difference(NodeFlags::StagedMove.difference(NodeFlags::Staged)) | into;
+        assert!(!flags.contains(NodeFlags::StagedMove), "{path}: {flags:?}");
+        assert_eq!(
+            flags.contains(NodeFlags::StagedModify),
+            modified,
+            "{path}: {flags:?}"
+        );
     }
-    let mut left = kept.clone();
-    unmoved(left.staged.staged_flags.get_mut(path), NodeFlags::empty());
-    unmoved(left.resolved_flags.get_mut(path), NodeFlags::StagedModify);
     assert_eq!(
-        left.recorded,
-        [(FileAction::Move as u16, Flags::Merge.bits())],
+        kept.recorded,
+        [(
+            FileAction::Keep as u16,
+            (Flags::Modify | Flags::Merge).bits()
+        )],
         "{path}"
     );
-    left.recorded = vec![(
-        FileAction::Keep as u16,
-        (Flags::Modify | Flags::Merge).bits(),
-    )];
-    let Some((_, action, from, _)) = left.history.first_mut() else {
+    let Some((_, action, from, _)) = kept.history.first() else {
         panic!("{path}: no history");
     };
-    assert_eq!((*action, from.as_str()), (LoreFileAction::Move, path));
-    *action = LoreFileAction::Keep;
-    from.clear();
-    left
+    assert_eq!(
+        (*action, from.as_str()),
+        (LoreFileAction::Keep, ""),
+        "{path}"
+    );
 }
 
 /// Checks that each of `renumbered`, a run with the file renumbered into the slot it names, left
@@ -858,9 +850,9 @@ fn assert_each_left<Left: std::fmt::Debug + PartialEq>(
 }
 
 /// What each renumbered run of a command leaves where `kept`, the run with the node ID kept, left
-/// its revision staged with `conflicts`: `kept` itself where `pairs`, the add at `path` pairing
-/// among the halves set aside, else what [`as_renumbered_leaves`] gives of `kept`. Checks that
-/// `kept` stopped at `conflicts`.
+/// its revision staged with `conflicts`: `kept` itself. Checks that `kept` stopped at `conflicts`,
+/// and, unless `pairs`, the add at `path` pairing among the halves set aside, that it leaves the
+/// file unmoved at `path` ([`assert_unmoved`]).
 fn expected_of(
     kept: &ResolvedAsMine,
     conflicts: &[&str],
@@ -883,11 +875,10 @@ fn expected_of(
         ),
         "{context}: {kept:?}"
     );
-    if pairs {
-        kept.clone()
-    } else {
-        as_renumbered_leaves(kept, path)
+    if !pairs {
+        assert_unmoved(kept, path);
     }
+    kept.clone()
 }
 
 /// `left` with its working trees, staged files and staged flags narrowed to the paths that start
@@ -904,82 +895,142 @@ fn at_paths(mut left: ResolvedAsMine, prefixes: &[&str]) -> ResolvedAsMine {
     left
 }
 
+/// The add at the renamed path, on the merged branch.
+const ADD_AT_THE_RENAMED_PATH: &[Edit] = &[Edit::Write("Dir/z.txt", "feature")];
+
+/// The rename of `Dir/a.txt` to the added path, on the branch merged into.
+const RENAME_TO_THE_ADDED_PATH: &[Edit] = &[Edit::Move("Dir/a.txt", "Dir/z.txt")];
+
+/// A file added on the merged branch by `feature` at the path the branch merged into renamed a
+/// file to by `main`, and renumbered it, merges as it does where the file kept its node ID: it
+/// conflicts at `conflicts` where that merge does, and, resolved as mine and committed, leaves the
+/// same working tree. `pairs` says whether `feature` also edits the old path: the halves then pair
+/// among those set aside, and the merge stages, records and lists the file in its history alike.
+/// Without that edit the add pairs with nothing, and the two runs leave all of it alike, the file
+/// unmoved at its path ([`assert_unmoved`]). `beside_feature` writes what the merged branch
+/// commits beside `feature`, such as the files of [`write_wide`], which keep the target's walk from
+/// being narrowed to the merged branch's paths. The instances' directory names start with `name`.
+async fn assert_add_at_a_renumbered_rename(
+    name: &'static str,
+    feature: &'static [Edit],
+    conflicts: &'static [&'static str],
+    main: &'static [Edit],
+    pairs: bool,
+    beside_feature: fn(&Instance),
+) {
+    let (kept, renumbered) = renumbered_runs(
+        name,
+        "Dir/z.txt",
+        &TARGETS,
+        move |instance, renumberings| async move {
+            create_branch(&instance, "feature").await;
+            beside_feature(&instance);
+            commit_edits(&instance, feature, "Feature").await;
+            switch_to(&instance, branch::DEFAULT_DEFAULT_NAME).await;
+            let before = commit_renumbered(&instance, main, "Main", renumberings).await;
+            resolved_as_mine(&instance, before, Stopping::Merge, conflicts, "Dir/z.txt").await
+        },
+    )
+    .await;
+    let context = format!("{name}: {feature:?} {main:?}");
+    let expected = expected_of(&kept, conflicts, pairs, "Dir/z.txt", &context);
+    assert_each_left(&renumbered, &expected, &context);
+}
+
 /// A file added on the merged branch at the path the branch merged into renamed a file to, and
-/// renumbered it, merges as it does where the file kept its node ID: it conflicts where that merge
-/// does, and, resolved as mine and committed, leaves the same working tree. Where the merged branch
-/// also edits the old path, the halves pair among those set aside, and the merge stages, records
-/// and lists the file in its history alike, also in a merge of [`SOURCE_FILTER_THRESHOLD`] more
-/// files, so the target's walk is not narrowed to the merged branch's paths. Without that edit the
-/// add pairs with nothing, and the renumbered run leaves what [`as_renumbered_leaves`] gives of the
-/// kept run, also where the branch merged into wrote another file at the old path, or moved the
-/// file out of a directory it deleted.
+/// renumbered it, merges as it does where the file kept its node ID
+/// ([`assert_add_at_a_renumbered_rename`]).
 #[tokio::test(flavor = "multi_thread")]
 async fn an_add_at_the_path_of_a_renumbered_rename_merges_as_without_renumbering() {
-    type Row = (
-        &'static [Edit],
-        &'static [&'static str],
-        &'static [Edit],
-        bool,
-    );
-    const ADD: &[Edit] = &[Edit::Write("Dir/z.txt", "feature")];
-    const RENAME: &[Edit] = &[Edit::Move("Dir/a.txt", "Dir/z.txt")];
-    const ROWS: [Row; 4] = [
-        (ADD, &["Dir/z.txt"], RENAME, false),
-        (
-            &[
-                Edit::Write("Dir/z.txt", "feature"),
-                Edit::Write("Dir/a.txt", "edited"),
-            ],
-            &["Dir/a.txt", "Dir/z.txt"],
-            RENAME,
-            true,
-        ),
-        (
-            ADD,
-            &["Dir/z.txt"],
-            &[
-                Edit::Move("Dir/a.txt", "Dir/z.txt"),
-                Edit::Write("Dir/a.txt", "another"),
-            ],
-            false,
-        ),
-        (
-            ADD,
-            &["Dir/z.txt"],
-            &[
-                Edit::Move("Dir/Sub/c.txt", "Dir/z.txt"),
-                Edit::Delete("Dir/Sub"),
-            ],
-            false,
-        ),
-    ];
-    for (feature, conflicts, main, pairs) in ROWS {
-        for wide in [false, true] {
-            if wide && !pairs {
-                continue;
-            }
-            let (kept, renumbered) = renumbered_runs(
-                "an_add_at_the_path_of_a_renumbered_rename_merges_as_without_renumbering",
-                "Dir/z.txt",
-                &TARGETS,
-                move |instance, renumberings| async move {
-                    create_branch(&instance, "feature").await;
-                    if wide {
-                        write_wide(&instance);
-                    }
-                    commit_edits(&instance, feature, "Feature").await;
-                    switch_to(&instance, branch::DEFAULT_DEFAULT_NAME).await;
-                    let before = commit_renumbered(&instance, main, "Main", renumberings).await;
-                    resolved_as_mine(&instance, before, Stopping::Merge, conflicts, "Dir/z.txt")
-                        .await
-                },
-            )
-            .await;
-            let context = format!("{feature:?} {main:?} wide {wide}");
-            let expected = expected_of(&kept, conflicts, pairs, "Dir/z.txt", &context);
-            assert_each_left(&renumbered, &expected, &context);
-        }
-    }
+    assert_add_at_a_renumbered_rename(
+        "an_add_at_the_path_of_a_renumbered_rename_merges_as_without_renumbering",
+        ADD_AT_THE_RENAMED_PATH,
+        &["Dir/z.txt"],
+        RENAME_TO_THE_ADDED_PATH,
+        false,
+        |_| {},
+    )
+    .await;
+}
+
+/// The merged branch's add at the renamed path and edit of the old path.
+const ADD_AND_EDIT_OF_THE_OLD_PATH: &[Edit] = &[
+    Edit::Write("Dir/z.txt", "feature"),
+    Edit::Write("Dir/a.txt", "edited"),
+];
+
+/// An add at the path of a renumbered rename, with an edit of the old path on the merged branch,
+/// pairs the halves and merges as it does where the file kept its node ID
+/// ([`assert_add_at_a_renumbered_rename`]).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_add_and_an_edit_of_the_old_path_merge_against_a_renumbered_rename_as_without_renumbering()
+ {
+    assert_add_at_a_renumbered_rename(
+        "an_add_and_an_edit_of_the_old_path_merge_against_a_renumbered_rename_as_without_renumbering",
+        ADD_AND_EDIT_OF_THE_OLD_PATH,
+        &["Dir/a.txt", "Dir/z.txt"],
+        RENAME_TO_THE_ADDED_PATH,
+        true,
+        |_| {},
+    )
+    .await;
+}
+
+/// An add at the path of a renumbered rename, with an edit of the old path on the merged branch,
+/// pairs the halves and merges as it does where the file kept its node ID also in a merge wide
+/// enough that the target's walk is not narrowed to the merged branch's paths
+/// ([`assert_add_at_a_renumbered_rename`]).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wide_merge_of_an_add_and_an_edit_against_a_renumbered_rename_merges_as_without_renumbering()
+ {
+    assert_add_at_a_renumbered_rename(
+        "a_wide_merge_of_an_add_and_an_edit_against_a_renumbered_rename_merges_as_without_renumbering",
+        ADD_AND_EDIT_OF_THE_OLD_PATH,
+        &["Dir/a.txt", "Dir/z.txt"],
+        RENAME_TO_THE_ADDED_PATH,
+        true,
+        |instance| write_wide(instance, SOURCE_FILTER_THRESHOLD),
+    )
+    .await;
+}
+
+/// An add at the path of a renumbered rename merges as it does where the file kept its node ID
+/// where the branch merged into wrote another file at the old path
+/// ([`assert_add_at_a_renumbered_rename`]).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_add_at_a_renumbered_rename_beside_a_new_file_at_the_old_path_merges_as_without_renumbering()
+ {
+    assert_add_at_a_renumbered_rename(
+        "an_add_at_a_renumbered_rename_beside_a_new_file_at_the_old_path_merges_as_without_renumbering",
+        ADD_AT_THE_RENAMED_PATH,
+        &["Dir/z.txt"],
+        &[
+            Edit::Move("Dir/a.txt", "Dir/z.txt"),
+            Edit::Write("Dir/a.txt", "another"),
+        ],
+        false,
+        |_| {},
+    )
+    .await;
+}
+
+/// An add at the path of a renumbered rename merges as it does where the file kept its node ID
+/// where the branch merged into moved the file out of a directory it deleted
+/// ([`assert_add_at_a_renumbered_rename`]).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_add_at_a_renumbered_rename_out_of_a_deleted_directory_merges_as_without_renumbering() {
+    assert_add_at_a_renumbered_rename(
+        "an_add_at_a_renumbered_rename_out_of_a_deleted_directory_merges_as_without_renumbering",
+        ADD_AT_THE_RENAMED_PATH,
+        &["Dir/z.txt"],
+        &[
+            Edit::Move("Dir/Sub/c.txt", "Dir/z.txt"),
+            Edit::Delete("Dir/Sub"),
+        ],
+        false,
+        |_| {},
+    )
+    .await;
 }
 
 /// A file added on the merged branch at the path at which the branch merged into holds a file an
@@ -988,8 +1039,8 @@ async fn an_add_at_the_path_of_a_renumbered_rename_merges_as_without_renumbering
 /// first added a file of its own, so the merge stored the file under another node ID, with no test
 /// point armed. Where the merged branch also edits the file at its old path, the halves pair among
 /// those set aside, and the merge, resolved as mine and committed, stages, records and lists the
-/// file in its history alike. Without that edit the add pairs with nothing, and the renumbered run
-/// leaves what [`as_renumbered_leaves`] gives of the kept run.
+/// file in its history alike. Without that edit the add pairs with nothing, and the two runs leave
+/// all of it alike, the file unmoved at its path ([`assert_unmoved`]).
 #[tokio::test(flavor = "multi_thread")]
 async fn an_add_at_the_path_of_a_file_an_earlier_merge_stored_under_another_node_id_merges_as_without_renumbering()
  {
@@ -1060,8 +1111,8 @@ async fn an_add_at_the_path_of_a_file_an_earlier_merge_stored_under_another_node
 /// It conflicts where the cherry-pick with the node ID kept does. Where the picked revision also
 /// edits `Dir/q.txt`, the halves pair among those set aside, and the cherry-pick, resolved as mine
 /// and committed, stages, records and lists the file in its history alike. Without that edit the
-/// add pairs with nothing, and the renumbered run leaves what [`as_renumbered_leaves`] gives of the
-/// kept run, also where main edits the file after the feature branch merged it.
+/// add pairs with nothing, and the two runs leave all of it alike, the file unmoved at its path
+/// ([`assert_unmoved`]), also where main edits the file after the feature branch merged it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cherry_picked_add_at_the_path_of_a_file_an_earlier_merge_stored_under_another_node_id_picks_as_without_renumbering()
  {
@@ -1140,8 +1191,8 @@ async fn a_cherry_picked_add_at_the_path_of_a_file_an_earlier_merge_stored_under
 /// node ID: it conflicts where that revert does. Where the reverted revision also edited the
 /// renamed file at its old path, the halves pair among those set aside, and the revert, resolved as
 /// mine and committed, stages, records and lists the file in its history alike. Without that edit
-/// the add pairs with nothing, and the renumbered run leaves what [`as_renumbered_leaves`] gives of
-/// the kept run.
+/// the add pairs with nothing, and the two runs leave all of it alike, the file unmoved at its path
+/// ([`assert_unmoved`]).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reverted_delete_at_the_path_of_a_renumbered_rename_reverts_as_without_renumbering() {
     const DELETE: &[Edit] = &[Edit::Delete("Dir/b.txt")];
@@ -1697,7 +1748,7 @@ async fn a_delete_against_a_renumbered_move_onto_a_like_files_path_conflicts_in_
             )
             .await;
             create_branch(&instance, "feature").await;
-            write_wide(&instance);
+            write_wide(&instance, SOURCE_FILTER_THRESHOLD);
             commit_edits(&instance, &[Edit::Delete("Dir/a.txt")], "Feature").await;
             switch_to(&instance, branch::DEFAULT_DEFAULT_NAME).await;
             let before = commit_renumbered(
@@ -1725,48 +1776,101 @@ async fn a_delete_against_a_renumbered_move_onto_a_like_files_path_conflicts_in_
     );
 }
 
+/// An edit merged into a branch that renamed the file to a path the merged branch doesn't change,
+/// and renumbered it, follows the rename with no conflict, in a merge of the edit alone and in one
+/// of [`SOURCE_FILTER_THRESHOLD`] more files, whose 3-way diff walks the target unscoped and drops
+/// the add at the new path, outside the merged branch's paths. In both, the extra walk covers the
+/// diff's whole scope and finds the add by the file's ID, and both merges record the same outside
+/// `Wide/`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_follows_a_renumbered_rename_out_of_the_merged_branchs_paths_in_a_narrow_and_a_wide_merge()
+ {
+    let mut recorded = Vec::new();
+    for wide in [false, true] {
+        let (left, outside_wide) = run(
+            "an_edit_follows_a_renumbered_rename_out_of_the_merged_branchs_paths_in_a_narrow_and_a_wide_merge",
+            &TREE,
+            move |instance| async move {
+                create_branch(&instance, "feature").await;
+                if wide {
+                    write_wide(&instance, SOURCE_FILTER_THRESHOLD);
+                }
+                commit_edits(&instance, &[Edit::Write("Dir/a.txt", "edited")], "Feature").await;
+                switch_to(&instance, branch::DEFAULT_DEFAULT_NAME).await;
+                let before = commit_renumbered(
+                    &instance,
+                    &[Edit::Move("Dir/a.txt", "Dir/z.txt")],
+                    "Main",
+                    renaming("Dir/z.txt", RenumberTarget::FreshBlock),
+                )
+                .await;
+                let merged = try_merge_branch(&instance, "feature").await;
+                assert!(merged.is_ok(), "wide {wide}: {merged:?}");
+                let mut left = outcome(&instance, before).await;
+                left.tree.retain(|path, _| !path.starts_with("Wide/"));
+                let merged = current(&instance).await;
+                let delta = delta(&instance, merged).await;
+                (left, recorded_outside_wide(&instance, merged, &delta).await)
+            },
+        )
+        .await;
+        assert!(
+            left.committed,
+            "wide {wide}: {:?}",
+            left.staged.map(|(conflicts, _)| conflicts)
+        );
+        assert_eq!(left.tree, renamed_tree("edited"), "wide {wide}");
+        recorded.push(outside_wide);
+    }
+    assert_eq!(recorded[1], recorded[0], "wide against narrow");
+}
+
+/// Edits of one file on both branches, where one branch renamed the file, or its directory: the
+/// feature branch's edits, main's, and the path of the file that main renumbers. Main renames the
+/// file, or its directory, in the first two, and the feature branch renames it, or renames its
+/// directory only in case, in the other two.
+const EDITED_WHERE_ONE_RENAMED: [(&[Edit], &[Edit], &str); 4] = [
+    (
+        &[Edit::Write("Dir/a.txt", "feature")],
+        &[
+            Edit::Move("Dir/a.txt", "Dir/z.txt"),
+            Edit::Write("Dir/z.txt", "main"),
+        ],
+        "Dir/z.txt",
+    ),
+    (
+        &[Edit::Write("Dir/Sub/c.txt", "feature")],
+        &[
+            Edit::Move("Dir/Sub", "Dir/Zub"),
+            Edit::Write("Dir/Zub/c.txt", "main"),
+        ],
+        "Dir/Zub/c.txt",
+    ),
+    (
+        &[
+            Edit::Move("Dir/a.txt", "Dir/z.txt"),
+            Edit::Write("Dir/z.txt", "feature"),
+        ],
+        &[Edit::Write("Dir/a.txt", "main")],
+        "Dir/a.txt",
+    ),
+    (
+        &[
+            Edit::Move("Dir/Sub", "Dir/sub"),
+            Edit::Write("Dir/sub/c.txt", "feature"),
+        ],
+        &[Edit::Write("Dir/Sub/c.txt", "main")],
+        "Dir/Sub/c.txt",
+    ),
+];
+
 /// Edits of one file on both branches, where the branch merged into renamed the file, or its
 /// directory, and renumbered it, conflict as they do where the file kept its node ID; and so do an
 /// edit and a rename, or a case-only rename of the file's directory, merged into a branch that
 /// edited the file and renumbered it.
 #[tokio::test(flavor = "multi_thread")]
 async fn edits_on_both_branches_conflict_as_without_renumbering_where_one_renamed() {
-    type Case = (&'static [Edit], &'static [Edit], &'static str);
-    const CASES: [Case; 4] = [
-        (
-            &[Edit::Write("Dir/a.txt", "feature")],
-            &[
-                Edit::Move("Dir/a.txt", "Dir/z.txt"),
-                Edit::Write("Dir/z.txt", "main"),
-            ],
-            "Dir/z.txt",
-        ),
-        (
-            &[Edit::Write("Dir/Sub/c.txt", "feature")],
-            &[
-                Edit::Move("Dir/Sub", "Dir/Zub"),
-                Edit::Write("Dir/Zub/c.txt", "main"),
-            ],
-            "Dir/Zub/c.txt",
-        ),
-        (
-            &[
-                Edit::Move("Dir/a.txt", "Dir/z.txt"),
-                Edit::Write("Dir/z.txt", "feature"),
-            ],
-            &[Edit::Write("Dir/a.txt", "main")],
-            "Dir/a.txt",
-        ),
-        (
-            &[
-                Edit::Move("Dir/Sub", "Dir/sub"),
-                Edit::Write("Dir/sub/c.txt", "feature"),
-            ],
-            &[Edit::Write("Dir/Sub/c.txt", "main")],
-            "Dir/Sub/c.txt",
-        ),
-    ];
-    for (feature, main, renumbered) in CASES {
+    for (feature, main, renumbered) in EDITED_WHERE_ONE_RENAMED {
         let kept = renumbered_as_kept(
             "edits_on_both_branches_conflict_as_without_renumbering_where_one_renamed",
             renumbered,
@@ -1781,6 +1885,78 @@ async fn edits_on_both_branches_conflict_as_without_renumbering_where_one_rename
                 .is_some_and(|(conflicts, _)| conflicts.len() == 1),
             "{feature:?} into {main:?}: {kept:?}"
         );
+    }
+}
+
+/// What a merge left once its one conflict was resolved and the merge committed: the working tree,
+/// the files the merge revision holds, the entries its delta records, sorted, as
+/// [`delta_entries`] gives them, and the history of each file it holds, with its path.
+#[derive(Debug, PartialEq)]
+struct ResolvedConflict {
+    tree: BTreeMap<String, Vec<u8>>,
+    files: Vec<String>,
+    recorded: Vec<(u16, String, u16, bool)>,
+    histories: Vec<(String, Vec<HistoryEntry>)>,
+}
+
+/// Edits of one file on both branches, where one branch renamed the file, or the branch merged
+/// into renamed its directory, to another name, and the branch merged into renumbered the file,
+/// resolve as they do where the file kept its node ID: the resolve as mine, as theirs, or as the
+/// working tree holds it after an edit by hand goes through, and, committed, the merge leaves the
+/// same working tree and files, records the same delta, and lists the same history for each file.
+#[tokio::test(flavor = "multi_thread")]
+async fn edits_on_both_branches_resolve_as_without_renumbering_where_one_renamed() {
+    for &(feature, main, renumbered) in &EDITED_WHERE_ONE_RENAMED[..3] {
+        for side in [Some(Side::Mine), Some(Side::Theirs), None] {
+            renumbered_as_kept(
+                "edits_on_both_branches_resolve_as_without_renumbering_where_one_renamed",
+                renumbered,
+                &TARGETS,
+                move |instance, renumberings| async move {
+                    let (_, _, before) = branches(&instance, feature, main, renumberings).await;
+                    let merged = try_merge_branch(&instance, "feature").await;
+                    assert!(merged.is_ok(), "{merged:?}");
+                    let (conflicts, _) = outcome(&instance, before)
+                        .await
+                        .staged
+                        .expect("the merge stays pending");
+                    let [conflict] = conflicts.as_slice() else {
+                        panic!("{feature:?} into {main:?}: {conflicts:?}");
+                    };
+                    if let Some(side) = side {
+                        try_resolve_to(&instance, &[conflict], side)
+                            .await
+                            .expect("the resolve goes through");
+                    } else {
+                        write(&instance, conflict, "by hand");
+                        try_resolve_plainly(&instance, &[conflict])
+                            .await
+                            .expect("the resolve goes through");
+                    }
+                    let committed = commit(&instance, "Resolved")
+                        .await
+                        .expect("the resolved merge commits");
+                    let held = nodes(&instance, committed).await;
+                    let mut recorded = delta_entries(&instance, committed).await;
+                    recorded.sort();
+                    let mut histories = Vec::new();
+                    for (path, node) in &held {
+                        if node.is_file() {
+                            let history = file_history(&instance, committed, path).await;
+                            histories.push((path.clone(), history));
+                        }
+                    }
+                    histories.sort_by(|(path, _), (other, _)| path.cmp(other));
+                    ResolvedConflict {
+                        tree: working_tree(&instance.path),
+                        files: held_among(&held).1,
+                        recorded,
+                        histories,
+                    }
+                },
+            )
+            .await;
+        }
     }
 }
 
@@ -2240,9 +2416,10 @@ async fn a_restart_under_a_view_that_leaves_out_a_renumbered_renames_path_restar
 /// A restart under a view finds the conflicts the merge found where the merged branch moved
 /// `Dir/a.txt` into `Dir/Sub`, which the view leaves out, and the branch merged into edited it. The
 /// merge's diff grafts `Dir/Sub` where that branch left it as it was, and the edit conflicts with a
-/// delete; it walks `Dir/Sub` where that branch changed it, and the edit follows the move. With the
-/// file resolved as mine where the merge left it in conflict, restarting `Dir/a.txt` leaves that path
-/// as the merge left it, in the working tree and the staged revision.
+/// delete; it walks `Dir/Sub` where that branch changed it, and the edit follows the move. Where the
+/// merge left the file in conflict, a resolve as mine, which would keep the file `Dir/Sub/x.txt`
+/// holds as well, is refused, and with the file resolved as theirs, restarting `Dir/a.txt` leaves
+/// that path as the merge left it, in the working tree and the staged revision.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restart_under_a_view_finds_the_conflicts_the_merge_found_for_a_move_out_of_the_view() {
     const FEATURE: [Edit; 2] = [
@@ -2282,13 +2459,23 @@ async fn a_restart_under_a_view_finds_the_conflicts_the_merge_found_for_a_move_o
                     "{main:?}: the merge conflicts at Dir/a.txt where it grafts Dir/Sub"
                 );
                 if grafted {
-                    branch::merge::merge_resolve_mine(
+                    let mine = branch::merge::merge_resolve_mine(
+                        instance.repository.clone(),
+                        &instance.write_token,
+                        named(&instance, "Dir/a.txt"),
+                    )
+                    .await;
+                    assert!(
+                        mine.as_ref().is_err_and(|err| err.is_not_supported()),
+                        "{main:?}: a resolve as mine keeping the file Dir/Sub/x.txt holds: {mine:?}"
+                    );
+                    branch::merge::merge_resolve_theirs(
                         instance.repository.clone(),
                         &instance.write_token,
                         named(&instance, "Dir/a.txt"),
                     )
                     .await
-                    .expect("Failed to resolve as mine");
+                    .expect("Failed to resolve as theirs");
                 }
                 if !grafted {
                     assert_eq!(

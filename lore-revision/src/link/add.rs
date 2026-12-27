@@ -15,8 +15,6 @@ use crate::errors::InvalidArguments;
 use crate::event;
 use crate::filter::FilterMode;
 use crate::fs::filesystem_provider::FileInfo;
-use crate::fs::filesystem_provider::InstanceReadOperation;
-use crate::fs::filesystem_provider::InstanceWriteOperation;
 use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::with_write_operation;
 use crate::interface::LoreFileAction;
@@ -546,6 +544,28 @@ pub async fn add(
     .send();
 
     Ok(())
+}
+
+/// [`add`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn add_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    link_path: RelativePath,
+    link_identifier: String,
+    source_path: RelativePath,
+    pin: Option<String>,
+    disable_branching: bool,
+) -> impl Future<Output = Result<(), LinkError>> + Send + '_ {
+    add(
+        repository,
+        token,
+        link_path,
+        link_identifier,
+        source_path,
+        pin,
+        disable_branching,
+    )
 }
 
 /// The repository `link_identifier` names: a URL, or a bare name or ID.

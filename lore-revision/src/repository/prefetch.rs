@@ -668,14 +668,25 @@ impl InFlight {
                 if stop() {
                     break;
                 }
-                let spawned = &mut self.blocks;
-                lore_spawn!(
-                    spawned,
-                    warm_block(fetch.clone(), block, metadata, stop.clone())
-                );
+                self.spawn_warm_block(fetch, block, metadata, stop);
             }
             Ok(())
         }
+    }
+
+    /// Spawns [`warm_block`] for `block` and `metadata` into the fetches in flight.
+    fn spawn_warm_block(
+        &mut self,
+        fetch: &WarmFetch,
+        block: Address,
+        metadata: Option<Address>,
+        stop: &StopWhen,
+    ) {
+        let spawned = &mut self.blocks;
+        lore_spawn!(
+            spawned,
+            warm_block(fetch.clone(), block, metadata, stop.clone())
+        );
     }
 
     /// Ends the fetches in flight, so that no fetch task outlives the warm-up: waits for every one
@@ -915,6 +926,19 @@ pub fn prefetch_changed_node_blocks(
         tracker,
         BLOCKS_IN_FLIGHT,
     )
+}
+
+/// [`prefetch_changed_node_blocks`] for cross-crate use on a per-request path.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn prefetch_changed_node_blocks_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    local: Arc<dyn ImmutableStore>,
+    state: Hash,
+    against: Vec<Hash>,
+    max_blocks: usize,
+    tracker: Arc<PrefetchTracker>,
+) -> impl Future<Output = ()> + Send + 'static {
+    prefetch_changed_node_blocks(repository, local, state, against, max_blocks, tracker)
 }
 
 /// [`prefetch_changed_node_blocks`], comparing the blocks with `local` `chunk` at a time.

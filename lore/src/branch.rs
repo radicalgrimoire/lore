@@ -113,7 +113,7 @@ fn create_local(
             let id: Option<&str> = (&args.id).into();
             let id = id.and_then(|s| s.parse().ok());
 
-            lore_revision::branch::create::create(
+            lore_revision::branch::create::create_stacked_in_debug(
                 repository,
                 &token,
                 branch,
@@ -264,7 +264,7 @@ fn diff_local(
         let path = args.path.to_string();
         let auto_resolve = args.auto_resolve != 0;
         if args.file_diff == 0 {
-            Either::Left(lore_revision::branch::diff::diff(
+            Either::Left(lore_revision::branch::diff::diff_stacked_in_debug(
                 repository,
                 source,
                 target,
@@ -272,7 +272,7 @@ fn diff_local(
                 auto_resolve,
             ))
         } else {
-            Either::Right(Box::pin(lore_revision::branch::diff::diff_with_patches(
+            Either::Right(lore_revision::branch::diff::diff_with_patches_boxed(
                 repository,
                 source,
                 target,
@@ -283,7 +283,7 @@ fn diff_local(
                     args.ignore_whitespace_eol,
                     args.ignore_whitespace_inline,
                 ),
-            )))
+            ))
         }
     })
 }
@@ -461,11 +461,13 @@ fn merge_start_local(
                     metadata,
                 };
 
-                let branch = branch::resolve(repository.clone(), args.branch.as_str())
-                    .await
-                    .forward::<MergeError>("resolving branch")?;
+                let branch =
+                    branch::resolve_stacked_in_debug(repository.clone(), args.branch.as_str())
+                        .await
+                        .forward::<MergeError>("resolving branch")?;
 
-                branch::merge::merge_start(repository, &token, branch.id, options).await
+                branch::merge::merge_start_boxed_in_debug(repository, &token, branch.id, options)
+                    .await
             }
         },
     ))
@@ -545,7 +547,13 @@ fn merge_abort_local(
             };
             let ignore_links = args.ignore_links != 0;
             async move {
-                branch::merge::branch_merge_abort(repository, &token, link, ignore_links).await
+                branch::merge::branch_merge_abort_boxed_in_debug(
+                    repository,
+                    &token,
+                    link,
+                    ignore_links,
+                )
+                .await
             }
         },
     ))
@@ -597,7 +605,7 @@ fn merge_conflicts_list_local(
         callback,
         args,
         merge_conflicts_list,
-        move |repository, _args| async move { branch::merge::merge_conflicts_list(repository).await },
+        move |repository, _args| branch::merge::merge_conflicts_list_boxed_in_debug(repository),
     )
 }
 
@@ -651,7 +659,8 @@ fn merge_unresolve_local(
         args,
         merge_unresolve,
         move |repository, token, args| async move {
-            branch::merge::branch_merge_unresolve(repository, &token, args.paths).await
+            branch::merge::branch_merge_unresolve_boxed_in_debug(repository, &token, args.paths)
+                .await
         },
     ))
 }
@@ -765,11 +774,13 @@ fn merge_into_local(
                     )?,
                 };
 
-                let branch = branch::resolve(repository.clone(), args.branch.as_str())
-                    .await
-                    .forward::<MergeError>("resolving branch")?;
+                let branch =
+                    branch::resolve_stacked_in_debug(repository.clone(), args.branch.as_str())
+                        .await
+                        .forward::<MergeError>("resolving branch")?;
 
-                branch::merge::merge_into(repository, &token, branch.id, options).await
+                branch::merge::merge_into_boxed_in_debug(repository, &token, branch.id, options)
+                    .await
             }
         },
     )
@@ -826,7 +837,7 @@ fn merge_restart_local(
         args,
         merge_restart,
         move |repository, token, args| async move {
-            branch::merge::merge_restart(repository, &token, args.paths).await
+            branch::merge::merge_restart_boxed_in_debug(repository, &token, args.paths).await
         },
     ))
 }
@@ -881,7 +892,7 @@ fn merge_resolve_local(
         args,
         merge_resolve,
         move |repository, token, args| async move {
-            branch::merge::branch_merge_resolve(repository, &token, args.paths).await
+            branch::merge::branch_merge_resolve_boxed_in_debug(repository, &token, args.paths).await
         },
     ))
 }
@@ -936,7 +947,7 @@ fn merge_resolve_mine_local(
         args,
         merge_resolve_mine,
         move |repository, token, args| async move {
-            branch::merge::merge_resolve_mine(repository, &token, args.paths).await
+            branch::merge::merge_resolve_mine_boxed_in_debug(repository, &token, args.paths).await
         },
     ))
 }
@@ -991,7 +1002,7 @@ fn merge_resolve_theirs_local(
         args,
         merge_resolve_theirs,
         move |repository, token, args| async move {
-            branch::merge::merge_resolve_theirs(repository, &token, args.paths).await
+            branch::merge::merge_resolve_theirs_boxed_in_debug(repository, &token, args.paths).await
         },
     ))
 }
@@ -1157,7 +1168,7 @@ fn switch_local(
                 bare: args.bare != 0,
             };
 
-            repository::branch_switch(repository, &token, branch, options).await
+            repository::branch_switch_boxed_in_debug(repository, &token, branch, options).await
         },
     ))
 }
@@ -1212,9 +1223,10 @@ fn protect_local(
         protect,
         move |repository, _token, args| async move {
             branch::require_online_for_protect()?;
-            let branch = branch::resolve(repository.clone(), args.branch.as_str()).await?;
+            let branch =
+                branch::resolve_stacked_in_debug(repository.clone(), args.branch.as_str()).await?;
 
-            branch::protect(repository, branch.id).await
+            branch::protect_stacked_in_debug(repository, branch.id).await
         },
     )
 }
@@ -1269,9 +1281,10 @@ fn unprotect_local(
         unprotect,
         move |repository, _token, args| async move {
             branch::require_online_for_protect()?;
-            let branch = branch::resolve(repository.clone(), args.branch.as_str()).await?;
+            let branch =
+                branch::resolve_stacked_in_debug(repository.clone(), args.branch.as_str()).await?;
 
-            branch::unprotect(repository, branch.id).await
+            branch::unprotect_stacked_in_debug(repository, branch.id).await
         },
     )
 }
@@ -1352,7 +1365,7 @@ async fn archive_impl(
     repository: Arc<RepositoryContext>,
     args: LoreBranchArchiveArgs,
 ) -> Result<(), BranchError> {
-    let branch = branch::resolve(repository.clone(), args.branch.as_str()).await?;
+    let branch = branch::resolve_stacked_in_debug(repository.clone(), args.branch.as_str()).await?;
 
     let layer_scope =
         CascadeScope::new(&args.layer, args.include_layers, "layer", "include_layers")?;
@@ -1374,7 +1387,10 @@ async fn archive_impl(
         if execution_context().globals().local() {
             Either::Left(std::future::ready(Ok(false)))
         } else {
-            Either::Right(branch::archive_remote(&repository, branch.id))
+            Either::Right(branch::archive_remote_stacked_in_debug(
+                &repository,
+                branch.id,
+            ))
         }
     };
     let (local_archive, remote_archive) =
@@ -1490,7 +1506,7 @@ async fn archive_in_repositories(repositories: Vec<Arc<RepositoryContext>>, bran
 
     for repository in repositories {
         lore_debug!("Attempt archive of branch in {}", repository.id);
-        if let Err(err) = branch::delete(repository.clone(), branch).await
+        if let Err(err) = branch::delete_stacked_in_debug(repository.clone(), branch).await
             && !err.is_branch_not_found()
         {
             lore_warn!(
@@ -1499,7 +1515,9 @@ async fn archive_in_repositories(repositories: Vec<Arc<RepositoryContext>>, bran
             );
         }
 
-        if archive_remote && let Err(err) = branch::archive_remote(&repository, branch).await {
+        if archive_remote
+            && let Err(err) = branch::archive_remote_stacked_in_debug(&repository, branch).await
+        {
             lore_warn!(
                 "Failed to archive branch {branch} on the remote of repository {}: {err}",
                 repository.id
@@ -1567,7 +1585,7 @@ async fn reset_impl(
     token: &RepositoryWriteToken,
     args: LoreBranchResetArgs,
 ) -> Result<(), ResetError> {
-    branch::reset::reset(
+    branch::reset::reset_boxed_in_debug(
         repository,
         token,
         args.branch.to_string(),
@@ -1639,7 +1657,7 @@ async fn latest_list_impl(
         limit: args.limit,
     };
 
-    branch::latest::list(repository, options).await
+    branch::latest::list_stacked_in_debug(repository, options).await
 }
 
 // --- Branch metadata commands ---
@@ -1681,7 +1699,7 @@ async fn resolve_branch_id_or_current(
         return Ok(current_branch);
     }
 
-    match branch::resolve(repository, branch).await {
+    match branch::resolve_stacked_in_debug(repository, branch).await {
         Ok(status) => Ok(status.id),
         Err(err) if lore_base::error::is_refusal(&err) => Err(err).forward_any("resolving branch"),
         Err(_err) => Err(BranchMetadataError::from(

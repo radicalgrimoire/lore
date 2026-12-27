@@ -16,8 +16,6 @@ use crate::errors::*;
 use crate::event;
 use crate::find;
 use crate::fs::filesystem_provider::FilesystemDiffIntent;
-use crate::fs::filesystem_provider::InstanceReadOperation;
-use crate::fs::filesystem_provider::InstanceWriteOperation;
 use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::with_write_operation;
 use crate::interface::LoreString;
@@ -533,6 +531,26 @@ pub async fn add(
     Ok(())
 }
 
+/// [`add`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn add_boxed_in_debug<'a>(
+    repository: Arc<RepositoryContext>,
+    token: &'a RepositoryWriteToken,
+    mount_path: RelativePath,
+    source_repository: RepositoryId,
+    source_path: RelativePath,
+    metadata: Option<&'a str>,
+) -> impl Future<Output = Result<(), LayerError>> + Send + 'a {
+    add(
+        repository,
+        token,
+        mount_path,
+        source_repository,
+        source_path,
+        metadata,
+    )
+}
+
 /// Find the index of a configured layer matching `mount_path`. When
 /// `source_repository` is zero, ambiguity (multiple layers sharing the mount
 /// path) is reported as `InvalidArguments`; otherwise an exact match on both
@@ -720,6 +738,18 @@ pub async fn remove(
     Ok(())
 }
 
+/// [`remove`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn remove_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    mount_path: RelativePath,
+    source_repository: RepositoryId,
+    purge: bool,
+) -> impl Future<Output = Result<(), LayerError>> + Send + '_ {
+    remove(repository, token, mount_path, source_repository, purge)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn walk_layer_subtree<'a>(
     operation: &'a InstanceWriteOperationImpl,
@@ -808,6 +838,14 @@ fn walk_layer_subtree<'a>(
 pub async fn list(repository: Arc<RepositoryContext>) -> Result<Vec<Layer>, LayerError> {
     let config = load_config(layer_config_path(&repository)?).await?;
     Ok(config.layers)
+}
+
+/// [`list`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn list_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+) -> impl Future<Output = Result<Vec<Layer>, LayerError>> + Send + 'static {
+    list(repository)
 }
 
 /// The mount paths of `layers`, for routing a path to the layer that owns it and

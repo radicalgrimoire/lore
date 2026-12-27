@@ -11,8 +11,6 @@ use serde::Serialize;
 use crate::errors::*;
 use crate::event;
 use crate::fs::filesystem_provider::FileInfo;
-use crate::fs::filesystem_provider::InstanceReadOperation;
-use crate::fs::filesystem_provider::InstanceWriteOperation;
 use crate::fs::filesystem_provider::set_file_to_node;
 use crate::fs::filesystem_provider::with_write_operation;
 use crate::immutable;
@@ -390,4 +388,16 @@ pub async fn write_address(
     .send();
 
     Ok(())
+}
+
+/// [`write_address`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn write_address_stacked_in_debug<'a>(
+    repository: Arc<RepositoryContext>,
+    token: Option<&'a RepositoryWriteToken>,
+    address: String,
+    output: String,
+    options: WriteAddressOptions,
+) -> impl Future<Output = Result<(), WriteError>> + Send + 'a {
+    write_address(repository, token, address, output, options)
 }

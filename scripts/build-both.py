@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: MIT
 """Build the smoke binaries and the unit tests at once, within one job limit.
 
-The smoke tests run the `lore` and `loreserver` binaries as they ship, with no test hook; the unit
-tests need the crates' test hooks. Cargo locks the `release` directory of a target directory for
+The smoke tests run the `lore` and `loreserver` binaries without test hooks; the unit tests
+need the crates' test hooks. Cargo locks the `release` directory of a target directory for
 the whole of a build, so in one target directory a second release build starts only when the first
 has finished. This script runs the two builds side by side, in two target directories:
 
@@ -14,9 +14,17 @@ has finished. This script runs the two builds side by side, in two target direct
 - the unit tests, `cargo test --release --no-run`, in the target directory itself, from where
   `cargo unit`, which builds what `cargo test --release` builds, runs them.
 
+Both builds, and the `cargo unit` of `--unit`, compile the workspace's crates through the compiler
+wrapper `scripts/lore-crate-flags/lore-crate-flags.rs`, with the environment
+`scripts/lore-crate-flags/cargo.py` gives them, as `python3 scripts/lore-crate-flags/cargo.py`
+runs a cargo command: the smoke build with the wrapper compiled into its own target directory, as
+`cargo.py` compiles it for a command with that `--target-dir`, so that cargo reuses one build
+for the other. Where the wrapper isn't compiled yet, the script compiles it first, as a process it
+started, which a signal stops as it stops a build.
+
 Both cargo processes take their jobs from one job server, which this script creates with the job
 limit: `--jobs`, else `CARGO_BUILD_JOBS`, else `build.jobs` in the cargo configuration files cargo
-reads in the repository's root (not in the files they include), each read as cargo reads it (a
+reads in the repository's root and the files they include, each read as cargo reads it (a
 negative number leaves that many processors free), else the processors available to the process
 (its CPU affinity, and on Linux the CPU quotas of its cgroup and of those above it), at most
 4096. Cargo joins a job server it inherits through `CARGO_MAKEFLAGS` (the GNU make protocol), and
@@ -40,14 +48,19 @@ a test file or node ID in `scripts/test/`, the suite runs those in place of the 
 The exit status is the smoke build's where it failed, else the unit tests' build's, else the unit
 suite's, else the smoke suite's, else 0; a process a signal ended counts as 128 plus the signal.
 
-Ctrl+C, and Ctrl+Break on Windows, reaches the running cargo or pytest from the terminal as it
-reaches the script, and each ends as it sees fit (the smoke suite stops its servers first). The
-script starts nothing more, waits up to 30 seconds for every process it started to end, kills those
-left, and exits with 130. On SIGTERM it terminates every process it started, waits and kills in the
-same way, and exits with 143. Output whose reader has stopped reading doesn't hold up a stop: the
-script writes its messages, and relays the builds' output, from threads that hold no lock its
-exit needs, waits for them only where it also looks for a stop, and signals and kills before it
-says so.
+Ctrl+C, and Ctrl+Break on Windows, stops the running cargo or pytest, and each ends as it sees fit
+(the smoke suite stops its servers first). On Linux and macOS the terminal's SIGINT reaches them as
+it reaches the script. On Windows each process the script starts runs in a process group of its
+own, which a console's Ctrl+C doesn't reach, and the script sends it Ctrl+Break: a console can
+stop delivering an event at a process that has ended but that it still lists, and the processes
+listed after that one then miss it. A Ctrl+Break pressed at the console reaches them as well, so
+they get it twice. If Ctrl+C or Ctrl+Break stops the script while the script starts a process,
+the script kills that process at once, since the interrupt can miss it. The script starts nothing
+more, waits up to 30 seconds for every process it started to end, kills those left, and exits with
+130. On SIGTERM, also one that comes while the script starts a process, it terminates every
+process it started, waits and kills in the same way, and exits with 143. Output whose reader has stopped reading doesn't hold up a stop: the script writes its
+messages, and relays the builds' output, from threads that hold no lock its exit needs, waits for
+them only where it also looks for a stop, and signals and kills before it says so.
 
 A dependency that the two builds compile with the same features and flags is compiled in each
 directory: the first build from empty target directories does more work than one build would, and
@@ -57,6 +70,7 @@ directory: the first build from empty target directories does more work than one
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import math
 import os
@@ -65,10 +79,21 @@ import subprocess
 import sys
 import threading
 import time
-import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def _crate_flags():
+    """`scripts/lore-crate-flags/cargo.py` as a module, which runs nothing on import."""
+    path = ROOT / "scripts" / "lore-crate-flags" / "cargo.py"
+    spec = importlib.util.spec_from_file_location("lore_crate_flags_cargo", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+CRATE_FLAGS = _crate_flags()
 EXE = ".exe" if sys.platform == "win32" else ""
 SMOKE_BUILD = [
     "build",
@@ -108,10 +133,17 @@ CGROUP_ROOT = Path("/sys/fs/cgroup")
 MAX_JOBS = 4096
 
 # The signals that stop the script: Ctrl+C (and Ctrl+Break on Windows), which a terminal sends to
-# every process in its foreground process group, the processes the script started among them, and
-# SIGTERM, which is sent to the script alone.
+# every process in its foreground process group, on Linux and macOS the processes the script
+# started among them, and SIGTERM, which is sent to the script alone.
 INTERRUPTS = (signal.SIGINT,) + ((signal.SIGBREAK,) if sys.platform == "win32" else ())
 STOP_SIGNALS = INTERRUPTS + (signal.SIGTERM,)
+# How the script starts a process: on Windows in a process group of its own, so that the script
+# can send it Ctrl+Break (`pass_on_interrupt`).
+OWN_PROCESS_GROUP = (
+    {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    if sys.platform == "win32"
+    else {}
+)
 # How long the processes the script started have to end once a signal has stopped the script,
 # before it kills them, and how long it then waits for each to go.
 GRACE_SECONDS = 30.0
@@ -177,29 +209,11 @@ def available_processors() -> int:
 
 
 def configured_jobs() -> str | None:
-    """`build.jobs` in the cargo configuration files that cargo reads in the repository's root,
-    or None where none sets it. Cargo reads `.cargo/config` (else `.cargo/config.toml`) in the root
-    and in each directory above it, the nearest first, then `config` (else `config.toml`) in
-    `CARGO_HOME`, which, where it is a relative path, is one from the root, where cargo runs. The
-    files these include (`include`) are not read. A file that is not TOML ends the script with an
-    error that names it."""
-    cargo_home = os.environ.get("CARGO_HOME")
-    home = ROOT / cargo_home if cargo_home else Path.home() / ".cargo"
-    directories = [directory / ".cargo" for directory in (ROOT, *ROOT.parents)]
-    for directory in directories + ([] if home in directories else [home]):
-        config = directory / "config"
-        if not config.is_file():
-            config = directory / "config.toml"
-        try:
-            with config.open("rb") as file:
-                jobs = tomllib.load(file).get("build", {}).get("jobs")
-        except OSError:
-            continue
-        except tomllib.TOMLDecodeError as error:
-            raise SystemExit(f"build-both.py: {config} is not TOML: {error}")
-        if jobs is not None:
-            return str(jobs)
-    return None
+    """`build.jobs` in the cargo configuration files that cargo reads in the repository's root
+    and the files they include, or None where none sets it, as `configured` in
+    `scripts/lore-crate-flags/cargo.py` reads it."""
+    setting = CRATE_FLAGS.configured("jobs")
+    return None if setting is None else str(setting[0])
 
 
 def job_limit(value: str | None) -> int:
@@ -236,7 +250,7 @@ def target_dir() -> Path:
             break
         except subprocess.TimeoutExpired:
             pass
-    # Ctrl+C ends cargo as well.
+    # A console's Ctrl+Break ends cargo as well.
     note_end(proc)
     check_stopped()
     if proc.returncode:
@@ -321,7 +335,7 @@ def check_stopped() -> None:
 
 
 def note_end(proc: subprocess.Popen) -> None:
-    """Stops the script where `proc` has ended of a console's Ctrl+C or Ctrl+Break. A console sends
+    """Stops the script where `proc` has ended of a console's Ctrl+Break. A console sends
     the event to every process attached to it, each on a thread of its own, so the script can see
     `proc` end of it before its own handler has run."""
     global STOPPED_BY
@@ -330,13 +344,37 @@ def note_end(proc: subprocess.Popen) -> None:
 
 
 def start(cmd: list[str], **kwargs) -> subprocess.Popen:
-    """Starts `cmd` once the script's messages are written (`wait_for_messages`), so that they
-    come before what `cmd` writes, unless a signal has stopped the script."""
+    """Starts `cmd` (`OWN_PROCESS_GROUP`) once the script's messages are written
+    (`wait_for_messages`), so that they come before what `cmd` writes, unless a signal has stopped
+    the script. Where an interrupt stops the script while it starts `cmd`, the script kills the
+    process at once, whether the interrupt reached it or not, waits for it (`reap`) and stops: an
+    interrupt can come before the process exists, and so miss it. On Windows it first sends
+    Ctrl+Break to the process's group (`pass_on_interrupt`), which reaches a program the process
+    has already started as its child. Another signal, which reached the script alone, it stops on
+    and leaves the process to `stop_children`, which sends the signal on and gives the process its
+    time to end."""
     wait_for_messages()
     check_stopped()
-    proc = subprocess.Popen(cmd, cwd=ROOT, **kwargs)
+    proc = subprocess.Popen(cmd, cwd=ROOT, **OWN_PROCESS_GROUP, **kwargs)
     CHILDREN.append(proc)
+    try:
+        check_stopped()
+    except Stopped as stopped:
+        if stopped.args[0] in INTERRUPTS:
+            if sys.platform == "win32":
+                pass_on_interrupt(proc)
+            proc.kill()
+            reap(proc)
+        raise
     return proc
+
+
+def reap(proc: subprocess.Popen) -> None:
+    """Waits for `proc`, which the script has killed, for at most `KILL_WAIT_SECONDS`."""
+    try:
+        proc.wait(timeout=KILL_WAIT_SECONDS)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def wait(proc: subprocess.Popen) -> int:
@@ -415,17 +453,29 @@ def tell(message: str) -> None:
     say(sys.stderr, f"build-both.py: {message}")
 
 
+def pass_on_interrupt(proc: subprocess.Popen) -> None:
+    """Sends Ctrl+Break to `proc`, a process the script started on Windows in a process group of
+    its own. Where the console can't deliver it, as when the script has no console, the kill that
+    follows ends `proc`."""
+    try:
+        proc.send_signal(signal.CTRL_BREAK_EVENT)
+    except OSError:
+        pass
+
+
 def stop_children(signum: int) -> None:
     """Stops every process the script started that still runs, after `signum` stopped the script.
-    Ctrl+C and Ctrl+Break reached them from the terminal; SIGTERM the script sends on. It waits up
-    to `GRACE_SECONDS` for them to end, kills those left, and waits for those in turn, for a
-    bounded time. It signals and kills before it says so, and waits for its messages and the
-    builds' output for a bounded time, so that output whose reader has stopped reading doesn't hold
-    up the stop."""
+    SIGTERM the script sends on. Ctrl+C reached them from the terminal on Linux and macOS, and on
+    Windows the script sends Ctrl+Break on (`pass_on_interrupt`). It waits up to `GRACE_SECONDS`
+    for them to end, kills those left, and waits for those in turn, for a bounded time. It signals
+    and kills before it says so, and waits for its messages and the builds' output for a bounded
+    time, so that output whose reader has stopped reading doesn't hold up the stop."""
     running = [proc for proc in CHILDREN if proc.poll() is None]
-    if signum not in INTERRUPTS:
-        for proc in running:
+    for proc in running:
+        if signum not in INTERRUPTS:
             proc.send_signal(signum)
+        elif sys.platform == "win32":
+            pass_on_interrupt(proc)
     if running:
         tell(
             f"stopping; waiting up to {GRACE_SECONDS:.0f} s for "
@@ -440,10 +490,7 @@ def stop_children(signum: int) -> None:
     if left:
         tell("killed " + ", ".join(" ".join(proc.args) for proc in left))
     for proc in left:
-        try:
-            proc.wait(timeout=KILL_WAIT_SECONDS)
-        except subprocess.TimeoutExpired:
-            pass
+        reap(proc)
     for thread in RELAYS + ([LAST_MESSAGE] if LAST_MESSAGE is not None else []):
         thread.join(timeout=POLL_SECONDS)
 
@@ -464,10 +511,19 @@ def relay(proc: subprocess.Popen, prefix: bytes) -> None:
     RELAYS.append(t)
 
 
-def build_in_turn(builds: dict[str, list[str]], env: dict[str, str]) -> int:
-    """Runs `builds` one after the other, each with one job, and returns the exit status of the
-    first that fails, which ends the run, else 0."""
-    for name, cmd in builds.items():
+def run_compiler(cmd: list[str]) -> None:
+    """Runs the command `cmd` that compiles the compiler wrapper as the script runs a build
+    (`start`, `wait`), so that a signal stops it, and raises `subprocess.CalledProcessError` where
+    it fails."""
+    code = wait(start(cmd))
+    if code:
+        raise subprocess.CalledProcessError(code, cmd)
+
+
+def build_in_turn(builds: dict[str, tuple[list[str], dict[str, str]]]) -> int:
+    """Runs `builds`, each a command and its environment, one after the other, each with one job,
+    and returns the exit status of the first that fails, which ends the run, else 0."""
+    for name, (cmd, env) in builds.items():
         cmd = cmd + ["-j", "1"]
         say(sys.stdout, f"[{name}] {' '.join(cmd)}")
         code = wait(start(cmd, env=env))
@@ -476,8 +532,11 @@ def build_in_turn(builds: dict[str, list[str]], env: dict[str, str]) -> int:
     return 0
 
 
-def build_at_once(builds: dict[str, list[str]], env: dict[str, str], jobs: int) -> int:
-    """Runs `builds` at once, taking their jobs from one job server with `jobs` jobs, relays their
+def build_at_once(
+    builds: dict[str, tuple[list[str], dict[str, str]]], jobs: int
+) -> int:
+    """Runs `builds`, each a command and its environment, at once, taking their jobs from one job
+    server with `jobs` jobs, relays their
     output, and returns the exit status of the first in `builds` that failed, else 0. Each build
     holds one job without a token, so the server starts with one token fewer per build than
     `jobs`, and gets the job of each build that ends while another runs as a token. Once the
@@ -485,14 +544,13 @@ def build_at_once(builds: dict[str, list[str]], env: dict[str, str], jobs: int) 
     process a build started can hold open after the build has ended, and then goes on while the
     relays copy what such a process still writes."""
     server = JobServer(jobs - len(builds))
-    env = env | server.env(jobs)
     procs, started, ended = {}, {}, {}
-    for name, cmd in builds.items():
+    for name, (cmd, env) in builds.items():
         say(sys.stdout, f"[{name}] {' '.join(cmd)}")
         started[name] = time.monotonic()
         procs[name] = start(
             cmd,
-            env=env,
+            env=env | server.env(jobs),
             pass_fds=server.fds,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -520,20 +578,35 @@ def build_at_once(builds: dict[str, list[str]], env: dict[str, str], jobs: int) 
     return next((codes[n] for n in builds if codes[n]), 0)
 
 
-def build_both(jobs: int, smoke_dir: Path, cargo_args: list[str]) -> int:
-    """Runs the smoke build into `smoke_dir` and the unit tests' build within `jobs` jobs: at once
-    from two jobs, else one after the other. Returns the smoke build's exit status where it
-    failed, else the unit tests' build's."""
-    builds = {
-        "smoke": CARGO + SMOKE_BUILD + ["--target-dir", str(smoke_dir)] + cargo_args,
-        "tests": CARGO + TEST_BUILD + cargo_args,
-    }
-    env = {k: v for k, v in os.environ.items() if k not in JOBSERVER_VARIABLES}
+def build_environment(environment: dict[str, str]) -> dict[str, str]:
+    """`environment` for a build: without a job server it inherits, and with cargo's colours
+    where the script writes to a terminal."""
+    env = {k: v for k, v in environment.items() if k not in JOBSERVER_VARIABLES}
     if sys.stdout.isatty() and "CARGO_TERM_COLOR" not in env:
         env["CARGO_TERM_COLOR"] = "always"
+    return env
+
+
+def build_both(
+    jobs: int,
+    smoke_dir: Path,
+    cargo_args: list[str],
+    smoke_environment: dict[str, str],
+    test_environment: dict[str, str],
+) -> int:
+    """Runs the smoke build into `smoke_dir` with `smoke_environment` and the unit tests' build
+    with `test_environment` within `jobs` jobs: at once from two jobs, else one after the other.
+    Returns the smoke build's exit status where it failed, else the unit tests' build's."""
+    builds = {
+        "smoke": (
+            CARGO + SMOKE_BUILD + ["--target-dir", str(smoke_dir)] + cargo_args,
+            build_environment(smoke_environment),
+        ),
+        "tests": (CARGO + TEST_BUILD + cargo_args, build_environment(test_environment)),
+    }
     if jobs < 2:
-        return build_in_turn(builds, env)
-    code = build_at_once(builds, env, jobs)
+        return build_in_turn(builds)
+    code = build_at_once(builds, jobs)
     say(
         sys.stdout,
         f"smoke binaries: {smoke_dir / 'release' / ('lore' + EXE)}, "
@@ -567,7 +640,7 @@ def main() -> int:
     ap.add_argument(
         "--unit",
         action="store_true",
-        help="then run the unit suite (cargo unit)",
+        help="then run the unit suite (cargo unit, through the compiler wrapper)",
     )
     ap.add_argument(
         "--smoke",
@@ -581,13 +654,24 @@ def main() -> int:
         ap.error(
             f"options for the smoke suite without --smoke: {' '.join(a.pytest_args)}"
         )
-    smoke_dir = (target_dir() / "smoke").resolve()
+    target = target_dir()
+    smoke_dir = (target / "smoke").resolve()
+    try:
+        wrapped = CRATE_FLAGS.wrapped_environment(
+            dict(os.environ), target / CRATE_FLAGS.NAME, [], run_compiler
+        )
+        smoke_wrapped = CRATE_FLAGS.wrapped_environment(
+            dict(os.environ), target / "smoke" / CRATE_FLAGS.NAME, [], run_compiler
+        )
+    except subprocess.CalledProcessError as error:
+        tell(f"compiling the compiler wrapper failed: exit {error.returncode}")
+        return status(error.returncode)
     cargo_args = (["-v"] if a.verbose else []) + (["--timings"] if a.timings else [])
-    code = build_both(job_limit(a.jobs), smoke_dir, cargo_args)
+    code = build_both(job_limit(a.jobs), smoke_dir, cargo_args, smoke_wrapped, wrapped)
     if code:
         return code
     if a.unit:
-        code = wait(start(CARGO + ["unit"]))
+        code = wait(start(CARGO + ["unit"], env=wrapped))
     if a.smoke:
         env = {k: v for k, v in os.environ.items() if k not in BINARY_VARIABLES}
         smoke = wait(start(smoke_suite(a.pytest_args), env=env))

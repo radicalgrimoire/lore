@@ -1756,6 +1756,15 @@ pub async fn resolve(
     resolve_default(repository, branch).await
 }
 
+/// [`resolve`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn resolve_stacked_in_debug<'a>(
+    repository: Arc<RepositoryContext>,
+    branch: &'a str,
+) -> impl Future<Output = Result<BranchStatus, BranchError>> + Send + 'a {
+    resolve(repository, branch)
+}
+
 /// Strict local-only branch resolution. No remote calls at any step.
 async fn resolve_local(
     repository: Arc<RepositoryContext>,
@@ -2036,6 +2045,15 @@ pub async fn metadata(
         }
         local_metadata => local_metadata,
     }
+}
+
+/// [`metadata`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn metadata_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    branch: BranchId,
+) -> impl Future<Output = Result<Metadata, BranchError>> + Send + 'static {
+    metadata(repository, branch)
 }
 
 /// The remote's metadata of `branch`, for a [`metadata`] read whose local read failed with
@@ -2883,6 +2901,37 @@ pub async fn create_at(
     })
 }
 
+/// [`create_at`] for cross-crate use on a per-request path.
+#[allow(clippy::too_many_arguments)]
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn create_at_stacked_in_debug<'a>(
+    repository: Arc<RepositoryContext>,
+    token: &'a RepositoryWriteToken,
+    branch: BranchId,
+    name: &'a str,
+    category: &'a str,
+    creator: &'a str,
+    created: u64,
+    stack: Vec<BranchPoint>,
+    scope: CreateScope,
+    dry_run: bool,
+    create_linked: bool,
+) -> impl Future<Output = Result<CreatedBranch, BranchError>> + Send + 'a {
+    create_at(
+        repository,
+        token,
+        branch,
+        name,
+        category,
+        creator,
+        created,
+        stack,
+        scope,
+        dry_run,
+        create_linked,
+    )
+}
+
 /// Fails with [`InvalidArguments`] where `name` isn't a valid branch name ([`is_valid_name`]) or
 /// `branch`, the id of the new branch, is zero: the checks [`create_at`] makes before it reads
 /// anything.
@@ -3070,7 +3119,7 @@ fn restore_existing_branch(
             }
 
             let expected =
-                local_metadata_expected(repository.clone(), branch, read, read_locally).await;
+                record::expected::<Branches>(repository.clone(), branch, read, read_locally).await;
             metadata.remove_key(RELEASED);
             if let CreateScope::Named(named) = scope {
                 record_scope(&mut metadata, named)?;
@@ -3327,8 +3376,14 @@ fn finish_restore(
                     let Some((current, current_metadata)) =
                         restore_record(repository.clone(), branch, name, archived).await?
                     else {
-                        record::release_unrecorded_claim::<Branches>(repository, branch, name, ())
-                            .await;
+                        record::release_unrecorded_claim::<Branches>(
+                            repository,
+                            branch,
+                            name,
+                            (),
+                            metadata_local,
+                        )
+                        .await;
                         return Err(err);
                     };
                     lore_debug!("Branch {branch} changed since its restore recorded itself");
@@ -3376,7 +3431,7 @@ pub(crate) fn released(metadata: &Metadata) -> Option<&str> {
 
 /// Settles the restore recorded in `metadata`, the metadata of `branch` a read found as `read`,
 /// which claims `pending`, as [`record::settle`] does. The swap expects the local metadata key to
-/// hold the value [`local_metadata_expected`] answers, and moves [`ARCHIVED`] on: a restore's
+/// hold the value [`record::expected`] answers, and moves [`ARCHIVED`] on: a restore's
 /// record says the branch is archived.
 ///
 /// Returns the settle's future, without a future of its own.
@@ -3388,7 +3443,15 @@ fn settle_pending_restore<'a>(
     metadata: Metadata,
     pending: &'a str,
 ) -> impl Future<Output = Result<Option<(Hash, bool)>, BranchError>> + 'a {
-    record::settle::<Branches>(repository, branch, read, read_locally, metadata, pending)
+    record::settle::<Branches>(
+        repository,
+        branch,
+        read,
+        read_locally,
+        metadata,
+        pending,
+        metadata_local,
+    )
 }
 
 /// Caches `remote`, the remote's metadata hash of `branch`, in the local metadata key, and answers
@@ -3497,7 +3560,7 @@ fn release_unless(
     name: &str,
     keeps: fn(&Metadata, &str) -> bool,
 ) -> impl Future<Output = Result<bool, BranchError>> {
-    record::release_unless::<Branches>(repository, branch, name, keeps, ())
+    record::release_unless::<Branches>(repository, branch, name, keeps, (), metadata_local)
 }
 
 /// Whether `metadata` records a restore under `name` or names its branch live under it, compared
@@ -3575,25 +3638,6 @@ fn claimed_name(name: &str, expected: Context, held: Context) -> Result<(), Bran
     Err(BranchError::from(BranchAlreadyExists {
         branch: name.to_string(),
     }))
-}
-
-/// The value a swap of the metadata key of `branch` from `read`, the hash a read of the metadata
-/// found, expects the local key to hold: `read` where the read was local, or where a lookup has
-/// since cached the remote's value locally, and zero otherwise, as the local key held none. A key
-/// holding another value then fails the swap.
-async fn local_metadata_expected(
-    repository: Arc<RepositoryContext>,
-    branch: BranchId,
-    read: Hash,
-    read_locally: bool,
-) -> Hash {
-    if read_locally {
-        return read;
-    }
-    match mutable_load(repository, METADATA, branch).await {
-        Ok(local) if local == read => read,
-        _ => Hash::default(),
-    }
 }
 
 /// Writes the record of a new branch: its metadata, which holds `scope` where it is set, the
@@ -4854,6 +4898,15 @@ pub fn delete(
     }
 }
 
+/// [`delete`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn delete_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    branch: BranchId,
+) -> impl Future<Output = Result<ArchivedName, BranchError>> + Send + 'static {
+    delete(repository, branch)
+}
+
 /// What [`delete`] archived.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArchivedName {
@@ -5031,7 +5084,7 @@ fn archive_loop(
                 break (Archived::Now, branch_name, local);
             }
             let expected =
-                local_metadata_expected(repository.clone(), branch, read, read_locally).await;
+                record::expected::<Branches>(repository.clone(), branch, read, read_locally).await;
             match archive_record(
                 repository.clone(),
                 branch,
@@ -5161,6 +5214,15 @@ pub async fn archive_remote(
     }
 }
 
+/// [`archive_remote`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn archive_remote_stacked_in_debug<'a>(
+    repository: &'a RepositoryContext,
+    branch: BranchId,
+) -> impl Future<Output = Result<bool, BranchError>> + Send + 'a {
+    archive_remote(repository, branch)
+}
+
 /// Archives `branch` in the local store of `repository` with [`delete`], then awaits the archive on
 /// the remote that `remote` makes, and sends
 /// [`LoreEvent::BranchArchive`](event::LoreEvent::BranchArchive) once the local archive succeeds,
@@ -5219,12 +5281,30 @@ pub async fn protect(
     Ok(())
 }
 
+/// [`protect`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn protect_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    branch: BranchId,
+) -> impl Future<Output = Result<(), BranchError>> + Send + 'static {
+    protect(repository, branch)
+}
+
 pub async fn unprotect(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
 ) -> Result<(), BranchError> {
     set_protect(repository, branch, false).await?;
     Ok(())
+}
+
+/// [`unprotect`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn unprotect_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    branch: BranchId,
+) -> impl Future<Output = Result<(), BranchError>> + Send + 'static {
+    unprotect(repository, branch)
 }
 
 pub fn require_online_for_protect() -> Result<(), BranchError> {
@@ -5254,7 +5334,7 @@ async fn set_protect_local(
             .set_bool(PROTECT, value)
             .forward::<BranchError>("Failed to update branch protect metadata")?;
         let expected =
-            local_metadata_expected(repository.clone(), branch, read, read_locally).await;
+            record::expected::<Branches>(repository.clone(), branch, read, read_locally).await;
         match record::swap_metadata::<Branches>(
             repository.clone(),
             branch,
@@ -5885,6 +5965,18 @@ pub async fn list_revisions(
     Ok(result)
 }
 
+/// [`list_revisions`] for cross-crate use on a per-request path.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn list_revisions_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    branch: Option<Context>,
+    limit: Option<usize>,
+    source: Option<Hash>,
+    target: Option<Hash>,
+) -> impl Future<Output = Result<RevisionListResult, BranchError>> + Send + 'static {
+    list_revisions(repository, branch, limit, source, target)
+}
+
 /// Streaming 3-way branch diff over `revision::diff3`. When
 /// `auto_resolve` is set, each `DiffItem::Conflict` is re-emitted as
 /// `DiffItem::Resolved` if the per-conflict text-merge succeeds —
@@ -6032,6 +6124,41 @@ pub async fn diff3_with_base(
     relay_revision_diff3(driver, inner_rx, auto_resolve, &tx).await?;
 
     Ok(summary)
+}
+
+/// [`diff3_with_base`] for cross-crate use on a per-request path.
+#[allow(clippy::too_many_arguments)]
+#[lore_macro::stacked_in_debug]
+pub fn diff3_with_base_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    base_revision: Hash,
+    merges: revision::MergesAcross,
+    source_revision: Hash,
+    target_revision: Hash,
+    path: Option<RelativePath>,
+    include_same: bool,
+    auto_resolve: bool,
+    source_cap: Option<usize>,
+    history_walk_concurrency: Option<usize>,
+    graft_view: Option<Arc<crate::filter::Filter>>,
+    link_settlement: revision::LinkSettlement,
+    tx: mpsc::Sender<Result<DiffItem, BranchError>>,
+) -> impl Future<Output = Result<Diff3Summary, BranchError>> + Send + 'static {
+    diff3_with_base(
+        repository,
+        base_revision,
+        merges,
+        source_revision,
+        target_revision,
+        path,
+        include_same,
+        auto_resolve,
+        source_cap,
+        history_walk_concurrency,
+        graft_view,
+        link_settlement,
+        tx,
+    )
 }
 
 /// Relays the items of the three-way diff `driver` makes through
@@ -6393,6 +6520,24 @@ pub async fn resolve_diff3_base_and_merges(
     Ok((base_revision, merges))
 }
 
+/// [`resolve_diff3_base_and_merges`] for cross-crate use on a per-request path.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn resolve_diff3_base_and_merges_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    source_branch: BranchId,
+    source_revision: Hash,
+    target_branch: BranchId,
+    target_revision: Hash,
+) -> impl Future<Output = Result<(Hash, revision::MergesAcross), BranchError>> + Send + 'static {
+    resolve_diff3_base_and_merges(
+        repository,
+        source_branch,
+        source_revision,
+        target_branch,
+        target_revision,
+    )
+}
+
 /// `diff3` minus the streaming wrapper. Resolves the common ancestor
 /// from branch points and then uses `revision::diff3_collect` to calculate
 /// the set of changes between branches with respect to the common ancestor
@@ -6460,9 +6605,39 @@ pub fn diff3_collect_with_graft(
     )
 }
 
+/// [`diff3_collect_with_graft`] for cross-crate use on a per-request path.
+#[allow(clippy::too_many_arguments)]
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn diff3_collect_with_graft_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    source_branch: BranchId,
+    source_revision: Hash,
+    target_branch: BranchId,
+    target_revision: Hash,
+    path: Option<RelativePath>,
+    include_same: bool,
+    auto_resolve: bool,
+    graft_view: Option<Arc<crate::filter::Filter>>,
+    link_settlement: revision::LinkSettlement,
+) -> impl Future<Output = Result<DiffResult, BranchError>> + Send + 'static {
+    diff3_collect_with_graft(
+        repository,
+        source_branch,
+        source_revision,
+        target_branch,
+        target_revision,
+        path,
+        include_same,
+        auto_resolve,
+        graft_view,
+        link_settlement,
+    )
+}
+
 /// `diff3_collect_with_graft`, also answering `resolved_sources`, extended with the source side's
 /// change of each conflict the auto-resolve resolves, in the order of the changes they resolve to.
 #[allow(clippy::too_many_arguments)]
+#[inline]
 pub(crate) async fn diff3_collect_into<S: Extend<NodeChange>>(
     repository: Arc<RepositoryContext>,
     source_branch: BranchId,

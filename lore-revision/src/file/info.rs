@@ -19,7 +19,6 @@ use crate::filter::Filter;
 use crate::filter::FilterMode;
 use crate::filter::FilterStates;
 use crate::fs::filesystem_provider::FileInfo;
-use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::fs::filesystem_provider::InstanceReadOperationImpl;
 use crate::fs::filesystem_provider::with_read_operation;
 use crate::immutable;
@@ -210,6 +209,16 @@ pub async fn info(
         Ok(())
     })
     .await
+}
+
+/// [`info`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn info_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    paths: Vec<RelativePath>,
+    options: InfoOptions,
+) -> impl Future<Output = Result<(), InfoError>> + Send + 'static {
+    info(repository, paths, options)
 }
 
 /// The revision `file info` reports from, and the tree that decides what is tracked and is measured:

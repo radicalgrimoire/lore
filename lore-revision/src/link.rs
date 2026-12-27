@@ -21,7 +21,6 @@ use crate::change::NodeChange;
 use crate::errors::*;
 use crate::event;
 use crate::filter::FilterMode;
-use crate::fs::filesystem_provider::InstanceWriteOperation;
 use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::with_write_operation;
 use crate::fs::realize::VerifiedChanges;
@@ -3528,6 +3527,15 @@ pub async fn link_pins_by_path(
     links_at_paths(state, repository, &links).await
 }
 
+/// [`link_pins_by_path`] for cross-crate use.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn link_pins_by_path_stacked_in_debug<'a>(
+    state: &'a Arc<State>,
+    repository: Arc<RepositoryContext>,
+) -> impl Future<Output = Result<Vec<LinkAtPath>, LinkError>> + Send + 'a {
+    link_pins_by_path(state, repository)
+}
+
 /// A function of its own so its loop's locals, which cross two awaits, are not
 /// reserved while [`link_pins_by_path`] reads the registry.
 async fn links_at_paths(
@@ -3612,6 +3620,16 @@ pub async fn links_repinned(
             .get(to.path.as_str())
             .is_some_and(|from| link_repinned(from, to))
     }))
+}
+
+/// [`links_repinned`] for cross-crate use on a per-request path.
+#[lore_macro::stacked_in_debug]
+pub extern "C" fn links_repinned_stacked_in_debug<'a>(
+    repository: Arc<RepositoryContext>,
+    state_from: &'a Arc<State>,
+    state_to: &'a Arc<State>,
+) -> impl Future<Output = Result<bool, LinkError>> + Send + 'a {
+    links_repinned(repository, state_from, state_to)
 }
 
 /// Whether `to` holds the link `from` holds, at its path and of its repository, at another pin,

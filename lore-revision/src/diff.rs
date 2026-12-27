@@ -16,7 +16,6 @@ use crate::errors::SlowDown;
 use crate::filter::FilterMode;
 use crate::fs::filesystem_provider::FilesystemDiffIntent;
 use crate::fs::filesystem_provider::FilesystemDiffTree;
-use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::fs::filesystem_provider::InstanceReadOperationImpl;
 use crate::fs::filesystem_provider::with_read_operation;
 use crate::lore_debug;
@@ -147,6 +146,18 @@ pub async fn diff_revision_paths(
     task_error?;
 
     Ok(())
+}
+
+/// [`diff_revision_paths`] for cross-crate use on a per-request path.
+#[lore_macro::stacked_in_debug]
+pub fn diff_revision_paths_stacked_in_debug(
+    repository: Arc<RepositoryContext>,
+    state_source: Arc<State>,
+    state_target: Arc<State>,
+    paths: Option<Vec<RelativePath>>,
+    tx: mpsc::Sender<Result<NodeChange, DiffError>>,
+) -> impl Future<Output = Result<(), DiffError>> + Send + 'static {
+    diff_revision_paths(repository, state_source, state_target, paths, tx)
 }
 
 pub async fn diff_filesystem_paths(

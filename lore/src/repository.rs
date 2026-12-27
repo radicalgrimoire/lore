@@ -246,23 +246,22 @@ async fn clone_call(
 ) -> i32 {
     let (execution, prepare_offline) = clone_execution(globals, callback);
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            log_command_info(&clone, &args);
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        log_command_info(&clone, &args);
 
-            let time_start = Instant::now();
+        let time_start = Instant::now();
 
-            let result = clone_impl(
-                execution_context().globals().repository_path(),
-                &args,
-                prepare_offline,
-            )
-            .await;
+        let result = clone_impl(
+            execution_context().globals().repository_path(),
+            &args,
+            prepare_offline,
+        )
+        .await;
 
-            log_command_done(&clone, time_start);
-            execution_context().dispatcher.complete_result(result).await
-        })
-        .await
+        log_command_done(&clone, time_start);
+        execution_context().dispatcher.complete_result(result).await
+    })
+    .await
 }
 
 /// The execution a clone runs in, with the offline flag cleared since a clone needs the remote,
@@ -367,7 +366,7 @@ async fn clone_impl(
         None
     };
 
-    lore_revision::repository::clone::clone(
+    lore_revision::repository::clone::clone_boxed_in_debug(
         remote_url,
         execution_context().globals().identity().unwrap_or_default(),
         clone_path.as_path(),
@@ -432,7 +431,7 @@ fn info_local(
     }
     let execution = setup_execution(globals, callback);
 
-    LORE_CONTEXT.scope(execution, async move {
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
         if reads_instance
             && let Some(failure) =
                 missing_repository(Path::new(execution_context().globals().repository_path()))
@@ -451,24 +450,31 @@ fn info_local(
                 let execution = execution_context();
                 let path = Path::new(execution.globals().repository_path());
                 Box::pin(async {
-                    match open_without_waiting(|| {
-                        repository::prepare_open(path, repository::RepositoryAccess::ReadOnly, None)
-                    })
+                    match open_without_waiting(
+                        || {
+                            repository::prepare_open_boxed_in_debug(
+                                path,
+                                repository::RepositoryAccess::ReadOnly,
+                                None,
+                            )
+                        },
+                        repository::PreparedOpen::finish_boxed_in_debug,
+                    )
                     .await
                     {
                         Ok(opened) => LoreErrorDetail::from_result(
-                            &repository::info::info_local_of(opened).await,
+                            &repository::info::info_local_of_stacked_in_debug(opened).await,
                         ),
                         Err(detail) => detail,
                     }
                 })
                 .await
             } else {
-                LoreErrorDetail::from_result(&repository::info::info_local().await)
+                LoreErrorDetail::from_result(&repository::info::info_local_stacked_in_debug().await)
             }
         } else {
             LoreErrorDetail::from_result(
-                &repository::info::info(
+                &repository::info::info_stacked_in_debug(
                     (&args.repository_url).into(),
                     execution_context().globals().identity().unwrap_or_default(),
                 )
@@ -641,18 +647,17 @@ async fn create_call(
 ) -> i32 {
     let execution = setup_execution(globals, callback);
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            log_command_info(&create, &args);
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        log_command_info(&create, &args);
 
-            let time_start = Instant::now();
+        let time_start = Instant::now();
 
-            let result = create_impl(&args).await;
+        let result = create_impl(&args).await;
 
-            log_command_done(&create, time_start);
-            execution_context().dispatcher.complete_result(result).await
-        })
-        .await
+        log_command_done(&create, time_start);
+        execution_context().dispatcher.complete_result(result).await
+    })
+    .await
 }
 
 async fn create_impl(args: &LoreRepositoryCreateArgs) -> Result<(), CreateError> {
@@ -686,7 +691,7 @@ async fn create_impl(args: &LoreRepositoryCreateArgs) -> Result<(), CreateError>
         vfs_options,
     };
 
-    lore_revision::repository::create::create_boxed(repository_url, repository_path, options).await
+    lore_revision::repository::create::create_boxed(repository_url, &repository_path, options).await
 }
 
 /// Optional creator and creation-time metadata to record on a new repository.
@@ -705,18 +710,17 @@ pub async fn create_with_metadata(
 ) -> i32 {
     let execution = setup_execution(globals, callback);
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            log_command_info(&create, &args);
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        log_command_info(&create, &args);
 
-            let time_start = Instant::now();
+        let time_start = Instant::now();
 
-            let result = create_with_metadata_impl(&args, &metadata).await;
+        let result = create_with_metadata_impl(&args, &metadata).await;
 
-            log_command_done(&create, time_start);
-            execution_context().dispatcher.complete_result(result).await
-        })
-        .await
+        log_command_done(&create, time_start);
+        execution_context().dispatcher.complete_result(result).await
+    })
+    .await
 }
 
 async fn create_with_metadata_impl(
@@ -757,7 +761,7 @@ async fn create_with_metadata_impl(
 
     lore_revision::repository::create::create_with_metadata_boxed(
         repository_url,
-        repository_path,
+        Path::new(repository_path),
         options,
         metadata,
     )
@@ -809,7 +813,7 @@ fn delete_local(
         args,
         delete,
         |args| async move {
-            repository::delete::delete(
+            repository::delete::delete_stacked_in_debug(
                 args.repository_url.as_str(),
                 execution_context().globals().identity().unwrap_or_default(),
             )
@@ -861,7 +865,7 @@ fn rename_local(
     callback: LoreEventCallback,
 ) -> impl Future<Output = i32> {
     no_repository_call(globals, callback, args, rename, |args| async move {
-        repository::rename::rename(
+        repository::rename::rename_stacked_in_debug(
             (&args.repository_url).into(),
             args.name.as_str(),
             execution_context().globals().identity().unwrap_or_default(),
@@ -942,7 +946,10 @@ fn prefetch_local(
             prefetch,
             |repository, args| async move {
                 let options = prefetch_options(&args)?;
-                repository::prefetch::command::prefetch_in_instance(repository, options).await
+                repository::prefetch::command::prefetch_in_instance_stacked_in_debug(
+                    repository, options,
+                )
+                .await
             },
         ))
     } else {
@@ -954,7 +961,7 @@ fn prefetch_local(
             |args| async move {
                 let options = prefetch_options(&args)?;
                 let shared_store_path: Option<&str> = (&args.shared_store_path).into();
-                repository::prefetch::command::prefetch_by_url(
+                repository::prefetch::command::prefetch_by_url_stacked_in_debug(
                     args.repository_url.as_str(),
                     execution_context().globals().identity().unwrap_or_default(),
                     shared_store_path.map(str::to_string),
@@ -1132,7 +1139,7 @@ fn gc_local(
         callback,
         args,
         gc,
-        move |repository, _token, _args| lore_revision::repository::gc(repository),
+        move |repository, _token, _args| lore_revision::repository::gc_stacked_in_debug(repository),
     ))
 }
 
@@ -1183,22 +1190,21 @@ async fn list_local(
 
     let execution = setup_execution(globals, callback);
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            log_command_info(&list, &args);
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        log_command_info(&list, &args);
 
-            let time_start = Instant::now();
+        let time_start = Instant::now();
 
-            let result = repository::list::list(
-                url.as_str(),
-                execution_context().globals().identity().unwrap_or_default(),
-            )
-            .await;
+        let result = repository::list::list_stacked_in_debug(
+            url.as_str(),
+            execution_context().globals().identity().unwrap_or_default(),
+        )
+        .await;
 
-            log_command_done(&list, time_start);
-            execution_context().dispatcher.complete_result(result).await
-        })
-        .await
+        log_command_done(&list, time_start);
+        execution_context().dispatcher.complete_result(result).await
+    })
+    .await
 }
 
 /// Arguments for reporting the working directory status.
@@ -1761,7 +1767,9 @@ fn instance_list_local(
         callback,
         args,
         instance_list,
-        move |repository, _args| lore_revision::instance::instance_list(repository),
+        move |repository, _args| {
+            lore_revision::instance::instance_list_stacked_in_debug(repository)
+        },
     )
 }
 
@@ -1791,7 +1799,9 @@ fn instance_prune_local(
         callback,
         args,
         instance_prune,
-        move |repository, _token, _args| lore_revision::instance::instance_prune(repository),
+        move |repository, _token, _args| {
+            lore_revision::instance::instance_prune_stacked_in_debug(repository)
+        },
     ))
 }
 
@@ -1821,7 +1831,9 @@ fn update_path_local(
         callback,
         args,
         repository_update_path,
-        move |repository, _token, _args| lore_revision::instance::update_path(repository),
+        move |repository, _token, _args| {
+            lore_revision::instance::update_path_stacked_in_debug(repository)
+        },
     ))
 }
 
@@ -1851,7 +1863,9 @@ async fn instance_delete_local(
         callback,
         args,
         instance_delete,
-        move |repository, _args| lore_revision::instance::instance_delete(repository),
+        move |repository, _args| {
+            lore_revision::instance::instance_delete_stacked_in_debug(repository)
+        },
     ))
     .await
 }
@@ -1895,7 +1909,9 @@ async fn instance_move_local(
         instance_move,
         move |repository, args| {
             let target = args.target_path.as_str().to_string();
-            async move { lore_revision::instance::instance_move(repository, &target).await }
+            async move {
+                lore_revision::instance::instance_move_stacked_in_debug(repository, &target).await
+            }
         },
     ))
     .await
@@ -1941,7 +1957,7 @@ async fn instance_clone_local(
         move |repository, args| {
             let target_path = args.target_path.as_str().to_string();
             async move {
-                lore_revision::instance::instance_clone_plan(
+                lore_revision::instance::instance_clone_plan_stacked_in_debug(
                     repository,
                     &target_path,
                     args.allow_copy != 0,
@@ -1950,11 +1966,22 @@ async fn instance_clone_local(
             }
         },
         async move |repository, _token, plan: &lore_revision::instance::InstanceClonePlan| {
-            lore_revision::instance::instance_clone(repository, plan).await
+            lore_revision::instance::instance_clone_stacked_in_debug(repository, plan).await
         },
-        lore_revision::instance::instance_clone_finish,
+        finish_instance_clone,
     ))
     .await
+}
+
+/// Finishes a clone of the instance once its copy has run:
+/// [`instance_clone_finish_stacked_in_debug`] as a Rust function, which a call can take where it
+/// takes a closure.
+///
+/// [`instance_clone_finish_stacked_in_debug`]: lore_revision::instance::instance_clone_finish_stacked_in_debug
+fn finish_instance_clone(
+    plan: lore_revision::instance::InstanceClonePlan,
+) -> impl Future<Output = ()> {
+    lore_revision::instance::instance_clone_finish_stacked_in_debug(plan)
 }
 
 /// Arguments for reading a value from the repository config.

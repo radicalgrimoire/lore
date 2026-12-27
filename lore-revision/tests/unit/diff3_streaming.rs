@@ -1,6 +1,6 @@
 // Parity tests for the streaming `revision::diff3` / `branch::diff3` refactor.
 //
-// Each test builds a small on-disk repo with the production primitives
+// Each test builds a small repo, its working tree on disk, with the production primitives
 // (`repository::create_local`, `file::stage::stage`, `commit::commit`,
 // `branch::create::create`, `branch::merge::merge_start`), drives a
 // 3-way diff through `branch::diff3_collect`, and asserts on the
@@ -57,10 +57,11 @@ async fn offline_execution(
     ))
 }
 
-/// Test fixture holding an initialized repository on disk plus a
-/// shared write token. Methods drive the production stage/commit/
-/// branch primitives so the resulting revisions exercise the same
-/// code path as the CLI.
+/// Test fixture holding an initialized repository, its working tree on
+/// disk and its stores in memory, or on disk under
+/// [`lore_base::test_util::stores_on_disk`], plus a shared write token. Methods drive
+/// the production stage/commit/branch primitives so the resulting
+/// revisions exercise the same code path as the CLI.
 struct DiffFixture {
     repository: Arc<RepositoryContext>,
     write_token: RepositoryWriteToken,
@@ -71,14 +72,8 @@ struct DiffFixture {
 
 impl DiffFixture {
     async fn new() -> Self {
-        // `repository::create_local` builds its own immutable +
-        // mutable stores tied to the on-disk repo directory and
-        // returns a fully-wired `RepositoryContext` with anchor /
-        // branch / metadata state initialised. Reuse that context
-        // directly — constructing a parallel `RepositoryContext`
-        // over freshly-allocated test stores would diverge from
-        // create_local's internal stores and lose visibility of the
-        // branch metadata it wrote.
+        // The context `create_local` returns is used as it is: one over
+        // other stores would not see the branch metadata it wrote.
         let repository_id = RepositoryId::from(uuid::Uuid::now_v7());
         let tempdir = generate_tempdir();
         let repo_path = tempdir.to_path_buf();
@@ -93,7 +88,7 @@ impl DiffFixture {
             main_branch_id,
             branch::DEFAULT_DEFAULT_NAME.to_string(),
             repository::RepositoryConfig::default(),
-            false,
+            !lore_base::test_util::stores_on_disk(),
         )
         .await
         .expect("Failed to initialize repository");
@@ -442,8 +437,10 @@ async fn include_same_dedup() {
 /// `diff3` derives a view filter from the source changes
 /// (`filter_from_source_changes`) that scopes target's walk to
 /// source-touched paths, so a target-only path is filtered out before the
-/// join. Above the threshold the filter is disabled and such changes
-/// appear. That case is impractical to build here.
+/// join. At or above the threshold the walk runs unscoped and the join drops
+/// such changes, which the test
+/// `a_wide_merge_records_no_change_of_a_file_the_current_branch_alone_edited`
+/// of `revision::fast_forward_merge` covers.
 #[tokio::test]
 async fn target_only_change_dropped_by_source_path_filter() {
     let (_immutable_store, _mutable_store, execution) =
@@ -1105,8 +1102,7 @@ async fn delta_changes(fixture: &DiffFixture, revision: Hash) -> Vec<(String, u1
     let delta = merged
         .delta_block(repository.clone())
         .await
-        .expect("Failed to read the delta")
-        .to_aligned::<lore_revision::node::NodeDelta>();
+        .expect("Failed to read the delta");
     let mut changes = Vec::new();
     for entry in delta.as_type_slice::<lore_revision::node::NodeDelta>() {
         let tree = if entry.action == FileAction::Delete as u16 {

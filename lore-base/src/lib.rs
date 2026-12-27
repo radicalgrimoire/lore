@@ -13,6 +13,8 @@ pub mod fs;
 pub mod log;
 pub mod retry;
 pub mod runtime;
+pub mod stack_future;
+pub mod task_local;
 // Compiled for the crates that enable the feature from their dev-dependencies,
 // this one included. A normal build does not get it.
 #[cfg(feature = "test-util")]

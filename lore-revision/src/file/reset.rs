@@ -29,9 +29,7 @@ use crate::filter::FilterStates;
 use crate::fs::filesystem_provider::CaseLookup;
 use crate::fs::filesystem_provider::DirectoryListing;
 use crate::fs::filesystem_provider::FsError;
-use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::fs::filesystem_provider::InstanceReadOperationImpl;
-use crate::fs::filesystem_provider::InstanceWriteOperation;
 use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::create_empty_directory;
 use crate::fs::filesystem_provider::with_read_operation;
@@ -1032,6 +1030,18 @@ pub async fn reset(
     result.map(drop)
 }
 
+/// [`reset`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn reset_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    paths: LoreArray<LoreString>,
+    revision: LoreString,
+    options: ResetOptions,
+) -> impl Future<Output = Result<(), ResetError>> + Send + '_ {
+    reset(repository, token, paths, revision, options)
+}
+
 /// Settles the links `tracker` holds the walks changed into `state_staged`, staged on
 /// `state_current` ([`link::drain_link_tracker_unstaging`]).
 async fn settle_tracked_links(
@@ -1315,6 +1325,19 @@ pub async fn reset_to_last_merged(
     .send();
 
     result.map(drop)
+}
+
+/// [`reset_to_last_merged`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn reset_to_last_merged_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    paths: LoreArray<LoreString>,
+    branch: LoreString,
+    merge_side: ResetMergeSide,
+    options: ResetOptions,
+) -> impl Future<Output = Result<(), ResetError>> + Send + '_ {
+    reset_to_last_merged(repository, token, paths, branch, merge_side, options)
 }
 
 /// Resets the staged link nodes under `paths`, paths of the working tree, by delegating them to
@@ -3098,8 +3121,8 @@ impl DirectorySpellings {
 
 /// [`ListedSpellings::claim`] of the child of a directory whose provider answers per name, where
 /// it holds no entry spelled as the child: each spelling of the name its index holds
-/// ([`InstanceReadOperation::names_folding_to`]) is added to `listed`, of the kind the working tree
-/// holds it as, and the child claims among them. A cold path, boxed by its caller.
+/// ([`InstanceReadOperationImpl::names_folding_to`]) is added to `listed`, of the kind the working
+/// tree holds it as, and the child claims among them. A cold path, boxed by its caller.
 #[allow(clippy::manual_async_fn)]
 fn claim_by_name<'a>(
     listed: &'a mut ListedSpellings,

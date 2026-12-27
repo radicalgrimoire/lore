@@ -6,7 +6,6 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_base::types::Address;
@@ -78,8 +77,7 @@ pub async fn handle_verify(
         StoreMatch::MatchFull
     };
 
-    LORE_CONTEXT
-        .scope(execution, async move {
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
             store.clone().settle(repository, address).await;
             let concrete_local_store: Arc<LocalImmutableStore> =
                 {
@@ -189,7 +187,7 @@ impl Verify {
     }
 }
 
-#[async_trait]
+#[lore_macro::async_trait_impl]
 impl Message for Verify {
     /// With the local store alone known, nothing beyond it is healed; the services call
     /// [`Verify::handle_with`] with the store beyond it.

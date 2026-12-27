@@ -13,7 +13,6 @@ use crate::event;
 use crate::file::existing_node_outside_links;
 use crate::file::node_outside_links;
 use crate::filter::FilterMode;
-use crate::fs::filesystem_provider::InstanceReadOperation;
 use crate::fs::filesystem_provider::InstanceReadOperationImpl;
 use crate::fs::filesystem_provider::InstanceWriteOperationImpl;
 use crate::fs::filesystem_provider::with_read_operation;
@@ -1353,6 +1352,17 @@ pub async fn stage(
     Ok(staged_revision)
 }
 
+/// [`stage`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn stage_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    paths: LoreArray<LoreString>,
+    options: StageOptions,
+) -> impl Future<Output = Result<Hash, StageError>> + Send + '_ {
+    stage(repository, token, paths, options)
+}
+
 /// Whether `state` is left with nothing to keep a staged state for: no staged or dirty node, no
 /// link change still to be staged on its link node, and no merge, cherry-pick or revert, which is
 /// staged whatever its nodes hold.
@@ -1738,6 +1748,16 @@ pub async fn stage_promoted_moves_of_call(
     stage_promoted_moves(repository, state.built_on(), state).await
 }
 
+/// Boxed version of [`stage_promoted_moves_of_call`] for cross-crate use, in every build: a call
+/// takes it only where a climb promoted a move, a cold path.
+pub fn stage_promoted_moves_of_call_boxed<'a>(
+    repository: &'a Arc<RepositoryContext>,
+    state: &'a State,
+    permit: Option<&'a crate::state::MovesPermit<'_>>,
+) -> crate::BoxFuture<'a, Result<u64, StageError>> {
+    Box::pin(stage_promoted_moves_of_call(repository, state, permit))
+}
+
 /// [`stage_promoted_moves_of_call`] where a staged climb in `state` promoted a move: boxed behind
 /// [`State::holds_promoted_moves`], as only a climb through a directory marked dirty as moved
 /// queues one.
@@ -1977,6 +1997,16 @@ pub async fn stage_merge(
     Ok(signature)
 }
 
+/// [`stage_merge`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn stage_merge_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    paths: LoreArray<LoreString>,
+) -> impl Future<Output = Result<Hash, StageError>> + Send + '_ {
+    stage_merge(repository, token, paths)
+}
+
 /// Refuses a move of a file onto `to_path` where it is named as a merge copy of a file whose staged
 /// merge conflict makes the commit remove its merge copies ([`stage::holds_merge_copy_owner`]).
 /// Only a name ending in a merge copy suffix is looked up.
@@ -2186,53 +2216,20 @@ pub async fn stage_move(
         staged: Some((move_flag, true)),
         dirty: Some((dirty_flag, Ext::Keep, true)),
     };
-    let left = state
-        .node_move(repository.clone(), from_node, parent, name, own)
-        .await
-        .forward::<StageError>("Failed to move the node")?;
-    // A target the move replaces is staged as deleted once the node has left it, as its deletion
-    // reaches every node below it: a directory moved over the one above it was below it until
-    // now. A rename of the case alone finds the node itself as its target.
-    if let Some(target) = to_node.filter(|target| *target != from_node) {
-        lore_debug!("Staging existing target node {} as deleted", target);
-        stage::stage_delete(
-            repository.clone(),
-            state.clone(),
-            to_path,
-            target,
-            options.node_flags,
-            stats.clone(),
-            None, // TODO(vri): UCS-18009 - Implement stage move for linked changes
-        )
-        .await?;
-    }
-    state
-        .node_mark_destination(&repository, parent, own)
-        .await
-        .forward::<StageError>("Failed to mark node as staged")?;
+    stage::stage_node_move(
+        (&repository, &state),
+        (from_node, parent, name),
+        own,
+        (&to_path, to_node, options.node_flags),
+        &stats,
+    )
+    .await?;
 
     // If this is a directory move, recursively mark all children as moved
     if is_directory {
         mark_children_moved(&repository, &state, from_node, move_flag, deleted)
             .await
             .forward::<StageError>("Failed to mark node as staged")?;
-    }
-    let left_committed = left != parent
-        && left != ROOT_NODE
-        && state
-            .node(repository.clone(), left)
-            .await
-            .forward::<StageError>("Failed deserializing state node block")?
-            .stages_when_left();
-    if left_committed {
-        state
-            .node_mark_left(
-                &repository,
-                (left, parent),
-                Mark::staged(NodeFlags::Staged, false),
-            )
-            .await
-            .forward::<StageError>("Failed to stage the directory the node left")?;
     }
     let promoted = stage_promoted_moves(&repository, current_revision, &state).await?;
     stats
@@ -2282,6 +2279,18 @@ pub async fn stage_move(
     .send();
 
     Ok(signature)
+}
+
+/// [`stage_move`] for cross-crate use.
+#[lore_macro::boxed_in_debug]
+pub fn stage_move_boxed_in_debug(
+    repository: Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    from_path: String,
+    to_path: String,
+    options: StageOptions,
+) -> impl Future<Output = Result<Hash, StageError>> + Send + '_ {
+    stage_move(repository, token, from_path, to_path, options)
 }
 
 /// Routing decision for a single stage path against the configured layer set.

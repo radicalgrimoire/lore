@@ -160,11 +160,27 @@ pub struct TestRepository {
     pub repository: std::sync::Arc<lore_revision::repository::RepositoryContext>,
     pub write_token: lore_revision::repository::RepositoryWriteToken,
     pub path: std::path::PathBuf,
+    /// The context the creation returned, where `repository` runs on its on-disk stores
+    /// ([`test_repository_create`]): it holds the creation's claims on them, as every context
+    /// over on-disk stores holds them for its lifetime. Declared before `_tempdir`, so the claims
+    /// are released before the directory holding the stores is removed.
+    pub(crate) _created: Option<std::sync::Arc<lore_revision::repository::RepositoryContext>>,
     pub(crate) _tempdir: TempDir,
 }
 
 /// Creates a repository backed by `immutable_store` and `mutable_store` in a
 /// fresh temporary directory, on a generated default branch.
+///
+/// The working tree and the dot directory are on disk, the dot directory marked as
+/// a new instance's ([`lore_revision::records::mark_new_instance`]), as a creation
+/// on disk marks it. The stores the creation opens are in memory, since the
+/// repository uses `immutable_store` and `mutable_store` in their place.
+///
+/// Under [`lore_base::test_util::stores_on_disk`], the creation opens its stores on
+/// disk, in the dot directory, and the repository uses them in place of
+/// `immutable_store` and `mutable_store`, so the caller reaches them through
+/// `repository` alone, and the fixture holds the creation's claims on them. A caller that needs
+/// the repository on its own stores calls [`test_repository_create_over_stores`].
 ///
 /// Call from inside a `LORE_CONTEXT` scope; repository creation reads the
 /// execution context.
@@ -193,11 +209,68 @@ pub async fn test_repository_create_with_remote(
     repository_id: lore_revision::lore::RepositoryId,
     remote: Result<std::sync::Arc<lore_transport::Connection>, lore_transport::ProtocolError>,
 ) -> TestRepository {
+    test_repository_create_on(
+        immutable_store,
+        mutable_store,
+        repository_id,
+        remote,
+        lore_base::test_util::stores_on_disk(),
+    )
+    .await
+}
+
+/// [`test_repository_create`] that uses `immutable_store` and `mutable_store` under
+/// [`lore_base::test_util::stores_on_disk`] too, for a test that can't run on the stores a
+/// creation on disk opens: it shares the stores it passed with another repository or context,
+/// wraps them to count, refuse or stop what a call does in them, writes what a creation on disk
+/// already wrote, such as the default branch's metadata, or stores data the on-disk store
+/// refuses, such as a block whose content doesn't match its address. Under the variable the
+/// creation opens its stores on disk, which the repository doesn't use.
+#[allow(dead_code)]
+pub async fn test_repository_create_over_stores(
+    immutable_store: std::sync::Arc<dyn lore_storage::ImmutableStore>,
+    mutable_store: std::sync::Arc<dyn lore_storage::MutableStore>,
+    repository_id: lore_revision::lore::RepositoryId,
+) -> TestRepository {
+    test_repository_create_over_stores_with_remote(
+        immutable_store,
+        mutable_store,
+        repository_id,
+        Err(lore_transport::ProtocolError::from(
+            lore_base::error::NoRemote,
+        )),
+    )
+    .await
+}
+
+/// [`test_repository_create_over_stores`] whose context answers `remote` as its remote
+/// connection.
+#[allow(dead_code)]
+pub async fn test_repository_create_over_stores_with_remote(
+    immutable_store: std::sync::Arc<dyn lore_storage::ImmutableStore>,
+    mutable_store: std::sync::Arc<dyn lore_storage::MutableStore>,
+    repository_id: lore_revision::lore::RepositoryId,
+    remote: Result<std::sync::Arc<lore_transport::Connection>, lore_transport::ProtocolError>,
+) -> TestRepository {
+    test_repository_create_on(immutable_store, mutable_store, repository_id, remote, false).await
+}
+
+/// Creates the repository [`test_repository_create`] describes, with its stores on disk under
+/// [`lore_base::test_util::stores_on_disk`]. It runs on the stores the creation opens where
+/// `on_created_stores`, else on `immutable_store` and `mutable_store`.
+async fn test_repository_create_on(
+    immutable_store: std::sync::Arc<dyn lore_storage::ImmutableStore>,
+    mutable_store: std::sync::Arc<dyn lore_storage::MutableStore>,
+    repository_id: lore_revision::lore::RepositoryId,
+    remote: Result<std::sync::Arc<lore_transport::Connection>, lore_transport::ProtocolError>,
+    on_created_stores: bool,
+) -> TestRepository {
     let tempdir = generate_tempdir();
     let path = tempdir.to_path_buf();
     let default_branch_id = lore_base::types::Context::from(uuid::Uuid::now_v7());
     let write_token =
         lore_revision::repository::RepositoryWriteToken::acquire(path.as_path()).await;
+    let stores_on_disk = lore_base::test_util::stores_on_disk();
     let created = lore_revision::repository::create_local(
         path.as_path(),
         &write_token,
@@ -205,17 +278,35 @@ pub async fn test_repository_create_with_remote(
         default_branch_id,
         lore_revision::branch::DEFAULT_DEFAULT_NAME.to_string(),
         lore_revision::repository::RepositoryConfig::default(),
-        false,
+        !stores_on_disk,
     )
     .await
     .expect("Failed to initialize repository");
+    if !stores_on_disk {
+        lore_revision::records::mark_new_instance(
+            &path.join(lore_revision::repository::DOT_LORE),
+            &write_token,
+        )
+        .await
+        .expect("Failed to mark the records of the new instance");
+    }
+    let instance_id = created.instance_id;
+    let (immutable_store, mutable_store, created) = if on_created_stores {
+        (
+            created.immutable_store.clone(),
+            created.mutable_store.clone(),
+            Some(created),
+        )
+    } else {
+        (immutable_store, mutable_store, None)
+    };
 
     let repository = std::sync::Arc::new(
         lore_revision::repository::RepositoryContext::new(
             default_repository_creation_args(immutable_store, mutable_store)
                 .with_path(&path)
                 .with_id(repository_id)
-                .with_instance_id(created.instance_id)
+                .with_instance_id(instance_id)
                 .with_remote(remote),
         )
         .with_write_token(write_token.share()),
@@ -230,6 +321,7 @@ pub async fn test_repository_create_with_remote(
         write_token,
         path,
         _tempdir: tempdir,
+        _created: created,
     }
 }
 
@@ -369,17 +461,27 @@ pub fn test_holding_context(
         inner: lore_revision::fs::os::OsFilesystem::new(path),
         begins: std::sync::atomic::AtomicUsize::new(0),
     });
-    let context = std::sync::Arc::new(
+    (context_over(repository, filesystem.clone()), filesystem)
+}
+
+/// `repository`, with its stores, filter and write token, reading its working tree through
+/// `filesystem`.
+#[allow(dead_code)]
+pub fn context_over(
+    repository: &lore_revision::repository::RepositoryContext,
+    filesystem: std::sync::Arc<dyn lore_revision::fs::filesystem_provider::FilesystemProvider>,
+) -> std::sync::Arc<lore_revision::repository::RepositoryContext> {
+    std::sync::Arc::new(
         lore_revision::repository::RepositoryContext::new(
             default_repository_creation_args(
                 repository.immutable_store(),
                 repository.mutable_store.clone(),
             )
-            .with_path(path)
+            .with_path(repository.require_path().expect("A repository on disk"))
             .with_id(repository.id)
             .with_instance_id(repository.instance_id)
             .with_filter(repository.filter.clone())
-            .with_filesystem_provider(filesystem.clone()),
+            .with_filesystem_provider(filesystem),
         )
         .with_write_token(
             repository
@@ -387,8 +489,7 @@ pub fn test_holding_context(
                 .expect("A repository opened for writing")
                 .share(),
         ),
-    );
-    (context, filesystem)
+    )
 }
 
 /// Stages the whole working tree of `instance` and commits it, answering the state of the
@@ -1103,9 +1204,6 @@ pub fn in_place<F: std::future::Future>(body: F) -> std::pin::Pin<Box<F>> {
     Box::pin(body)
 }
 
-/// A repository opened as the command line opens it, so a status run finds its branch and
-/// reads `ignore` as the `.loreignore` it holds, with `files` and one more file committed.
-/// The write token it holds is what lets a scan persist a node it creates.
 /// Drops the fragment at `hash` from `repository`'s store, so a read of it goes to the remote.
 #[allow(dead_code)]
 pub async fn drop_fragment(
@@ -1123,10 +1221,41 @@ pub async fn drop_fragment(
         .expect("dropping the fragment");
 }
 
+/// A repository on a temporary directory with `ignore` as its ignore file and `seed.txt` and each of
+/// `files` committed, opened for writing, so a scan can persist a node it creates. Its filter reads
+/// `ignore` as the `.loreignore` it holds. Its working tree and `.lore` directory are on disk. Its
+/// stores and the instance's records are in memory, held by the returned context alone: an open of
+/// the path, as a command makes it, doesn't reach them. Under
+/// [`lore_base::test_util::stores_on_disk`], it is [`committed_repository_on_disk`].
 #[allow(dead_code)]
 pub async fn committed_repository(
     ignore: &str,
     files: &[String],
+) -> (
+    std::sync::Arc<lore_revision::repository::RepositoryContext>,
+    TempDir,
+) {
+    committed_repository_with_stores(ignore, files, !lore_base::test_util::stores_on_disk()).await
+}
+
+/// [`committed_repository`] with its stores on disk, in its `.lore` directory, opened from there as
+/// a command opens them, for a test of what is on disk.
+#[allow(dead_code)]
+pub async fn committed_repository_on_disk(
+    ignore: &str,
+    files: &[String],
+) -> (
+    std::sync::Arc<lore_revision::repository::RepositoryContext>,
+    TempDir,
+) {
+    committed_repository_with_stores(ignore, files, false).await
+}
+
+/// [`committed_repository`] with its stores in memory where `in_memory`, else on disk.
+async fn committed_repository_with_stores(
+    ignore: &str,
+    files: &[String],
+    in_memory: bool,
 ) -> (
     std::sync::Arc<lore_revision::repository::RepositoryContext>,
     TempDir,
@@ -1136,14 +1265,14 @@ pub async fn committed_repository(
     let branch_id = lore_revision::lore::BranchId::from(uuid::Uuid::now_v7());
     let write_token =
         lore_revision::repository::RepositoryWriteToken::acquire(path.as_path()).await;
-    lore_revision::repository::create_local(
+    let created = lore_revision::repository::create_local(
         path.as_path(),
         &write_token,
         lore_revision::lore::RepositoryId::from(uuid::Uuid::now_v7()),
         branch_id,
         lore_revision::branch::DEFAULT_DEFAULT_NAME.to_string(),
         lore_revision::repository::RepositoryConfig::default(),
-        false,
+        in_memory,
     )
     .await
     .expect("Failed to initialize repository");
@@ -1160,13 +1289,23 @@ pub async fn committed_repository(
         test_file_write(file.as_path(), b"committed");
     }
 
-    let repository = lore_revision::repository::load_and_connect_with_token(
-        path.as_path(),
-        lore_revision::repository::RepositoryAccess::ReadWrite,
-        Some(write_token),
-    )
-    .await
-    .expect("Failed to open the repository");
+    let repository = if in_memory {
+        let filter =
+            lore_revision::repository::load_filter(&path).expect("Failed to load the filter");
+        let repository = std::sync::Arc::new(created.to_filter_context(filter));
+        #[cfg(target_family = "windows")]
+        repository.set_written_time(lore_revision::repository::volume_written_time(&path).await);
+        repository
+    } else {
+        drop(created);
+        lore_revision::repository::load_and_connect_with_token(
+            path.as_path(),
+            lore_revision::repository::RepositoryAccess::ReadWrite,
+            Some(write_token),
+        )
+        .await
+        .expect("Failed to open the repository")
+    };
     lore_revision::instance::store_current_anchor_branch(&repository, branch_id)
         .await
         .expect("Failed to store anchor branch");
@@ -1273,6 +1412,27 @@ pub async fn create_branch_on_instance(
         force,
     )
     .await
+}
+
+/// The revision and the node in it that the history of node `node` of `state` names on the line of
+/// parent `parent`, 0 the first and 1 the second.
+#[allow(dead_code)]
+pub async fn node_history(
+    repository: &std::sync::Arc<lore_revision::repository::RepositoryContext>,
+    state: &lore_revision::state::State,
+    node: lore_revision::node::NodeID,
+    parent: usize,
+) -> (lore_base::types::Hash, lore_revision::node::NodeID) {
+    let metadata_node = lore_revision::node::node_to_file_metadata(node);
+    let block = state
+        .block_file_metadata(
+            repository.clone(),
+            lore_revision::node::NodeFileMetadataBlock::index(metadata_node),
+        )
+        .await
+        .expect("Failed to read the file metadata");
+    let history = block.node(lore_revision::node::NodeFileMetadata::index(metadata_node));
+    (history.revision[parent], history.node[parent])
 }
 
 /// `names`, relative to `root`, as the paths a command is given.
@@ -1741,6 +1901,20 @@ pub async fn sparse_files_marked(
     found
 }
 
+/// The node `state` holds at `path`.
+#[allow(dead_code)]
+pub async fn node_at(
+    repository: &std::sync::Arc<lore_revision::repository::RepositoryContext>,
+    state: &lore_revision::state::State,
+    path: &str,
+) -> lore_revision::node::NodeID {
+    state
+        .find_node_link(repository.clone(), path)
+        .await
+        .unwrap_or_else(|err| panic!("resolving {path}: {err:?}"))
+        .node
+}
+
 /// Fixtures for revisions built in memory, on a path-less repository writing through an in-memory
 /// token, which is the shape the memory-based revision tree handle runs on.
 #[allow(dead_code)]
@@ -1752,8 +1926,10 @@ pub mod in_memory {
     use lore_base::types::Context;
     use lore_base::types::Hash;
     use lore_base::types::TypedBytes as _;
-    use lore_revision::commit::BasedOn;
+    use lore_revision::commit::CommitError;
+    use lore_revision::commit::FirstParentRead;
     use lore_revision::commit::weave_changes;
+    use lore_revision::commit::weave_changes_built_on_other;
     use lore_revision::link::LinkFlags;
     use lore_revision::lore::RepositoryId;
     use lore_revision::node::Node;
@@ -1814,6 +1990,35 @@ pub mod in_memory {
         Link(RepositoryId, Hash),
     }
 
+    /// `node`, a file, holding `content`, which the store of `repository` holds at the node's
+    /// address, so a read finds it.
+    pub async fn storing(repository: &RepositoryContext, node: Node, content: &[u8]) -> Node {
+        let address = Address {
+            hash: lore_storage::hash::hash_slice(content),
+            ..node.address
+        };
+        repository
+            .immutable_store()
+            .put(
+                repository.id,
+                address,
+                lore_storage::Fragment {
+                    flags: lore_storage::fragment_flags::FragmentFlags::PayloadStoredLocal.bits(),
+                    size_payload: content.len() as u32,
+                    size_content: content.len() as u64,
+                },
+                Some(bytes::Bytes::copy_from_slice(content)),
+                false,
+            )
+            .await
+            .expect("storing the file's content must succeed");
+        Node {
+            size: content.len() as u64,
+            address,
+            ..node
+        }
+    }
+
     /// A revision of the repository `link_repository` holding each of `entries` at its path, with
     /// the directories leading to it. The store holds each file's content, so a read finds it, and
     /// the revision's link list holds each link.
@@ -1838,32 +2043,19 @@ pub mod in_memory {
             }
             let node = match entry {
                 Linked::File(content) => {
-                    let address = Address {
-                        hash: lore_storage::hash::hash_slice(content),
-                        context: Context::from(link_repository),
-                    };
-                    linked
-                        .immutable_store()
-                        .put(
-                            linked.id,
-                            address,
-                            lore_storage::Fragment {
-                                flags:
-                                    lore_storage::fragment_flags::FragmentFlags::PayloadStoredLocal
-                                        .bits(),
-                                size_payload: content.len() as u32,
-                                size_content: content.len() as u64,
+                    let named = file(name);
+                    storing(
+                        &linked,
+                        Node {
+                            address: Address {
+                                context: Context::from(link_repository),
+                                ..named.address
                             },
-                            Some(bytes::Bytes::copy_from_slice(content)),
-                            false,
-                        )
-                        .await
-                        .expect("storing the file's content must succeed");
-                    Node {
-                        size: content.len() as u64,
-                        address,
-                        ..file(name)
-                    }
+                            ..named
+                        },
+                        content,
+                    )
+                    .await
                 }
                 Linked::Link(nested, pin) => link_node(name, *nested, *pin),
             };
@@ -1950,41 +2142,103 @@ pub mod in_memory {
             .expect("staging the modification");
     }
 
-    /// `merged`, woven again as the merge a sync stages for divergent history: the remote latest
-    /// first, and the local latest, which the tree of `merged` was built from, second.
+    /// `merged`, committed again as the merge a sync stages for divergent history: the remote
+    /// latest first, and the local latest, which the tree of `merged` was built from, second, its
+    /// delta recorded as its change from the remote latest and its history woven as committing it
+    /// does.
     pub async fn weave_as_divergent_merge(
         repository: &Arc<RepositoryContext>,
         merged: Hash,
         remote_latest: Hash,
         local_latest: Hash,
     ) -> Arc<State> {
-        let state = revision_state(repository, merged).await;
-        state.set_parent_self(remote_latest);
-        state.set_parent_other(local_latest);
-        weave_recorded_delta(repository, &state, BasedOn::Other).await;
-        state
+        weave_as_divergent_merge_changing(repository, merged, (remote_latest, local_latest), &[])
+            .await
     }
 
-    /// Weaves the history of `state` as committing it does, from the node delta it records.
-    pub async fn weave_recorded_delta(
+    /// [`weave_as_divergent_merge`], the entries of its delta that name the nodes `merging` marked
+    /// as changes the merge made.
+    pub async fn weave_as_divergent_merge_changing(
         repository: &Arc<RepositoryContext>,
-        state: &Arc<State>,
-        based_on: BasedOn,
-    ) {
-        let delta = state
+        merged: Hash,
+        parents: (Hash, Hash),
+        merging: &[NodeID],
+    ) -> Arc<State> {
+        try_weave_as_divergent_merge(repository, merged, parents, merging)
+            .await
+            .expect("weaving the history")
+    }
+
+    /// [`weave_as_divergent_merge_changing`], answering what recording the delta or weaving the
+    /// history fails with.
+    pub async fn try_weave_as_divergent_merge(
+        repository: &Arc<RepositoryContext>,
+        merged: Hash,
+        (remote_latest, local_latest): (Hash, Hash),
+        merging: &[NodeID],
+    ) -> Result<Arc<State>, CommitError> {
+        let (state, delta) =
+            as_merge(repository, merged, (remote_latest, local_latest), merging).await;
+        let first_parent = FirstParentRead::record(repository, &state).await?;
+        weave_changes_built_on_other(repository.clone(), state.clone(), &delta, first_parent)
+            .await?;
+        Ok(state)
+    }
+
+    /// `merged`, woven again as a merge into the line `merged` was committed on, with `parents`:
+    /// its first parent, which its tree was built on, and its second parent; its delta's entries
+    /// naming the nodes `merging` marked as the merge's changes.
+    pub async fn weave_as_merge(
+        repository: &Arc<RepositoryContext>,
+        merged: Hash,
+        parents: (Hash, Hash),
+        merging: &[NodeID],
+    ) -> Arc<State> {
+        try_weave_as_merge(repository, merged, parents, merging)
+            .await
+            .expect("weaving the history")
+    }
+
+    /// [`weave_as_merge`], answering what weaving the history fails with.
+    pub async fn try_weave_as_merge(
+        repository: &Arc<RepositoryContext>,
+        merged: Hash,
+        (first, second): (Hash, Hash),
+        merging: &[NodeID],
+    ) -> Result<Arc<State>, CommitError> {
+        let (state, delta) = as_merge(repository, merged, (first, second), merging).await;
+        weave_changes(repository.clone(), state.clone(), &delta).await?;
+        Ok(state)
+    }
+
+    /// The tree of `merged` with the parents `first` and `second`, and the entries of the delta it
+    /// records, those naming the nodes `merging` marked as the merge's changes.
+    async fn as_merge(
+        repository: &Arc<RepositoryContext>,
+        merged: Hash,
+        (first, second): (Hash, Hash),
+        merging: &[NodeID],
+    ) -> (Arc<State>, Vec<NodeDelta>) {
+        let state = revision_state(repository, merged).await;
+        state.set_parent_self(first);
+        state.set_parent_other(second);
+        let mut delta = recorded_delta(repository, &state).await;
+        for entry in &mut delta {
+            if merging.contains(&entry.node) {
+                entry.flags |= lore_revision::change::Flags::Merge.bits();
+            }
+        }
+        (state, delta)
+    }
+
+    /// The entries of the node delta `state` records.
+    async fn recorded_delta(repository: &Arc<RepositoryContext>, state: &State) -> Vec<NodeDelta> {
+        state
             .delta_block(repository.clone())
             .await
             .expect("reading the delta")
-            .to_aligned::<NodeDelta>();
-        weave_changes(
-            repository.clone(),
-            state.clone(),
-            based_on,
-            delta.as_type_slice::<NodeDelta>(),
-            None,
-        )
-        .await
-        .expect("weaving the history");
+            .as_type_slice::<NodeDelta>()
+            .to_vec()
     }
 }
 

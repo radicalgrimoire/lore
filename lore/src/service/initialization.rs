@@ -14,7 +14,7 @@ use lore_revision::fs::mount_manager_state::MountManagerState;
 use lore_revision::global::SwfsSettings;
 use lore_revision::global::external_dir::recovery::AtStartFound;
 use lore_revision::global::external_dir::recovery::examine_at_start;
-use lore_revision::global::external_dir::recovery::recover_at_start;
+use lore_revision::global::external_dir::recovery::recover_at_start_boxed;
 use lore_revision::global::external_dir::recovery::recover_in_background;
 use lore_revision::global::get_global_data_dir;
 use lore_revision::global::global_data_dir_path;
@@ -66,21 +66,20 @@ pub async fn initialize_service(
 
     let execution = setup_execution(globals, service_log_callback(service_state));
 
-    LORE_CONTEXT
-        .scope(execution, async move {
-            let background = recover_before_mounting().await;
-            let detail = LoreErrorDetail::from_result(
-                &MountManagerState::initialize(swfs_settings)
-                    .await
-                    .forward_any::<ServiceInitializationError>(
-                        "Failed initializing mounted repositories",
-                    ),
-            );
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
+        let background = recover_before_mounting().await;
+        let detail = LoreErrorDetail::from_result(
+            &MountManagerState::initialize(swfs_settings)
+                .await
+                .forward_any::<ServiceInitializationError>(
+                    "Failed initializing mounted repositories",
+                ),
+        );
 
-            execution_context().dispatcher.complete(detail).await;
-            Ok(background)
-        })
-        .await
+        execution_context().dispatcher.complete(detail).await;
+        Ok(background)
+    })
+    .await
 }
 
 /// Examines the external root of the service's global data directory as [`examine_at_start`]
@@ -92,7 +91,7 @@ async fn recover_before_mounting() -> bool {
     };
     match examine_at_start(&global) {
         AtStartFound::Recorded => {
-            Box::pin(recover_at_start(&global, Duration::ZERO)).await;
+            recover_at_start_boxed(&global, Duration::ZERO).await;
             true
         }
         AtStartFound::Configured => true,
@@ -111,13 +110,13 @@ pub fn background_recovery(
         LoreGlobalArgs::default(),
         service_log_callback(service_state),
     );
-    LORE_CONTEXT.scope(execution, async {
+    lore_base::task_local::scope(&LORE_CONTEXT, execution, async {
         let Ok(global) = get_global_data_dir() else {
             return;
         };
         let mount = async {
             if let Some(manager) = MountManagerState::mount_manager()
-                && let Err(err) = Box::pin(manager.mount_registered_instances()).await
+                && let Err(err) = manager.mount_registered_instances_boxed().await
             {
                 lore_revision::lore_warn!(
                     "Mounting the virtual instances of the recovered external root failed: {err}"
