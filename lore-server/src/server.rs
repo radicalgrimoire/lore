@@ -1027,7 +1027,7 @@ impl ConfiguredImmutableStore {
     }
 }
 
-/// `local_free_space` is the reading of the volume a composite store's local tier is on.
+/// `local_free_space` is the free space read at a composite store's local tier's path.
 async fn configure_immutable_store_via_plugin(
     registry: &PluginRegistry,
     settings: &Settings,
@@ -2331,7 +2331,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
         configure_mutable_store_via_plugin(&plugin_registry, &settings, immutable_store.clone())
             .await?;
 
-    crate::util::local_store_monitor::start_local_store_monitor(
+    let _local_store_monitor = crate::util::local_store_monitor::start_local_store_monitor(
         monitored_local_store_paths(local_stores),
         published_free_space,
         &settings.server.local_store_monitor,

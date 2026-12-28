@@ -1,9 +1,10 @@
 ---
 status: accepted
 date: 2026-12-25
+amended: 2026-12-27
 ---
 
-# ADR-00077: Release builds for development compile Lore's crates through a compiler wrapper
+# ADR-00077: Dev builds for development compile Lore's crates through a compiler wrapper
 
 ## Context and Problem Statement
 
@@ -25,7 +26,9 @@ those options?
 - An sccache a developer uses keeps caching.
 - A plain `cargo build --release` and `cargo unit` build as before.
 - Measurements of run time, allocations and memory copies stay on the code a plain build makes.
-- The shipped profile, `release-lto`, and CI's builds don't change.
+- The shipped profile, `release-lto`, and CI's builds don't change. **Amended 2026-12-27:** the
+  shipped profile is `release`, which `release-lto` inherits unchanged, and a plain
+  `cargo build --release` builds it.
 
 ## Considered Options
 
@@ -50,7 +53,7 @@ follow give the script's commands. Local builds keep the profile's settings: 8 c
 units for `lore-revision` and `lore` made incremental rebuilds slower.
 
 The options stay listed in the wrapper's doc comment alone. A change to them is measured again as
-below, and the measurements in [testing](../code-standards/testing.md#the-fastest-release-builds)
+below, and the measurements in [testing](../code-standards/testing.md#the-fastest-dev-builds)
 change with it.
 
 ### Consequences
@@ -66,6 +69,19 @@ change with it.
   need, run from the repository's root.
 - Neutral, because the unstable options rest on `RUSTC_BOOTSTRAP`, which the wrapper sets to each
   Lore crate's name alone.
+- Amended 2026-12-27: development builds and test runs, `cargo unit`, `scripts/build-both.py` and
+  the smoke suite's default binaries among them, use the `dev` profile, whose settings `release`
+  shares, so the decision and its measurements below apply to `dev` builds, and the `release`
+  commands of ADR-00067, ADR-00068 and ADR-00069 run on `dev`. A `release` build stays a valid
+  explicit choice and builds through the wrapper the same way. `cargo check`, `cargo clippy` and an
+  editor's rust-analyzer build in the same `debug` directory and wait for a build there, and a
+  build waits for them, unless they are given a target directory of their own. **Amended
+  2026-12-27:** `release` is the shipped build's profile, and its settings are no longer `dev`'s.
+  Build it plainly, with `cargo build --release`: through the script, the wrapper gives Lore's
+  crates its options in that build too, `-Clink-dead-code` among them, so its binaries are not the
+  shipped ones. The wrapper reads no profile and changes no profile
+  setting, and a plain cargo command never runs it: only the script names it as `RUSTC_WRAPPER`
+  and `RUSTC_WORKSPACE_WRAPPER`.
 
 ## Pros and Cons of the Options
 
@@ -73,7 +89,8 @@ change with it.
 
 - Good, because every command gets them without a script.
 - Bad, because `release-lto` and the shipped binaries would get them too, or need a profile of their
-  own, and `rustflags` would need `RUSTC_BOOTSTRAP` for every crate, the dependencies included.
+  own (**amended 2026-12-27:** `release`, the shipped build's profile), and `rustflags` would need
+  `RUSTC_BOOTSTRAP` for every crate, the dependencies included.
 
 ### `cargo unit`'s launcher running its build through the wrapper itself
 
