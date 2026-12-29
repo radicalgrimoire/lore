@@ -6,11 +6,11 @@
 //! `read_at`, `read_exact_at`, `read_vectored_at`, `write_at`, `write_all_at`,
 //! `write_vectored_at`, `open_read_head`, `read_file_bytes`, `write_file_bytes`, `sync`,
 //! `metadata`, `stat`, `symlink_stat`, `file_metadata`, `holds_name_exactly`, `rename`, `copy`,
-//! `remove_file`, `read_dir`, `create_dir_all`, `set_permissions`, `make_owner_writable`,
-//! `remove_dir` and `remove_dir_all`. A backend implements all twenty-five as inherent methods on
-//! its own type.
+//! `remove_file`, `read_dir`, `read_dir_names`, `create_dir_all`, `set_permissions`,
+//! `make_owner_writable`, `remove_dir` and `remove_dir_all`. A backend implements all twenty-six
+//! as inherent methods on its own type.
 //!
-//! Those twenty-five dispatch, including the metadata ones a completion backend will keep on the
+//! Those twenty-six dispatch, including the metadata ones a completion backend will keep on the
 //! syscall pool anyway — a ring-submitted `statx` is punted to a kernel worker making the same
 //! blocking call, so it buys no parallelism. Routing them anyway is what makes a backend able to
 //! override any of them and a driver instance self-contained, rather than partly bypassed. It
@@ -18,8 +18,9 @@
 //!
 //! The operations every backend runs the same way go to the psync backend directly, outside the
 //! backend surface, and a backend cannot override them: `write_file_segments_atomic`,
-//! `write_file_segments`, `write_file_bytes_unbuffered`, `write_file_bytes_stamped`,
-//! `write_file_bytes_unbuffered_stamped`, `set_len`, `empty`, `next_data`, `is_at_raw`,
+//! `write_file_segments_atomic_ordered`, `write_file_segments`, `write_file_bytes_unbuffered`,
+//! `write_file_bytes_stamped`, `write_file_bytes_unbuffered_stamped`,
+//! `write_file_bytes_before_rename` on macOS, `set_len`, `empty`, `next_data`, `is_at_raw`,
 //! `remove_dir_all_keeping`, `names_one_entry`, `filesystem_of`, `symlink_stat_pair` and
 //! `compare_symlinks` run on the syscall pool, and `remove_dir_all_in_background` on a thread of
 //! its own.
@@ -375,6 +376,31 @@ impl IoDriver {
             .await
     }
 
+    /// [`Self::write_file_segments_atomic`] with the file flushed so that its contents reach the
+    /// drive before the rename does, for a write that needs a crash to leave the previous file or
+    /// the new one and nothing more: [`crate::sync_ordered`], `F_BARRIERFSYNC` on macOS, which
+    /// doesn't empty the drive's cache, so there the write may still be lost to a power loss once
+    /// the call returns. Elsewhere it is [`Self::write_file_segments_atomic`] with `durable`. The
+    /// parent directory is synced, best-effort, either way.
+    pub async fn write_file_segments_atomic_ordered<B: StableBufList, C: Send + 'static>(
+        &self,
+        temporary_path: impl Into<PathBuf>,
+        final_path: impl Into<PathBuf>,
+        options: &OpenOptions,
+        buffers: B,
+        completion: C,
+    ) -> std::io::Result<()> {
+        PsyncDriver
+            .write_file_segments_atomic_ordered(
+                options.clone(),
+                temporary_path.into(),
+                final_path.into(),
+                buffers,
+                completion,
+            )
+            .await
+    }
+
     /// The storage layer's whole-file write in place, as a single job on the syscall pool, whatever
     /// the backend: creates or truncates `path` (per `options`), writes the gathered contents of all
     /// segments, and with `durable` syncs file data and metadata and best-effort syncs the parent
@@ -612,6 +638,25 @@ impl IoDriver {
             DriverInner::Uring(driver) => driver.read_dir(path).await,
             #[cfg(target_family = "windows")]
             DriverInner::Iocp(driver) => driver.read_dir(path).await,
+        }
+    }
+
+    /// Lists the names in `path` and what each is, a symbolic link not followed, a chunk of names
+    /// per dispatch.
+    ///
+    /// The listing [`Self::read_dir`] makes without its stat per child: on Unix each kind is the
+    /// `d_type` the directory read returns, and only a name whose file system leaves it unknown is
+    /// stat'd. On Windows it reads the same search as [`Self::read_dir`], whose records give each
+    /// kind, and stats nothing. The open is awaited, so a directory that cannot be read fails
+    /// here.
+    pub async fn read_dir_names(&self, path: impl AsRef<Path>) -> std::io::Result<crate::DirNames> {
+        let path = path.as_ref().to_path_buf();
+        match &*self.inner {
+            DriverInner::Psync(driver) => driver.read_dir_names(path).await,
+            #[cfg(target_os = "linux")]
+            DriverInner::Uring(driver) => driver.read_dir_names(path).await,
+            #[cfg(target_family = "windows")]
+            DriverInner::Iocp(driver) => driver.read_dir_names(path).await,
         }
     }
 
@@ -884,6 +929,44 @@ impl IoDriver {
             #[cfg(target_family = "windows")]
             DriverInner::Iocp(driver) => driver.write_file_bytes(path, data, durable).await,
         }
+    }
+
+    /// Writes `data` as the entire contents of `path`, a temporary file the caller renames over its
+    /// target once this returns, and flushes it so that its contents reach the drive before that
+    /// rename does: a crash then leaves the target with its old contents or the new ones, never
+    /// part of them. On macOS the flush is [`crate::sync_ordered`]'s `F_BARRIERFSYNC`,
+    /// which orders the writes without emptying the drive's cache, so the contents survive a power
+    /// loss only once a later full flush, such as [`crate::sync_dir`]'s, returns. Elsewhere it is
+    /// [`Self::write_file_bytes`] with `durable`.
+    ///
+    /// Fails with `InvalidInput` for data larger than [`WHOLE_FILE_LIMIT`], as
+    /// [`Self::write_file_bytes`] does.
+    #[cfg(target_os = "macos")]
+    pub fn write_file_bytes_before_rename(
+        &self,
+        path: impl AsRef<Path>,
+        data: Bytes,
+    ) -> impl Future<Output = std::io::Result<std::fs::Metadata>> {
+        let path = path.as_ref().to_path_buf();
+        async move {
+            check_whole_file_len(data.len())?;
+            PsyncDriver::write_file_bytes(path, data, false, |path, data, _| {
+                crate::unbuffered::write_file_before_rename(path, data)
+            })
+            .await
+        }
+    }
+
+    /// Writes `data` as the entire contents of `path`, a temporary file the caller renames over its
+    /// target once this returns, as [`Self::write_file_bytes`] with `durable` does: the flush
+    /// reaches the drive here, so the contents reach it before that rename does.
+    #[cfg(not(target_os = "macos"))]
+    pub fn write_file_bytes_before_rename(
+        &self,
+        path: impl AsRef<Path>,
+        data: Bytes,
+    ) -> impl Future<Output = std::io::Result<std::fs::Metadata>> {
+        self.write_file_bytes(path, data, true)
     }
 
     /// Writes `data` as the entire contents of `path` as [`Self::write_file_bytes`] does, in one

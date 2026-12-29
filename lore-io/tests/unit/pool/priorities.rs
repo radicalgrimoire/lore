@@ -19,6 +19,7 @@ use lore_io::pool::task::new_task;
 use lore_io::pool::*;
 use parking_lot::Mutex;
 
+use super::held_within;
 use super::occupy_the_only_thread;
 use super::push;
 use super::queued_job_at;
@@ -36,24 +37,6 @@ fn submit_at<T: Send + 'static>(
         Priority::Normal => pool.submit_write(work),
         Priority::High => polled_once(high_priority(async { pool.submit_write(work) })),
         Priority::Top => polled_once(top_priority(async { pool.submit_write(work) })),
-    }
-}
-
-/// How many checks [`back_off`] spins through before it yields, so a wait that another processor
-/// answers promptly never yields and keeps the timing of a plain spin.
-const SPINS_BEFORE_YIELD: u32 = 1_000;
-
-/// Backs off one check of a wait on another thread, counted in `checks`: spins for the first
-/// [`SPINS_BEFORE_YIELD`], then yields the processor, so a wait on a thread that shares its
-/// processor lets that thread run rather than spinning out a time slice, as it would where a
-/// woken thread doesn't preempt a running one. One `spin_loop` per check, unlike
-/// `crossbeam_utils::Backoff`, so a wait answered promptly is noticed as soon as it is answered.
-fn back_off(checks: &mut u32) {
-    if *checks < SPINS_BEFORE_YIELD {
-        *checks += 1;
-        std::hint::spin_loop();
-    } else {
-        std::thread::yield_now();
     }
 }
 
@@ -901,12 +884,26 @@ async fn a_panic_at_any_priority_resumes_on_the_awaiter() {
     }
 }
 
-/// Counts its wakes.
-struct CountingWake(AtomicUsize);
+/// Counts its wakes, and unparks `thread` after each.
+struct CountingWake {
+    wakes: AtomicUsize,
+    thread: std::thread::Thread,
+}
+
+impl CountingWake {
+    /// A waker that has counted no wakes and unparks the calling thread after each wake.
+    fn new() -> Self {
+        Self {
+            wakes: AtomicUsize::new(0),
+            thread: std::thread::current(),
+        }
+    }
+}
 
 impl std::task::Wake for CountingWake {
     fn wake(self: Arc<Self>) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.wakes.fetch_add(1, Ordering::SeqCst);
+        self.thread.unpark();
     }
 }
 
@@ -917,8 +914,8 @@ impl std::task::Wake for CountingWake {
 fn completion_wakes_the_waker_the_last_poll_left() {
     let pool = SyscallPool::new(1);
     let (release, blocker) = occupy_the_only_thread(&pool);
-    let first = Arc::new(CountingWake(AtomicUsize::new(0)));
-    let last = Arc::new(CountingWake(AtomicUsize::new(0)));
+    let first = Arc::new(CountingWake::new());
+    let last = Arc::new(CountingWake::new());
     let first_waker = Waker::from(Arc::clone(&first));
     let last_waker = Waker::from(Arc::clone(&last));
     let mut task = std::pin::pin!(pool.submit_write(|| 5));
@@ -933,13 +930,17 @@ fn completion_wakes_the_waker_the_last_poll_left() {
     drop(blocker);
 
     for _ in 0..2000 {
-        if last.0.load(Ordering::SeqCst) > 0 {
+        if last.wakes.load(Ordering::SeqCst) > 0 {
             break;
         }
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert_eq!(last.0.load(Ordering::SeqCst), 1, "the last waker, once");
-    assert_eq!(first.0.load(Ordering::SeqCst), 0, "not the replaced one");
+    assert_eq!(last.wakes.load(Ordering::SeqCst), 1, "the last waker, once");
+    assert_eq!(
+        first.wakes.load(Ordering::SeqCst),
+        0,
+        "not the replaced one"
+    );
     assert_eq!(
         task.as_mut().poll(&mut Context::from_waker(&last_waker)),
         Poll::Ready(5)
@@ -952,26 +953,21 @@ fn completion_wakes_the_waker_the_last_poll_left() {
 #[test]
 fn polls_racing_the_completion_end_with_the_result() {
     let pool = SyscallPool::new(2);
-    let wake = Arc::new(CountingWake(AtomicUsize::new(0)));
+    let wake = Arc::new(CountingWake::new());
     let waker = Waker::from(Arc::clone(&wake));
     let limit = Duration::from_secs(2);
     for round in 0..20_000_usize {
         let mut task = std::pin::pin!(pool.submit_write(move || round));
         loop {
-            let wakes = wake.0.load(Ordering::SeqCst);
+            let wakes = wake.wakes.load(Ordering::SeqCst);
             if let Poll::Ready(value) = task.as_mut().poll(&mut Context::from_waker(&waker)) {
                 assert_eq!(value, round);
                 break;
             }
-            let deadline = std::time::Instant::now() + limit;
-            let mut checks = 0;
-            while wake.0.load(Ordering::SeqCst) == wakes {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "round {round} was left pending without a wake for {limit:?}"
-                );
-                back_off(&mut checks);
-            }
+            assert!(
+                held_within(limit, || wake.wakes.load(Ordering::SeqCst) != wakes),
+                "round {round} was left pending without a wake for {limit:?}"
+            );
         }
     }
 }
@@ -1092,16 +1088,17 @@ fn a_claim_racing_the_keep_alive_restarts_the_keep_alive() {
         .thread
         .store(Some(Arc::new(std::thread::current())));
     let stop = AtomicBool::new(false);
+    let limit = Duration::from_secs(2);
     let stale = std::thread::scope(|scope| {
-        scope.spawn(|| {
+        let claimer = scope.spawn(|| {
             let mut delay = 0_u32;
-            let mut checks = 0;
             while !stop.load(Ordering::Relaxed) {
                 if !pool.shared.is_idle(0) {
-                    back_off(&mut checks);
+                    let _ = held_within(limit, || {
+                        pool.shared.is_idle(0) || stop.load(Ordering::Relaxed)
+                    });
                     continue;
                 }
-                checks = 0;
                 for _ in 0..delay {
                     std::hint::spin_loop();
                 }
@@ -1113,10 +1110,12 @@ fn a_claim_racing_the_keep_alive_restarts_the_keep_alive() {
             .filter(|_| {
                 let mut idle_since = Some(0);
                 pool.shared.announce_idle(0);
+                claimer.thread().unpark();
                 pool.shared.park_until_claimed(0, &mut idle_since) && idle_since.is_some()
             })
             .count();
         stop.store(true, Ordering::Relaxed);
+        claimer.thread().unpark();
         stale
     });
     assert_eq!(stale, 0, "claims that left the old idle start behind");
@@ -1162,33 +1161,31 @@ fn a_thread_ending_idle_with_nothing_queued_gives_its_reservation_back() {
 /// A thread that finds nothing queued and parks is woken by the next submission, wherever that
 /// submission falls against the thread's last check of the queues, its announcement and its park.
 /// Each job sets a flag and then holds its thread for a delay that grows by round, and the
-/// submitter submits the next job as soon as it sees the flag, so the thread's check and
-/// announcement sweep across the submission. A lost wake leaves the job queued behind a parked
-/// thread until its keep-alive, past the limit.
+/// submitter submits the next job as soon as it sees the flag where the flag comes within
+/// [`SPIN_BEFORE_PARK`], so the thread's check and announcement sweep across the submission. A
+/// lost wake leaves the job queued behind a parked thread until its keep-alive, past the limit.
 #[test]
 fn no_wake_is_lost_as_threads_park_and_work_arrives() {
     let pool = SyscallPool::new(1);
     let finished = Arc::new(AtomicUsize::new(0));
     let limit = Duration::from_secs(2);
+    let submitter = std::thread::current();
     for round in 1..=30_000_usize {
         let flag = Arc::clone(&finished);
+        let submitter = submitter.clone();
         let work = move || {
             flag.store(round, Ordering::SeqCst);
+            submitter.unpark();
             let mut held = 0;
             while held < round % 3_000 {
                 held = std::hint::black_box(held + 1);
             }
         };
         drop(submit_at(&pool, Priority::ALL[round % 3], work));
-        let deadline = std::time::Instant::now() + limit;
-        let mut checks = 0;
-        while finished.load(Ordering::SeqCst) != round {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "round {round} was not run within {limit:?}"
-            );
-            back_off(&mut checks);
-        }
+        assert!(
+            held_within(limit, || finished.load(Ordering::SeqCst) == round),
+            "round {round} was not run within {limit:?}"
+        );
     }
 }
 

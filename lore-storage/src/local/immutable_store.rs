@@ -1198,6 +1198,8 @@ impl<'a> Drop for SerializeFailureGuard<'a> {
 impl ImmutableStoreBucket {
     #[lore_macro::test_pub]
     async fn deserialize_files(path: PathBuf) -> Result<BucketFile, LocalImmutableStoreError> {
+        #[cfg(feature = "test-util")]
+        crate::test_util::bucket_open_point(&path);
         let (file, metadata, head) = match lore_io::IoDriver::global()
             .open_read_head(
                 &path,
@@ -1564,6 +1566,17 @@ impl ImmutableStoreBucket {
         atomic::fence(atomic::Ordering::Release);
 
         Ok(())
+    }
+
+    /// Marks the bucket loaded, once, holding nothing, as [`Self::deserialize`] loads one whose
+    /// file is not found, without looking for the file. A bucket not loaded holds nothing, see
+    /// [`Self::reset_content`].
+    fn deserialize_absent(&mut self) {
+        if self.deserialized {
+            return;
+        }
+        self.deserialized = true;
+        atomic::fence(atomic::Ordering::Release);
     }
 
     /// Claim the bucket's dirty mark and write it, see [`Self::serialize_files`]. A bucket whose
@@ -1944,7 +1957,9 @@ impl ImmutableStoreGroup {
 }
 
 /// Loads each bucket not yet loaded of each of `groups`, given with its index, in turn. A failure
-/// leaves the other buckets loading, and the first failure is returned.
+/// leaves the other buckets loading, and the first failure is returned. The buckets not loaded of
+/// a group whose packstore found no group directory have no file, see
+/// [`crate::packstore::PackStore::group_directory_absent`], and load as empty without opening one.
 async fn deserialize_groups(
     groups: Vec<(usize, Arc<ImmutableStoreGroup>)>,
     path: Arc<PathBuf>,
@@ -1952,15 +1967,19 @@ async fn deserialize_groups(
 ) -> Result<(), LocalImmutableStoreError> {
     let mut result = Ok(());
     for (group_index, group) in &groups {
+        let absent = group.packstore.group_directory_absent();
         let active_buckets = group.bucket_count.load(atomic::Ordering::Relaxed);
         for bucket_index in 0..active_buckets {
             let bucket = group.bucket(bucket_index);
             if bucket.read().await.deserialized {
                 continue;
             }
+            let mut bucket = bucket.write().await;
+            if absent {
+                bucket.deserialize_absent();
+                continue;
+            }
             let loaded = bucket
-                .write()
-                .await
                 .deserialize(
                     group,
                     path.as_path(),
@@ -2232,6 +2251,11 @@ impl LocalImmutableStore {
     /// part of a refresh, which is what lets that do all its I/O before it touches a
     /// group.
     ///
+    /// One name-only listing of `index/` says which groups have a directory, and only those are
+    /// read; a group it found is read without a stat, and one removed since reads as having no
+    /// marker and no bucket files, unwritten. Where the listing gives no answer, every group is
+    /// stat'd first.
+    ///
     /// Not read-only despite the name: it rolls forward a pending level transition it
     /// finds, which is a rename on disk. That is safe to do while another process
     /// holds a stale view, because whoever left the transition pending had already
@@ -2262,6 +2286,7 @@ impl LocalImmutableStore {
             // unwritten. Without one, every group is probed.
             let existing =
                 crate::local::fan_out::existing_group_dirs(&index_path, GROUP_COUNT).await;
+            let listed = existing.is_some();
             let mut tasks = JoinSet::new();
             for group_index in 0..GROUP_COUNT {
                 if existing
@@ -2275,17 +2300,19 @@ impl LocalImmutableStore {
                     // A group directory that cannot be read fails the open: taken for one never
                     // written, the group would be laid out at the initial level, where lookups
                     // miss its bucket files, and a write would commit that level over them.
-                    match crate::fs_util::exists(&group_path).await {
-                        Ok(true) => {}
-                        Ok(false) => return (group_index, Ok(GroupLevel::Unwritten)),
-                        Err(err) => {
-                            return (
-                                group_index,
-                                Err(LocalImmutableStoreError::internal_with_context(
-                                    err,
-                                    "Failed to read group directory",
-                                )),
-                            );
+                    if !listed {
+                        match crate::fs_util::exists(&group_path).await {
+                            Ok(true) => {}
+                            Ok(false) => return (group_index, Ok(GroupLevel::Unwritten)),
+                            Err(err) => {
+                                return (
+                                    group_index,
+                                    Err(LocalImmutableStoreError::internal_with_context(
+                                        err,
+                                        "Failed to read group directory",
+                                    )),
+                                );
+                            }
                         }
                     }
                     // Roll forward any pending fan-out commit before reading the marker. After this returns the marker reflects the post-recovery state.

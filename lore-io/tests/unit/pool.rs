@@ -555,7 +555,70 @@ mod take_queue_high_water {
     }
 }
 
-/// Events in each race between taking a peak and the event that raises it.
+mod raise_peak {
+    use super::*;
+
+    #[test]
+    fn raises_a_peak_to_a_higher_value() {
+        let peak = AtomicUsize::new(3);
+        raise_peak(&peak, 7);
+        assert_eq!(peak.load(Ordering::SeqCst), 7);
+    }
+
+    #[test]
+    fn leaves_a_peak_at_or_above_the_value() {
+        let peak = AtomicUsize::new(7);
+        raise_peak(&peak, 7);
+        raise_peak(&peak, 2);
+        assert_eq!(peak.load(Ordering::SeqCst), 7);
+    }
+
+    /// Raises from several threads at once leave the peak at the highest value raised.
+    #[test]
+    fn concurrent_raises_leave_the_highest() {
+        let peak = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                let peak = &peak;
+                scope.spawn(move || {
+                    for value in 0..10_000 {
+                        raise_peak(peak, value * 4 + thread);
+                    }
+                });
+            }
+        });
+        assert_eq!(peak.load(Ordering::SeqCst), 9_999 * 4 + 3);
+    }
+}
+
+/// How long [`held_within`] spins before it parks: long enough that a wait another processor
+/// answers promptly ends within it, keeping the timing of a plain spin there, and short enough that
+/// a wait on a thread queued behind the waiter for its processor costs little.
+const SPIN_BEFORE_PARK: Duration = Duration::from_micros(50);
+
+/// Waits on the calling thread until `done` holds, for at most `limit`, and says whether it held.
+/// Spins for [`SPIN_BEFORE_PARK`], then parks between checks, so a wait on a thread that has no
+/// processor gives its processor up rather than holding it, as a spin or a yield would where a
+/// woken thread doesn't preempt a running one. The thread that makes `done` hold unparks the
+/// waiting thread after it does. One `spin_loop` per check, so a wait answered promptly is
+/// noticed as soon as it is answered.
+pub(crate) fn held_within(limit: Duration, done: impl Fn() -> bool) -> bool {
+    let start = std::time::Instant::now();
+    while !done() {
+        let waited = start.elapsed();
+        if waited >= limit {
+            return false;
+        }
+        if waited < SPIN_BEFORE_PARK {
+            std::hint::spin_loop();
+        } else {
+            std::thread::park_timeout(limit - waited);
+        }
+    }
+    true
+}
+
+/// The events in each race between taking a peak and the event that raises it.
 const PEAK_RACE_EVENTS: usize = 100_000;
 
 /// Spins for a while that varies with `event`, the index of an event, so the events of a peak race
@@ -570,12 +633,11 @@ fn pause(event: usize) {
 /// the peaks taken short of the events raised before the previous take.
 ///
 /// A second thread runs [`PEAK_RACE_EVENTS`] events, each after a [`pause`] that varies with the
-/// event's index, while this thread takes peaks back to back until every event has returned, so the
-/// events fall at many points of the takes. Neither thread waits for the other between events, so
-/// the race lasts as long as its events do, however few processors the threads share: where they
-/// share one, an event falls where the scheduler preempts a take. The takes also end once the
-/// second thread has ended, so a panic there fails the test rather than leaving the takes to spin,
-/// and a last take counts every event raised, however early the second thread ended.
+/// event's index, while this thread takes peaks back to back until the second thread has ended, so
+/// the events fall at many points of the takes. Neither thread waits for the other between events,
+/// so where they share one processor an event falls where the scheduler preempts a take. The takes
+/// end once the second thread has ended, so a panic there fails the test rather than leaving the
+/// takes to spin. A last take counts every event raised, however early the second thread ended.
 fn short_peaks_in_race(raise: impl Fn() + Sync, mut take: impl FnMut() -> usize) -> usize {
     let raised = AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -588,7 +650,7 @@ fn short_peaks_in_race(raise: impl Fn() + Sync, mut take: impl FnMut() -> usize)
         });
         let mut floor = 0;
         let mut short = 0;
-        while floor < PEAK_RACE_EVENTS && !raising.is_finished() {
+        while !raising.is_finished() {
             if take() < floor {
                 short += 1;
             }
@@ -601,6 +663,15 @@ fn short_peaks_in_race(raise: impl Fn() + Sync, mut take: impl FnMut() -> usize)
         short
     })
 }
+
+/// The threads alive while one gives its reservation back and starts again, in the dip race.
+const DIP_THREADS: usize = 4;
+
+/// The dips in the dip race.
+const DIPS: usize = 20_000;
+
+/// How long the dip race waits for a take after a start.
+const DIP_TAKE_LIMIT: Duration = Duration::from_secs(10);
 
 mod take_threads_high_water {
     use super::*;
@@ -651,6 +722,57 @@ mod take_threads_high_water {
         assert_eq!(
             short, 0,
             "peaks short of the threads started before the previous take"
+        );
+    }
+
+    /// A thread that gives its reservation back and starts again, as
+    /// `give_back_idle_reservation` does, counts in the next peak, though the peak may hold as
+    /// many threads already when it starts. A second thread takes one thread from the count alive
+    /// and starts one again, then waits for a take that began after the start, while this thread
+    /// takes peaks back to back: the first take after each start counts every thread. It catches a
+    /// take that reads the threads alive before it resets the peak on any processor, and a start
+    /// whose count isn't ordered before its raise only on one that reorders them.
+    #[test]
+    fn a_thread_starting_again_counts_in_the_next_peak() {
+        let pool = SyscallPool::new(DIP_THREADS);
+        for _ in 0..DIP_THREADS {
+            pool.shared.thread_started();
+        }
+        let started = AtomicUsize::new(0);
+        let taken = AtomicUsize::new(0);
+        let short = std::thread::scope(|scope| {
+            let dipping = scope.spawn(|| {
+                for dip in 1..=DIPS {
+                    pause(dip);
+                    pool.shared.alive.fetch_sub(1, Ordering::Relaxed);
+                    pool.shared.thread_started();
+                    started.store(dip, Ordering::SeqCst);
+                    assert!(
+                        held_within(DIP_TAKE_LIMIT, || taken.load(Ordering::SeqCst) >= dip),
+                        "no take began after start {dip} within {DIP_TAKE_LIMIT:?}"
+                    );
+                }
+            });
+            let mut checked = 0;
+            let mut short = 0;
+            while !dipping.is_finished() {
+                let seen = started.load(Ordering::SeqCst);
+                let peak = pool.take_threads_high_water();
+                if seen > checked {
+                    if peak < DIP_THREADS {
+                        short += 1;
+                    }
+                    checked = seen;
+                }
+                taken.store(seen, Ordering::SeqCst);
+                dipping.thread().unpark();
+            }
+            short
+        });
+
+        assert_eq!(
+            short, 0,
+            "peaks short of the threads started before the take"
         );
     }
 }
