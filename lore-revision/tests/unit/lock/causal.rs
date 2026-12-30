@@ -19,6 +19,7 @@ use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::lock::LockError;
 use lore_revision::lock::causal::Chain;
 use lore_revision::lock::causal::IN_FLIGHT;
+use lore_revision::lock::causal::Kept;
 use lore_revision::lock::causal::Latest;
 use lore_revision::lock::causal::Lease;
 use lore_revision::lock::causal::LockHolder;
@@ -303,6 +304,7 @@ fn concluded() -> Chain {
         content: Hash::from([2; 32]),
         deleted: None,
         off_protocol: None,
+        kept: Kept::No,
     })
 }
 
@@ -673,6 +675,9 @@ async fn reserve_all_leaves_its_keys_to_a_later_cancel_when_a_yields_cancel_fail
     assert!(reserved.unwrap_err().is_unavailable());
     assert!(store.held_by(newer) > 0);
     assert_eq!(transaction.held(&entries).count(), 0);
+    let unheld: Vec<(Hash, bool)> = transaction.unheld(&entries).map(|(_, key)| key).collect();
+    assert_eq!(unheld.len(), store.held_by(newer));
+    assert!(unheld.contains(&(entries[0].key, true)));
     cancel(&store, &mut transaction, &entries).await.unwrap();
     assert!(
         store
@@ -905,6 +910,30 @@ async fn reserve_all_stops_at_a_cancel_during_a_waits_backoff() {
     );
     assert_eq!(store.held_by(older), 0);
     assert_eq!(transaction.held(&entries).count(), 0);
+}
+
+/// A transaction id's time is the Unix milliseconds its first 6 bytes hold, big-endian: an id
+/// made now reads as a time between the clock's readings before and after it.
+#[test]
+fn a_transaction_id_reads_as_the_milliseconds_it_was_made_at() {
+    let millis = 0x0193_4f2a_b6c1_u64;
+    let mut bytes = [0xff; 16];
+    bytes[..6].copy_from_slice(&millis.to_be_bytes()[2..]);
+    assert_eq!(TransactionId::from_bytes(bytes).millis(), millis);
+
+    let since_epoch = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("the clock is past the epoch")
+            .as_millis() as u64
+    };
+    let before = since_epoch();
+    let made = TransactionId::now().millis();
+    let after = since_epoch();
+    assert!(
+        (before..=after).contains(&made),
+        "{made} lies outside {before}..={after}"
+    );
 }
 
 /// A transaction cancelled while it delivers its last outcome cancels what it holds and fails as
@@ -1330,7 +1359,7 @@ async fn reserve_all_holds_only_stored_keys_after_a_call_dropped_during_its_roll
     assert!(dropped.is_err(), "the call ended before it was dropped");
     assert_eq!(reserved.unwrap(), Reserved::Settled);
     let state = store.state();
-    for (key, _) in transaction.held(&entries) {
+    for (_, (key, _)) in transaction.held(&entries) {
         assert!(
             state
                 .locks

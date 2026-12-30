@@ -16,6 +16,8 @@ use crate::lore::Hash;
 use crate::lore::RepositoryId;
 
 pub mod causal;
+pub mod causal_client;
+pub mod enforcement;
 pub mod file;
 pub mod util;
 
@@ -86,6 +88,13 @@ pub trait LockStore: Send + Sync {
         repository: RepositoryId,
         resources: &[LockResource],
     ) -> Result<Vec<LockResource>, LockError>;
+
+    /// Whether the store may hold a lock in `repository`: `false` only where it holds none. This
+    /// default answers `true` without a read, so a caller that would skip work on `false` does it
+    /// as before; a store that can tell from at most one lock read overrides it.
+    async fn holds_any(&self, _repository: RepositoryId) -> Result<bool, LockError> {
+        Ok(true)
+    }
 
     /// The most resources this store applies as one atomic operation, if it has a limit.
     ///

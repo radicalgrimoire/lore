@@ -62,9 +62,6 @@ pub async fn lock_tree(
 /// the path out, emitting a `LoreEvent::FilterExclude` there. Unless `force` puts the command past
 /// the filter, the path is asked about as the kind the tree holds there, and is past the ignore slot
 /// where the tree tracks it ([`State::tracks`]).
-///
-/// The tree is read again only where the filter would leave the path out, a cold path, which is
-/// boxed.
 pub async fn lock_path_node(
     repository: &Arc<RepositoryContext>,
     tree: &Arc<State>,
@@ -72,9 +69,27 @@ pub async fn lock_path_node(
     force: bool,
 ) -> Result<Option<Result<Node, StateError>>, StateError> {
     let node = tree.find_node(repository.clone(), path.as_str()).await;
+    if force {
+        return Ok(Some(node));
+    }
+    lock_path_filtered(repository, tree, path, node).await
+}
+
+/// `node`, which `tree` holds at `path`, through its links where `path` crosses one, or `None`
+/// where the filter leaves `path` out, as [`lock_path_node`] decides it without `force` for a
+/// caller that has found the node already.
+///
+/// The tree is read again only where the filter would leave the path out, a cold path, which is
+/// boxed.
+pub async fn lock_path_filtered(
+    repository: &Arc<RepositoryContext>,
+    tree: &Arc<State>,
+    path: &RelativePath,
+    node: Result<Node, StateError>,
+) -> Result<Option<Result<Node, StateError>>, StateError> {
     let filter = &repository.filter;
     let is_directory = Node::asked_as_directory(node.as_ref().ok());
-    if force || !filter.excludes_tree(path, is_directory, FilterMode::Full) {
+    if !filter.excludes_tree(path, is_directory, FilterMode::Full) {
         return Ok(Some(node));
     }
     let tracked = node.is_ok()
@@ -87,9 +102,12 @@ pub async fn lock_path_node(
     Ok(Some(node))
 }
 
-pub fn assemble_resource_for_path(path: &str, branch: BranchId) -> lock::LockResource {
-    let hash = hash::hash_slice(path.as_bytes());
-    let description = path.to_string();
+/// The resource the original lock service names the file at `path` of `branch` by: the branch,
+/// the BLAKE3 hash of the path and the path itself. Takes the path as an owned string where the
+/// caller has one, so the resource keeps it without a copy.
+pub fn assemble_resource_for_path(path: impl Into<String>, branch: BranchId) -> lock::LockResource {
+    let description = path.into();
+    let hash = hash::hash_slice(description.as_bytes());
     lock::LockResource {
         branch,
         hash,

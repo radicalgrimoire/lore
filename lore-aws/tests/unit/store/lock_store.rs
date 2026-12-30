@@ -47,6 +47,7 @@ const TABLE_NAME: &str = "locks-test";
 /// A failure carrying a service code and nothing else.
 fn service_failure(code: DynamoErrorCode) -> DynamoError {
     AwsError::Aws(AwsCallError::service(ServiceError {
+        resent: false,
         status: http::StatusCode::BAD_REQUEST,
         code,
         message: None,
@@ -58,6 +59,7 @@ fn service_failure(code: DynamoErrorCode) -> DynamoError {
 /// A cancelled transaction, with one reason per entry given.
 fn transaction_canceled(reasons: Vec<CancellationReason>) -> DynamoError {
     AwsError::Aws(AwsCallError::service(ServiceError {
+        resent: false,
         status: http::StatusCode::BAD_REQUEST,
         code: DynamoErrorCode::TransactionCanceledException,
         message: Some(ByteStr::from_static("exists")),
@@ -1386,6 +1388,7 @@ async fn a_shed_lock_release_backs_off() {
 const UNAVAILABLE_FAILURES: [fn() -> DynamoError; 3] = [
     || {
         AwsError::Aws(AwsCallError::service(ServiceError {
+            resent: false,
             status: http::StatusCode::INTERNAL_SERVER_ERROR,
             code: DynamoErrorCode::InternalServerError,
             message: None,
@@ -1855,4 +1858,19 @@ fn a_lock_record_time_is_read_as_any_version_writes_it() {
 fn a_lock_record_time_that_is_not_rfc3339_is_refused() {
     assert_eq!(locked_at("Sun, 22 Nov 2026 12:45:20 +0000"), None);
     assert_eq!(locked_at(""), None);
+}
+
+#[tokio::test]
+async fn whether_a_repository_may_hold_a_lock_is_answered_without_a_read() {
+    let lock_store = DynamoDbLockStore {
+        dynamodb: MockDynamoDb::default().into(),
+        table_name: Arc::from(TABLE_NAME),
+    };
+    assert!(
+        lock_store
+            .holds_any(rand::random())
+            .await
+            .expect("the store answers"),
+        "a repository may hold a lock no consistent read can rule out"
+    );
 }

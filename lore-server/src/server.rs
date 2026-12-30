@@ -95,6 +95,7 @@ use crate::grpc::forwarded_requests::GrpcForwardedRequests;
 use crate::grpc::notification_service::NotificationService;
 use crate::grpc::revision::v1::branch_list::BranchListReads;
 use crate::grpc::revision::v1::service::RevisionServiceInstrumentProvider;
+use crate::grpc::server::CausalLockServiceSettings;
 use crate::hooks::HookDispatcher;
 use crate::hooks::HookRegistrationContext;
 use crate::hooks::HookRegistry;
@@ -162,6 +163,22 @@ mod store_mode {
     pub const REPLICATED: &str = "replicated";
     /// Build no store. `[lock_store]` only.
     pub const NONE: &str = "none";
+}
+
+/// Refuses a lock-store plugin's causal lock store beside a mutable store of mode `remote`: the
+/// reaper reaps the repositories the mutable store lists, and a `remote` mutable store lists none,
+/// so no expired lock would ever be released or announced. The in-memory causal lock store reaps
+/// the repositories its own index lists, beside any mutable store.
+#[lore_macro::test_pub]
+fn check_reapable(causal: &CausalStore, mutable_mode: &str) -> anyhow::Result<()> {
+    if matches!(causal, CausalStore::Plugin(_)) && mutable_mode == store_mode::REMOTE {
+        return Err(anyhow!(
+            "A lock-store plugin's causal lock store can't run beside a `remote` mutable store: \
+             its reaper reaps the repositories the mutable store lists, and a `remote` mutable \
+             store lists none. Use a `local` or plugin mutable store, or lock-store mode `local`"
+        ));
+    }
+    Ok(())
 }
 
 /// Command-line options for the Lore server binary.
@@ -704,6 +721,7 @@ async fn launch_grpc_internal_server(
     immutable_store: Arc<dyn ImmutableStore>,
     mutable_store: Arc<dyn MutableStore>,
     lock_store: Option<Arc<dyn LockStore>>,
+    causal: Option<CausalStore>,
     notification_sender: Arc<dyn NotificationSender>,
     hook_dispatcher: Arc<HookDispatcher>,
     jwt_verifier: Option<JwtVerifier>,
@@ -743,6 +761,7 @@ async fn launch_grpc_internal_server(
             immutable_store,
             mutable_store,
             lock_store,
+            causal,
             notification_sender,
             hook_dispatcher,
             repository_registry,
@@ -1143,6 +1162,38 @@ async fn configure_mutable_store_via_plugin(
                 .map_err(|e| anyhow!("Failed to create mutable store plugin '{mode}': {e}"))
         }
     }
+}
+
+/// Fails where `environment`'s `causal_locks` setting sends clients to the causal lock service and
+/// the server can't serve it: `stores` hold no causal lock store, or `service` disables the
+/// service. So no server tells its clients to use a service it answers `UNIMPLEMENTED`.
+#[lore_macro::test_pub]
+fn require_causal_lock_store(
+    environment: Option<&EnvironmentConfig>,
+    stores: &LockStores,
+    service: &CausalLockServiceSettings,
+) -> Result<()> {
+    let causal_locks = environment
+        .and_then(|environment| environment.config.as_ref())
+        .and_then(|config| config.causal_locks)
+        .unwrap_or_default();
+    if !causal_locks {
+        return Ok(());
+    }
+    if stores.causal.is_none() {
+        return Err(anyhow!(
+            "[environment.config] causal_locks is on, and the [lock_store] builds no causal lock \
+             store: set lock store mode `local`, or a plugin that provides a causal lock store"
+        ));
+    }
+    if !service.enabled {
+        return Err(anyhow!(
+            "[environment.config] causal_locks is on, and \
+             [server.grpc_public_services.causal_lock_service] is disabled: enable the service, \
+             or turn causal_locks off"
+        ));
+    }
+    Ok(())
 }
 
 /// The lock stores `lock_store` names: none for mode `none` or no settings, the in-memory stores
@@ -2342,6 +2393,11 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
         settings.lock_store.as_ref(),
         &settings.plugins,
     )?;
+    require_causal_lock_store(
+        settings.environment.as_ref(),
+        &lock_stores,
+        &settings.server.grpc_public_services.causal_lock_service,
+    )?;
 
     let connection_close_timeout =
         Duration::from_secs(settings.server.connection_close_timeout_seconds as u64);
@@ -2528,6 +2584,28 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                 settings.server.storage_usage_report_interval(),
             ),
         );
+
+        if let Some(causal) = lock_stores.causal.clone() {
+            check_reapable(&causal, &settings.mutable_store.mode)?;
+            let intervals = settings.lock_store.clone().unwrap_or_default();
+            info!(
+                reap_interval_ms = intervals.reap_interval_ms.get(),
+                sample_interval_ms = intervals.sample_interval_ms.get(),
+                "Starting the causal lock store's reaper and item count sampler"
+            );
+            lore_spawn!(
+                endpoints,
+                crate::lock::sweep::sweep_until_shutdown(
+                    causal,
+                    immutable_store.clone(),
+                    mutable_store.clone(),
+                    notification.clone(),
+                    Duration::from_millis(intervals.reap_interval_ms.get()),
+                    Duration::from_millis(intervals.sample_interval_ms.get()),
+                    _shutdown_rx.clone(),
+                )
+            );
+        }
         // One for the process, so that direct and forwarded calls share reads.
         let branch_list_reads = BranchListReads::new(
             settings.feature.as_ref().map_or(
@@ -2599,6 +2677,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                 let immutable_store = immutable_store.clone();
                 let mutable_store = mutable_store.clone();
                 let lock_store = lock_stores.legacy.clone();
+                let causal = lock_stores.causal.clone();
                 let notification_sender = notification.clone();
                 let hook_dispatcher = hook_dispatcher.clone();
                 let jwt_verifier = jwt_verifier.clone();
@@ -2612,6 +2691,7 @@ async fn async_main(settings: (Settings, StringHash), config: ServerConfig) -> R
                     immutable_store,
                     mutable_store,
                     lock_store,
+                    causal,
                     notification_sender,
                     hook_dispatcher,
                     jwt_verifier,

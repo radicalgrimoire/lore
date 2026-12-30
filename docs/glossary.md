@@ -42,7 +42,7 @@ Also see: chain latest, behind, caught up.
 
 ### Ahead
 
-A branch's relation to an unmergeable file's chain latest when the file's history on the branch changes the file to the chain latest's content in a revision numbered no lower than the one that produced it, and the branch has changed the file since. A branch that's ahead contains every concluded edit to the file, so the caught-up check grants it a lock.
+A branch's relation to an unmergeable file's chain latest when the branch has changed the file since, and the caught-up check finds the concluded edit that produced the chain latest's content in the branch's history. The caught-up check grants a branch that's ahead a lock.
 
 Compare to: caught up, behind.
 
@@ -94,9 +94,9 @@ Also see: three-way merge, branch point.
 
 ### Behind
 
-A branch's relation to an unmergeable file's chain latest when the branch isn't caught up and the file's history on it changes the file to the chain latest's content only in revisions numbered below the one that produced it, or never, so the branch is missing a concluded edit. Under strict chain enforcement, the branch's lock request for the file is denied until it's caught up or its history changes the file to that content at or above that revision number, normally by merging the branch that concluded the edit.
+A branch's relation to an unmergeable file's chain latest when the check rules out both caught up and ahead, so the branch is missing a concluded edit. Under strict chain enforcement, the branch's lock request for the file is denied until it's caught up or ahead, normally by merging the branch that concluded the edit.
 
-Compare to: caught up, ahead.
+Compare to: caught up, ahead, indeterminate.
 
 Also see: chain latest, adoption.
 
@@ -145,9 +145,17 @@ The policy for staging a path whose name changed only in letter case (`lore stag
 
 Also see: stage.
 
+### Causal lock service
+
+The lock service, `lore.lock.v1`, that locks a file for a branch and a user in the branch's scope, checks at each acquisition that the branch is caught up on the file's chain latest, and keys each lock in the repository that owns the file. A client uses it where the server says it serves it, and the original lock service otherwise.
+
+Compare to: original lock service.
+
+Also see: lock (n), lock transaction, chain latest, scope.
+
 ### Caught up
 
-A branch's relation to an unmergeable file's chain latest when the file's content at the branch's latest revision equals the chain latest's content. The caught-up check settles it with a single comparison and grants the branch a lock.
+A branch's relation to an unmergeable file's chain latest when the file's content at the branch's latest revision equals the chain latest's content. The caught-up check grants the branch a lock.
 
 Compare to: ahead, behind.
 
@@ -157,9 +165,17 @@ Also see: chain latest.
 
 See content-defined chunking.
 
+### Chain enforcement
+
+A repository's policy for a lock request on an unmergeable file, or a conclusion of one, from a branch that's behind on it, set by the `chain-enforcement` repository metadata key to strict, the default, or advisory. Strict selects denying such a request, or one the caught-up check finds indeterminate, and refusing such a conclusion; advisory selects letting both proceed with a warning. The causal lock service grants such a request whatever the key says, and reports beside the grant the denial strict would give; no conclusion reads the key. `lore repository info` shows the policy the repository sets.
+
+Compare to: lock enforcement.
+
+Also see: behind, indeterminate, chain latest.
+
 ### Chain latest
 
-The record of an unmergeable file's edit chain in one scope. It holds the file's content when the last session on it there concluded, or the content backfill seeded it with, and the revision that produced that content: the one that authored it, not a later revision that only carried it. Where the authoring revision is numbered below the chain latest a conclusion replaces, the most recent merge on the file's history back to it that took the file from its other parent produced the content; with no such merge, the authoring revision did. When that session deleted the file, the record is a tombstone that keeps the last concluded content and marks the file deleted. It's stored as the file's latest entry in the lock store.
+The record of an unmergeable file's edit chain in one scope: the file's content when the last session on it there concluded, or the content backfill seeded it with, and the revision that produced that content. When that session deleted the file, the record is a tombstone that keeps the last concluded content and marks the file deleted. It's stored as the file's latest entry in the lock store.
 
 Compare to: latest.
 
@@ -436,7 +452,7 @@ Compare to: mutable store.
 
 ### Indeterminate
 
-The caught-up check's result when its walk through a file's history runs out of budget before it can place the branch as ahead or behind. Under strict chain enforcement the lock request is denied, and an `Owner` or `Admin` can grant past it (`lore lock acquire --override-indeterminate`); under advisory chain enforcement it's granted with a warning.
+The caught-up check's result when its walk through a file's history runs out of budget, or can't read or find the history it needs, before it can place the branch as ahead or behind. Under strict chain enforcement the lock request is denied, and an `Owner` or `Admin` can grant past it (`lore lock acquire --override-indeterminate`); under advisory chain enforcement it's granted with a warning.
 
 Also see: caught up, ahead, behind.
 
@@ -499,7 +515,7 @@ Also see: sparse working tree, fragment.
 
 ### Lease
 
-How long a held lock lasts without work on it. The holder's own work on the file renews it — marking the file dirty, committing a change to it, or pushing a change to it — and a lock left untouched for the whole lease is released without concluding. A lock taken through the original lock service lasts 30 days, renewed by any call its owner makes to that service.
+How long a held lock lasts without work on it. The holder's own work on the file renews it — marking the file dirty, committing a change to it, or pushing a change to it — and a lock left untouched for the whole lease, seven days, is released without concluding. A lock taken through the original lock service has no lease, and lasts until it's released.
 
 Also see: lock (n), session.
 
@@ -520,6 +536,14 @@ Also see: scope, session, unmergeable file, binary-first.
 ### Lock (v)
 
 To take a file's lock for a branch and the authenticated user (`lore lock acquire`), so no other branch in its scope, and no other user on the branch, can lock the file until the session ends. Locking fails while another branch in the scope holds the lock, or another user does on the branch unless the caller holds the conclude-on-behalf permission, `Owner` or `Admin`; and, for an unmergeable file under strict chain enforcement, when the branch is behind on it or the check is indeterminate.
+
+### Lock enforcement
+
+A repository's policy for a push that changes an unmergeable file without its lock, set by the `lock-enforcement` repository metadata key to strict, the default, or advisory. Strict selects refusing such a push; advisory selects landing it with a warning and recording an off-protocol edit. No push reads the key: `lore repository info` shows the policy the repository sets.
+
+Compare to: chain enforcement.
+
+Also see: lock (n), off-protocol edit.
 
 ### Lock scope
 
@@ -642,6 +666,12 @@ Compare to: virtual instance.
 
 Also see: repository instance, working tree.
 
+### Original lock service
+
+The lock service, `urc.lock`, that locks a file by its path for a branch, with no scope and no check of the file's chain latest. A client uses it where the server doesn't serve the causal lock service, and warns once for each lock command that its locks have no causal protection.
+
+Compare to: causal lock service.
+
 ## P
 
 ### Partition
@@ -672,7 +702,7 @@ Also see: branch, push.
 
 ### Purge
 
-To permanently remove what the default form of an operation leaves in place. The `--purge` option of resetting paths or removing a layer also deletes files Lore doesn't track, and `lore scope purge` removes a scope's metadata and latest entries, which archiving the scope keeps.
+To permanently remove what the default form of an operation leaves in place. The `--purge` option of resetting paths or removing a layer also deletes files Lore doesn't track, and `lore scope purge` removes a scope's metadata and latest entries, which archiving the scope keeps. A purged scope's held locks stay until they're released, concluded or expire.
 
 Also see: reset, layer, scope.
 

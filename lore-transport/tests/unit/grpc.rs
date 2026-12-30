@@ -9,6 +9,7 @@ use futures::StreamExt;
 use lore_base::error::AddressNotFound;
 use lore_base::types::Hash;
 use lore_transport::error::ProtocolError;
+use lore_transport::error::branch_create_error;
 use lore_transport::error::branch_push_error;
 use lore_transport::error::repository_rename_error;
 use tokio_stream::wrappers::TcpListenerStream;
@@ -17,6 +18,7 @@ use tonic::service::Routes;
 use tower::ServiceBuilder;
 
 mod admin_client;
+mod causal_lock_client;
 mod environment_client;
 mod repository_client;
 mod revision_client;
@@ -266,6 +268,47 @@ async fn a_server_verdict_is_returned_without_reconnecting() {
         0,
         "a verdict is not a lost channel, so nothing should reconnect",
     );
+}
+
+/// An acquisition whose open fails because its connection dropped is opened again on the rebuilt
+/// connection, while one the server refuses at its entry cap, which the same entries meet on any
+/// connection, is returned without reconnecting.
+#[tokio::test]
+async fn an_acquisition_whose_open_loses_its_connection_is_opened_again() {
+    use lore_transport::grpc::causal_lock_client::AcquireFailure;
+
+    let cases: [(fn() -> AcquireFailure, usize); 2] = [
+        (
+            || AcquireFailure::Failed(lore_base::error::Disconnected.into()),
+            2,
+        ),
+        (|| AcquireFailure::EntryCap(2), 1),
+    ];
+    for (failure, opens) in cases {
+        let connection = test_connection();
+        let attempts = AtomicUsize::new(0);
+        let rebuilds = AtomicUsize::new(0);
+
+        let result: Result<(), AcquireFailure> = with_reconnect(
+            &connection,
+            || async {
+                if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Err(failure())
+                } else {
+                    Ok(())
+                }
+            },
+            |_| async {
+                rebuilds.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+        )
+        .await;
+
+        assert_eq!(attempts.load(Ordering::Relaxed), opens);
+        assert_eq!(rebuilds.load(Ordering::Relaxed), opens - 1);
+        assert_eq!(result.is_ok(), opens == 2, "{:?}", result.err());
+    }
 }
 
 /// A remote that keeps reporting a lost channel is given up on rather than retried forever.
@@ -573,6 +616,25 @@ fn an_unmarked_refusal_of_a_branch_push_is_internal() {
     let refused = branch_push_error(Status::failed_precondition("refused by a hook"));
 
     assert!(refused.is_internal(), "{refused:?}");
+}
+
+/// A branch create the remote refuses with `FAILED_PRECONDITION` and no details, as Lore Server
+/// refuses a branch in a purged scope, is `InvalidArguments`. One it refuses for a missing fragment
+/// is `AddressNotFound`, and another status maps as any call's does.
+#[test]
+fn a_refused_branch_create_is_invalid_arguments() {
+    let refused = branch_create_error(Status::failed_precondition("the scope is purged"));
+    let missing = branch_create_error(Status::from(ProtocolError::from(missing_address())));
+    let unavailable = branch_create_error(Status::unavailable("restarting"));
+    let internal = branch_create_error(Status::internal("store write failed"));
+
+    assert!(
+        refused.is_invalid_arguments()
+            && missing.is_address_not_found()
+            && unavailable.is_disconnected()
+            && internal.is_internal(),
+        "{refused:?}; {missing:?}; {unavailable:?}; {internal:?}"
+    );
 }
 
 fn rename_error(status: Status) -> lore_transport::error::RepositoryRenameError {

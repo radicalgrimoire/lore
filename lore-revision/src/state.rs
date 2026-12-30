@@ -51,6 +51,7 @@ pub(crate) use counterpart::Matched;
 pub(crate) use counterpart::MovedFiles;
 pub(crate) use counterpart::find_counterpart_node;
 pub(crate) use counterpart::node_at_path;
+pub(crate) use counterpart::path_counterpart;
 pub(crate) use counterpart::same_file_counterpart;
 pub(crate) use counterpart::side_file;
 pub(crate) use diff::DiffFlags;
@@ -65,6 +66,7 @@ use futures::future::Either;
 use lore_base::error::Cancelled;
 use lore_base::error::InvalidPath;
 use lore_base::lore_spawn;
+use lore_base::text::fold_eq;
 use lore_error_set::prelude::*;
 use lore_storage::options::ReadOptions;
 use lore_storage::options::WriteOptions;
@@ -1918,6 +1920,9 @@ struct StateRuntime {
     block_cache: Vec<Arc<NodeBlock>>,
     /// Cache counter
     block_cache_counter: AtomicU64,
+    /// The most blocks `block_cache` keeps, [`MAX_BLOCK_CACHE`] unless a test sets it
+    #[cfg(all(feature = "test-util", not(feature = "bench")))]
+    block_cache_limit: usize,
     /// Memory buffer holding all file metadata block addresses
     block_file_metadata_address: Bytes,
     /// Weak references to each file metadata block
@@ -1960,6 +1965,8 @@ impl StateRuntime {
             block_dirty: vec![],
             block_cache: vec![],
             block_cache_counter: AtomicU64::new(0),
+            #[cfg(all(feature = "test-util", not(feature = "bench")))]
+            block_cache_limit: MAX_BLOCK_CACHE,
             block_file_metadata_address: Bytes::default(),
             block_file_metadata: vec![],
             block_file_metadata_dirty: vec![],
@@ -1975,17 +1982,31 @@ impl StateRuntime {
         }
     }
 
-    /// Keeps `block` in memory until [`MAX_BLOCK_CACHE`] blocks cached after it have taken its
-    /// place.
+    /// Keeps `block` in memory until [`Self::block_cache_limit`] blocks cached after it have taken
+    /// its place.
     fn cache_block(&mut self, block: &Arc<NodeBlock>) {
-        if self.block_cache.len() < MAX_BLOCK_CACHE {
+        let limit = self.block_cache_limit();
+        if self.block_cache.len() < limit {
             self.block_cache.push(block.clone());
-        } else {
+        } else if limit > 0 {
             let cache_index =
                 self.block_cache_counter
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed) as usize;
-            self.block_cache[cache_index % MAX_BLOCK_CACHE] = block.clone();
+            self.block_cache[cache_index % limit] = block.clone();
         }
+    }
+
+    /// The most blocks the block cache keeps: [`MAX_BLOCK_CACHE`], which a test can set
+    /// (`State::set_block_cache_limit_for_tests`).
+    #[cfg_attr(
+        not(all(feature = "test-util", not(feature = "bench"))),
+        allow(clippy::unused_self)
+    )]
+    fn block_cache_limit(&self) -> usize {
+        #[cfg(all(feature = "test-util", not(feature = "bench")))]
+        return self.block_cache_limit;
+        #[cfg(not(all(feature = "test-util", not(feature = "bench"))))]
+        MAX_BLOCK_CACHE
     }
 
     /// Node blocks the tree has, whether or not any of them is in memory.
@@ -3511,23 +3532,6 @@ impl State {
             delta_block.as_type_slice::<NodeDelta>(),
             node,
         ))
-    }
-
-    /// The entries the delta of this revision records for changes other than deletions, sorted by
-    /// node: those [`Self::node_change`] finds.
-    pub async fn changed_nodes(
-        &self,
-        repository: Arc<RepositoryContext>,
-    ) -> Result<Vec<NodeDelta>, StateError> {
-        let delta_block = self.delta_block(repository).await?;
-        let mut entries: Vec<NodeDelta> = delta_block
-            .as_type_slice::<NodeDelta>()
-            .iter()
-            .filter(|entry| entry.action != FileAction::Delete as u16)
-            .copied()
-            .collect();
-        entries.sort_unstable_by_key(|entry| entry.node);
-        Ok(entries)
     }
 
     /// Node blocks the tree has, whether or not any of them is in memory.
@@ -11261,7 +11265,7 @@ pub(crate) async fn link_mount_work(
     spares: impl Fn(&RelativePath) -> bool,
 ) -> Result<LinkMountWork, StateError> {
     let mut work = LinkMountWork::default();
-    if holds_untracked_kind(operation, mount).await {
+    if holds_untracked_kind(operation, mount).await == Some(true) {
         return Ok(work);
     }
     let Some((node, (repository, state))) = linked else {
@@ -11332,24 +11336,104 @@ pub(crate) async fn holds_anything(
     }
 }
 
-/// Whether the working tree holds a symbolic link or a special file at `path`, which reading or
-/// removing what `path` holds would follow out of the tree. Read from the listing of the parent,
-/// which names a link as what it is.
+/// Whether the working tree holds at `path` a symbolic link, which reading or removing what `path`
+/// holds would follow out of the tree, or a special file. Read from the listing of the parent,
+/// which names a link as what it is: the entry of the path's own name decides where there is one,
+/// else any whose name folds to the path's as paths fold names. `None` where the parent cannot be
+/// listed. It reads the listing no further than the entry of the path's own name and keeps no
+/// name, for one lookup; [`UntrackedKinds`] answers alike for many names of one directory from one
+/// listing.
+#[lore_macro::test_pub]
 pub(crate) async fn holds_untracked_kind(
     operation: &InstanceReadOperationImpl,
     path: &RelativePath,
-) -> bool {
-    let Ok(mut listing) = operation.read_directory(&path.parent_path()).await else {
-        return false;
-    };
+) -> Option<bool> {
+    let mut listing = operation.read_directory(&path.parent_path()).await.ok()?;
+    let wanted = path.name();
+    let mut folded = false;
     loop {
         match listing.next_with_untracked().await {
-            None => return false,
-            Some(Ok(ListedEntry::Untracked(name))) if name.eq_ignore_ascii_case(path.name()) => {
-                return true;
+            None => return Some(folded),
+            Some(Ok(ListedEntry::Untracked(name))) => {
+                if name == wanted {
+                    return Some(true);
+                }
+                folded = folded || fold_eq(&name, wanted);
+            }
+            Some(Ok(ListedEntry::Tracked(entry))) if entry.name == wanted => {
+                return Some(false);
             }
             Some(_) => {}
         }
+    }
+}
+
+/// The names of the symbolic links and special files a working-tree directory holds, as its
+/// listing names them, which names a link as what it is, and of the other entries whose names fold
+/// to one of theirs as paths fold names ([`crate::util::path::push_lowercase`]): what tells, for
+/// each name, whether the directory holds a symbolic link or a special file under it
+/// ([`Self::holds`]), as [`holds_untracked_kind`] answers for one name, which lists the directory
+/// again for each name. Entries the listing cannot read, and those whose names are not text, name
+/// nothing.
+#[lore_macro::test_pub]
+#[derive(Debug, Default)]
+pub(crate) struct UntrackedKinds {
+    /// The names of the symbolic links and special files.
+    untracked: HashSet<String>,
+    /// Those names folded as paths fold names ([`crate::util::path::push_lowercase`]).
+    folded: HashSet<String>,
+    /// The names of the other entries whose names fold to one of [`Self::folded`].
+    shadowing: HashSet<String>,
+}
+
+impl UntrackedKinds {
+    /// The kinds the directory at `directory` holds, read in one listing; `None` where it cannot be
+    /// listed. While it reads, it holds the names of the directory's other entries, to keep those
+    /// that fold to the name of a symbolic link or a special file once the listing ends.
+    #[lore_macro::test_pub]
+    pub(crate) async fn read(
+        operation: &InstanceReadOperationImpl,
+        directory: &RelativePath,
+    ) -> Option<Self> {
+        let mut listing = operation.read_directory(directory).await.ok()?;
+        let mut tracked = Vec::new();
+        let mut kinds = Self::default();
+        while let Some(entry) = listing.next_with_untracked().await {
+            match entry {
+                Ok(ListedEntry::Untracked(name)) => {
+                    kinds.untracked.insert(name);
+                }
+                Ok(ListedEntry::Tracked(entry)) => tracked.push(entry.name),
+                Ok(ListedEntry::Unnamed) | Err(_) => {}
+            }
+        }
+        if !kinds.untracked.is_empty() {
+            let mut folded = String::new();
+            for name in &kinds.untracked {
+                folded.clear();
+                crate::util::path::push_lowercase(&mut folded, name);
+                kinds.folded.insert(folded.clone());
+            }
+            for name in tracked {
+                folded.clear();
+                crate::util::path::push_lowercase(&mut folded, &name);
+                if kinds.folded.contains(&folded) {
+                    kinds.shadowing.insert(name);
+                }
+            }
+        }
+        Some(kinds)
+    }
+
+    /// Whether the directory holds a symbolic link or a special file under `name`, which
+    /// `folded` spells folded as paths fold names ([`RelativePath::name_lowercase`]): the entry of
+    /// `name` itself decides where there is one, else any whose name folds to it.
+    #[lore_macro::test_pub]
+    pub(crate) fn holds(&self, name: &str, folded: &str) -> bool {
+        if self.untracked.contains(name) {
+            return true;
+        }
+        !self.shadowing.contains(name) && self.folded.contains(folded)
     }
 }
 
@@ -16071,6 +16155,19 @@ pub mod test_util {
                 )
             };
             drop(held);
+        }
+
+        /// Keeps at most `limit` blocks in the State's block cache from now on, dropping its hold
+        /// on those past it. For tests.
+        #[cfg(not(feature = "bench"))]
+        pub fn set_block_cache_limit_for_tests(&self, limit: usize) {
+            let dropped = {
+                let mut runtime = self.runtime_write();
+                runtime.block_cache_limit = limit;
+                let kept = limit.min(runtime.block_cache.len());
+                runtime.block_cache.split_off(kept)
+            };
+            drop(dropped);
         }
 
         /// Clears this state's directory lookup index, for tests.

@@ -16,11 +16,13 @@ use super::Harness;
 use super::Scene;
 use super::holder;
 use super::random_context;
+use super::release;
 use super::reservation;
 use super::reserve;
 use crate::lock::LockError;
 use crate::lock::causal::CausalLockStore;
 use crate::lock::causal::Chain;
+use crate::lock::causal::FileKey;
 use crate::lock::causal::Reservation;
 use crate::lock::causal::ReservationFailure;
 use crate::lock::causal::TransactionId;
@@ -100,7 +102,7 @@ pub async fn reserve_and_record<S: Reserve + ?Sized>(
 ) -> (Result<Reserved, LockError>, Vec<(usize, Delivered)>) {
     let mut delivered = Vec::new();
     let reserved = reserve_all(store, transaction, entries, |index, outcome| {
-        delivered.push((index, Delivered::of(outcome)));
+        delivered.push((index, Delivered::of(&outcome)));
         std::future::ready(())
     })
     .await;
@@ -301,13 +303,19 @@ async fn complete(
         let (reserved, delivered) = reserve_entries(store, &mut transaction, entries).await;
         assert_eq!(reserved, Reserved::Settled, "a transaction gave up");
         assert_settled_by_tiebreak(&delivered);
-        let held: Vec<(Hash, bool)> = transaction.held(entries).collect();
+        let held: Vec<(Hash, bool)> = transaction.held(entries).map(|(_, held)| held).collect();
         if held.len() == entries.len() {
+            let files: Vec<FileKey> = entries
+                .iter()
+                .map(|entry| FileKey {
+                    key: entry.key,
+                    file: entry.file,
+                })
+                .collect();
             let entries: Vec<(Hash, Option<Hash>)> =
                 held.iter().map(|(key, _)| (*key, None)).collect();
-            let keys: Vec<Hash> = held.iter().map(|(key, _)| *key).collect();
             store.0.confirm(id, &entries).await.unwrap();
-            store.0.release(holder, Some(ALICE), &keys).await.unwrap();
+            release(store.0, holder, Some(ALICE), &files).await;
             return;
         }
         cancel(store, &mut transaction, entries).await.unwrap();
@@ -338,7 +346,7 @@ pub async fn tiebreak_two_overlapping_transactions_converge_oldest_winning(harne
             if reserved.0 == Reserved::Settled {
                 let entries: Vec<(Hash, Option<Hash>)> = older_transaction
                     .held(&older_entries)
-                    .map(|(key, _)| (key, None))
+                    .map(|(_, (key, _))| (key, None))
                     .collect();
                 interleaved.0.confirm(older, &entries).await.unwrap();
             }
@@ -442,6 +450,7 @@ pub async fn reserve_all_holds_each_key_with_whether_it_found_a_chain(harness: &
         content: Hash::from([2; 32]),
         deleted: None,
         off_protocol: None,
+        kept: crate::lock::causal::Kept::No,
     };
     store
         .set_if_absent(
@@ -471,7 +480,10 @@ pub async fn reserve_all_holds_each_key_with_whether_it_found_a_chain(harness: &
 
     assert_eq!(reserved, Reserved::Settled);
     assert_eq!(
-        transaction.held(&entries).collect::<Vec<_>>(),
+        transaction
+            .held(&entries)
+            .map(|(_, held)| held)
+            .collect::<Vec<_>>(),
         [(chained.key, true), (pending.key, true), (fresh.key, false)]
     );
 }

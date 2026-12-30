@@ -9,8 +9,11 @@ use lore_revision::lock::LockError;
 use lore_revision::lock::causal::CausalLockStore;
 use lore_revision::lock::causal::Clock;
 use lore_revision::lock::causal::FileKey;
+use lore_revision::lock::causal::Kept;
 use lore_revision::lock::causal::Latest;
 use lore_revision::lock::causal::Lease;
+use lore_revision::lock::causal::Reaped;
+use lore_revision::lock::causal::Released;
 use lore_revision::lock::causal::Reservation;
 use lore_revision::lock::causal::ReservationFailure;
 use lore_revision::lock::causal::Seed;
@@ -99,6 +102,7 @@ async fn the_local_count_is_every_item_in_the_map() {
         content: Hash::from([2; 32]),
         deleted: None,
         off_protocol: None,
+        kept: Kept::No,
     };
     let branch = Context::from(uuid::Uuid::new_v4());
     store
@@ -135,7 +139,10 @@ async fn the_local_count_is_every_item_in_the_map() {
     store.mark_backfill_complete(repository).await.unwrap();
     assert_eq!(store.count().await.unwrap(), 4);
 
-    store.release(branch, None, &[locked.key]).await.unwrap();
+    store
+        .release(None, &[(branch, locked)], &mut Released::default())
+        .await
+        .unwrap();
     assert_eq!(store.count().await.unwrap(), 3);
 }
 
@@ -178,7 +185,9 @@ async fn the_local_store_records_each_operation_with_its_outcome() {
         reserve(backfill_key(repository)).await,
         Err(ReservationFailure::Store(_))
     ));
-    store.reap(&[repository]);
+    store
+        .reap_into(&[repository], &mut Reaped::default(), &mut Vec::new())
+        .await;
 
     let latency = "test.store.latency";
     let by_operation = |operation| recorder.histogram_count_where(latency, "operation", operation);
@@ -253,7 +262,10 @@ async fn reserve_all_keeps_a_failed_key_as_its_outcome_and_reserves_the_rest() {
     assert_eq!(reserved, Reserved::Settled);
     assert_eq!(failed, [Some(false), Some(true), Some(false)]);
     assert_eq!(
-        transaction.held(&entries).collect::<Vec<_>>(),
+        transaction
+            .held(&entries)
+            .map(|(_, held)| held)
+            .collect::<Vec<_>>(),
         [(first, false), (last, false)]
     );
 }
@@ -279,7 +291,7 @@ async fn reserve_all_reserves_and_cancels_through_a_plugin_store() {
     .unwrap();
 
     assert_eq!(reserved, Reserved::Settled);
-    let held: Vec<(Hash, bool)> = transaction.held(&entries).collect();
+    let held: Vec<(Hash, bool)> = transaction.held(&entries).map(|(_, held)| held).collect();
     assert_eq!(held, keys.map(|key| (key, false)));
     let holders = store.holders(&keys).await.unwrap();
     assert!(
@@ -466,6 +478,7 @@ async fn seed_chains(
                     content: Hash::from([2; 32]),
                     deleted: None,
                     off_protocol: None,
+                    kept: Kept::No,
                 },
             }
         })
@@ -532,11 +545,11 @@ async fn listings_and_reaps_read_only_the_keys_they_list() {
 
     harness.clock.advance(harness.lease.reservation_ms + 1);
     let before = store.visits();
-    let reaped = store.reap(&[repository]);
-    assert_eq!(
-        (reaped.released.len() as u64, store.visits() - before),
-        (7, 7)
-    );
+    let mut released = Vec::new();
+    store
+        .reap_into(&[repository], &mut Reaped::default(), &mut released)
+        .await;
+    assert_eq!((released.len() as u64, store.visits() - before), (7, 7));
 }
 
 /// A write that creates an item lists it in the index under the item's lock, so a clear racing
@@ -565,6 +578,7 @@ fn a_clear_racing_the_seed_that_creates_an_item_leaves_no_key_listed() {
                     content: Hash::from([2; 32]),
                     deleted: None,
                     off_protocol: None,
+                    kept: Kept::No,
                 },
             }
         })

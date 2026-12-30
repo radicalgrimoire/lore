@@ -57,18 +57,24 @@ lore-storage = { workspace = true, features = ["test-util"] }
 lore-revision = { workspace = true, features = ["test-util"] }
 lore-transport = { workspace = true, features = ["test-util"] }
 rcgen = { workspace = true }
+rustls = { workspace = true }
 # The header and method types of the requests the fixtures send through `ClientCore`.
 http = { workspace = true }
 # The lock store plugin's configuration, as a server reads it, for the causal lock store tests.
 toml = { workspace = true }
+# The handle that stops the causal lock store tests' proxy with the test.
+tokio-util = { workspace = true }
+# The instruments the causal lock store tests read back.
+lore-telemetry = { workspace = true }
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 libc = { workspace = true }
 lore-fuse = { path = "../lore-fuse", features = ["test-util"] }
 
 [features]
-integration_tests = ["lore-server/integration_tests", "dep:tonic"]
-grpc_integration_tests = ["dep:tokio-stream", "dep:tonic"]
+integration_tests = ["lore-server/integration_tests", "dep:tokio-stream", "dep:tonic"]
 
 [lints]
 workspace = true

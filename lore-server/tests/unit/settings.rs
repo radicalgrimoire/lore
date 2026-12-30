@@ -3170,26 +3170,56 @@ mod load {
     }
 }
 
+/// The lock store's sweep intervals take their defaults when absent, and refuse zero and anything
+/// past a day, which a timer adding it to the current instant could overflow.
+#[test]
+fn lock_store_sweep_intervals_take_a_nonzero_value_of_at_most_a_day() {
+    let absent: LockStoreSettings = toml::from_str("mode = \"local\"").expect("no intervals");
+    assert_eq!(
+        (absent.reap_interval_ms, absent.sample_interval_ms),
+        (
+            lore_server::lock::sweep::DEFAULT_REAP_INTERVAL_MS,
+            lore_server::lock::sweep::DEFAULT_SAMPLE_INTERVAL_MS
+        )
+    );
+    for key in ["reap_interval_ms", "sample_interval_ms"] {
+        for refused in [0, 86_400_001] {
+            assert!(
+                toml::from_str::<LockStoreSettings>(&format!(
+                    "mode = \"local\"\n{key} = {refused}"
+                ))
+                .is_err(),
+                "{key} = {refused}"
+            );
+        }
+        assert!(
+            toml::from_str::<LockStoreSettings>(&format!("mode = \"local\"\n{key} = 86400000"))
+                .is_ok(),
+            "{key} of a day"
+        );
+    }
+}
+
+/// Loads the settings from the built-in defaults and `local` as `local.toml`, with no `LORE__`
+/// variable in the environment.
+fn load(local: &str) -> Result<Settings, config::ConfigError> {
+    let config = lore_base::test_util::TempDir::new("lore-server-settings-load-");
+    fs::write(config.path().join("local.toml"), local).expect("the local config is written");
+    temp_env::with_vars(Vec::<(String, Option<&str>)>::new(), || {
+        let unset: Vec<(String, Option<&str>)> = std::env::vars()
+            .map(|(name, _)| name)
+            .filter(|name| name.starts_with("LORE__"))
+            .chain(["LORE_PLATFORM_REGION".to_string()])
+            .map(|name| (name, None))
+            .collect();
+        temp_env::with_vars(unset, || {
+            Settings::load(config.path().to_str(), None).map(|(settings, _)| settings)
+        })
+    })
+}
+
 mod storage_usage_report_interval_seconds {
     use super::*;
-
-    /// Loads the settings from the built-in defaults and `local` as `local.toml`, with no
-    /// `LORE__` variable in the environment.
-    fn load(local: &str) -> Result<Settings, config::ConfigError> {
-        let config = lore_base::test_util::TempDir::new("lore-server-usage-interval-");
-        fs::write(config.path().join("local.toml"), local).expect("the local config is written");
-        temp_env::with_vars(Vec::<(String, Option<&str>)>::new(), || {
-            let unset: Vec<(String, Option<&str>)> = std::env::vars()
-                .map(|(name, _)| name)
-                .filter(|name| name.starts_with("LORE__"))
-                .chain(["LORE_PLATFORM_REGION".to_string()])
-                .map(|name| (name, None))
-                .collect();
-            temp_env::with_vars(unset, || {
-                Settings::load(config.path().to_str(), None).map(|(settings, _)| settings)
-            })
-        })
-    }
 
     #[test]
     fn defaults_to_an_hour() {
@@ -3213,5 +3243,27 @@ mod storage_usage_report_interval_seconds {
     #[test]
     fn refuses_zero() {
         assert!(load("[server]\nstorage_usage_report_interval_seconds = 0").is_err());
+    }
+}
+
+mod causal_lock_service_bounds {
+    use super::load;
+
+    /// The settings with `key = value` in the causal lock service's block.
+    fn with(key: &str, value: impl std::fmt::Display) -> String {
+        format!("[server.grpc_public_services.causal_lock_service]\n{key} = {value}")
+    }
+
+    #[test]
+    fn acquire_streams_up_to_a_semaphore_s_permits_load_and_one_more_is_refused() {
+        let limit = tokio::sync::Semaphore::MAX_PERMITS;
+        assert!(load(&with("max_acquire_streams", limit)).is_ok());
+        assert!(load(&with("max_acquire_streams", limit + 1)).is_err());
+    }
+
+    #[test]
+    fn an_acquire_idle_timeout_up_to_an_hour_loads_and_one_more_is_refused() {
+        assert!(load(&with("acquire_idle_timeout_seconds", 3_600)).is_ok());
+        assert!(load(&with("acquire_idle_timeout_seconds", 3_601)).is_err());
     }
 }

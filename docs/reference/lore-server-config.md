@@ -140,6 +140,7 @@ A client connected over `lores://` refuses to connect if the server advertises a
 | `max_query_batch` | none | The most addresses a client puts in one storage query. When the immutable store has a limit, `0` or unset advertises that limit, and any other value advertises the smaller of the two. Otherwise the value is advertised as set, and a client told `0` uses its own default. |
 | `max_lock_batch` | none | The most resources a client puts in one lock, unlock or lock status request. A client splits a larger request into batches of this size. `0` or unset advertises the lock store's limit, and any other value advertises the smaller of the two. The limit is 100 for both the `local` and the `aws` lock stores. The lock service refuses a request with more resources than the limit. |
 | `compression_mode` | none | The codec the server asks clients to compress new payloads with: `NoCompression`, `Lz4` or `Zstd`. `Oodle` is advertised as `Zstd`. A client that already has a mode selected keeps it. Unset leaves the choice to the client. |
+| `causal_locks` | `false` | Whether clients take locks through `lore.lock.v1.CausalLockService` rather than `urc.lock.LockService`. A client reads it once when it connects, so set it the same on every server of a deployment, and only once every server serves the causal lock service. A server set to `true` doesn't start where its `[lock_store]` builds no causal lock store, such as mode `none` or a plugin without one, or where `[server.grpc_public_services.causal_lock_service]` sets `enabled = false`. |
 
 ```toml
 [environment.config]
@@ -258,8 +259,8 @@ Each entry must be a bare `type/subtype` drawn from the RFC 9110 token character
 ### gRPC endpoints
 
 `[server.grpc]` is the public gRPC API over HTTP/2 and TCP. It serves the admin,
-storage, revision, repository, environment, thin-client, lock, and notification
-services in normal mode. `[server.grpc_internal]` is the opt-in server-to-server
+storage, revision, repository, environment, thin-client, lock, causal lock, and
+notification services in normal mode. `[server.grpc_internal]` is the opt-in server-to-server
 endpoint. It is disabled by default and requires mutual TLS. Both tables share
 the same fields.
 
@@ -315,6 +316,7 @@ enabled. Restrict a deployment by disabling every service it must not serve:
 | `environment_service` | `urc.rpc.EnvironmentService` and `lore.environment.v1.EnvironmentService` |
 | `thin_client_service` | `lore.thin_client.v1.ThinClientService`. Every RPC it serves is a read. |
 | `lock_service` | `urc.lock.LockService`. Also requires `[lock_store]` at a mode other than `none`. |
+| `causal_lock_service` | `lore.lock.v1.CausalLockService`. Also requires a lock store with a causal lock store: `[lock_store]` mode `local`, or a plugin that provides one. See [Causal lock service](#causal-lock-service). |
 | `notification_service` | `lore.notification.NotificationService`. Registers for local notification mode, the default when `[notification]` is absent. Notification plugins provide a sender but do not register this public service. |
 
 One block gates a whole proto family. The legacy `urc.rpc` services are not
@@ -341,7 +343,8 @@ startup log.
 The startup message `Registered public gRPC services` lists the services that
 the router registered. Its `authenticated` field reports whether `[server.auth]`
 is active. The effective set can differ from the configured set because
-`lock_service` requires a store and `notification_service` requires local mode.
+`lock_service` requires a store, `causal_lock_service` requires a causal lock
+store, and `notification_service` requires local mode.
 
 For example, a read-only thin-client deployment disables every other service:
 
@@ -357,7 +360,7 @@ enabled = false
 enabled = false
 
 # ... revision_service, repository_service, environment_service,
-#     lock_service, notification_service
+#     lock_service, causal_lock_service, notification_service
 ```
 
 `lore-server/config/thin.example.toml` is a complete example. It contains the
@@ -403,6 +406,36 @@ Maintenance retains its existing 200 response without store checks. This single
 endpoint does not distinguish liveness from readiness: account for maintenance
 and store outages when choosing readiness and restart policies. A binary built
 with health-only support is required before using this configuration.
+
+#### Causal lock service
+
+The `causal_lock_service` block takes these fields beside `enabled` and `general`, of which it
+honors `general.max_encoding_message_size`:
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `max_acquire_entries` | `32000` | The most entries one `Acquire` stream takes. A stream whose `Open` declares more, or that sends an entry past it, fails with `RESOURCE_EXHAUSTED` and the reason `ERROR_REASON_ENTRY_CAP`, naming the cap, and the transaction keeps nothing; a client splits its acquisition at the cap. A stream keeps about 180 bytes for each entry, and up to twice that while its lists grow. A transaction stops reserving 20 seconds after its first reservation, 10 seconds before that reservation lapses: at 32 reservations in flight and 17 milliseconds a reservation, about 38,000 entries reserve in that time, so a stream at the default cap fits. A deployment that raises the cap past that can have a full stream give up and keep nothing. |
+| `max_acquire_streams` | `64` | The most `Acquire` streams the server runs at once. A stream opened past it fails with `RESOURCE_EXHAUSTED` and no reason, a throttle a client retries, before it reserves anything; it doesn't wait. With `max_acquire_entries`, it bounds the memory the streams hold together. The server refuses to start with a value above `2305843009213693951`. |
+| `acquire_idle_timeout_seconds` | `60` | How long an `Acquire` stream waits for the client's next message, or for the client to take a result, from the later of the client's last message and the server's last result or the end of its work on the client's last message. A stream past it fails with `DEADLINE_EXCEEDED` and cancels its reservations. Set a load balancer's idle timeout in front of the server above it. The server refuses to start with a value above `3600`, one hour. |
+
+At a shutdown signal, the server stops taking connections and ends each `Acquire` stream with
+`UNAVAILABLE`, which a client can retry, where the stream waits for its client, as soon as it next
+does, or before it confirms; a stream that confirmed keeps its locks. It waits for the other streams
+in flight for up to `server.connection_close_timeout_seconds`. An `Acquire` stream still busy then
+runs until it next waits for its client or confirms; any other stream still open then is stopped.
+Before it exits, the server waits for each `Acquire` stream to cancel the reservations it didn't
+confirm and to send the notifications of the locks it confirmed. A reservation a stream fails to
+cancel lapses 30 seconds after it was written.
+
+```toml
+[environment.config]
+causal_locks = true
+
+[server.grpc_public_services.causal_lock_service]
+max_acquire_entries = 20000
+max_acquire_streams = 32
+acquire_idle_timeout_seconds = 120
+```
 
 #### Forwarded requests
 
@@ -455,7 +488,7 @@ repository_get = true
 
 ### Authentication
 
-`[server.auth]` configures JWT verification for the gRPC API. When `[server.auth]` is defined, JWT verification is enabled. If it is absent, the services accept unauthenticated requests, and every caller holds `read`, `write`, `obliterate` and `presign` on every partition. Repository delete and branch protection, which otherwise need `owner` or `admin`, or `write` for the repository's creator, need only `write` there, since an unauthenticated caller has no identity to compare with the creator. So does a change of the repository metadata key `unmergeable`, which otherwise needs `owner` or `admin`, beside `write`, whoever created the repository. With `[server.auth]`, `set-protected` also permits branch protection; `lore branch protect` and `lore branch unprotect` also need `write`. If `[server.auth.jwk].endpoint` is set, it will be used as the JWKS endpoint. If not, the validation keys will be discovered from JWT issuer OIDC discovery document.
+`[server.auth]` configures JWT verification for the gRPC API. When `[server.auth]` is defined, JWT verification is enabled. If it is absent, the services accept unauthenticated requests, and every caller holds `read`, `write`, `obliterate` and `presign` on every partition. Repository delete and branch protection, which otherwise need `owner` or `admin`, or `write` for the repository's creator, need only `write` there, since an unauthenticated caller has no identity to compare with the creator. So does a change of the repository metadata key `unmergeable`, `lock-enforcement` or `chain-enforcement`, which otherwise needs `owner` or `admin`, beside `write`, whoever created the repository. With `[server.auth]`, `set-protected` also permits branch protection; `lore branch protect` and `lore branch unprotect` also need `write`. If `[server.auth.jwk].endpoint` is set, it will be used as the JWKS endpoint. If not, the validation keys will be discovered from JWT issuer OIDC discovery document.
 
 When `[server.auth]` is present, `jwt_issuer` and `jwt_audience` are both mandatory and the server refuses to start without them: A deployment that verifies tokens without pinning issuer would accept tokens from any issuer. And a deployment that doesn't pin the audience would accept tokens minted for any service.
 
@@ -467,7 +500,7 @@ When `[server.auth]` is present, `jwt_issuer` and `jwt_audience` are both mandat
 | `jwk` | none | The optional `[server.auth.jwk]` sub-table below. |
 | `oidc` | none | The optional `[server.auth.oidc]` sub-table below, which configures the OIDC provider info shown to clients. |
 | `permission_claim` | none | Dotted path of the JWT claim carrying the caller's allowed actions, e.g. `realm_access.roles` (Keycloak) or `groups` (Dex). When using `GlobalGrantsAuthorizer` (Tier 1), this JWT claim defines where the user's global permissions are read from. When `resource_claim` is set and `ResourceGrantsAuthorizer` (Tier 2) is in use, it instead names the field inside each resource entry holding the per-partition actions, defaulting to `permission`. |
-| `implicit_actions` | `["write"]` | Actions every token holder gets under `GlobalGrantsAuthorizer` (Tier 1), added to those `permission_claim` carries and to `read`, which any token implies. Set `[]` to grant `write` through a role only, or, without `permission_claim`, to make the server read-only. Any of `read`, `write`, `owner`, `admin`, `migrate`, `push-protected`, `set-protected`, `obliterate` and `presign` may be listed; any other name is a configuration error. The server refuses to start with it set beside `resource_claim` or `auth_url`, where it would do nothing. |
+| `implicit_actions` | `["write"]` | Actions every token holder gets under `GlobalGrantsAuthorizer` (Tier 1), added to those `permission_claim` carries and to `read`, which any token implies. Set `[]` to grant `write` through a role only, or, without `permission_claim`, to make the server read-only. Any of `read`, `write`, `owner`, `admin`, `migrate`, `push-protected`, `set-protected`, `obliterate`, `presign` and `conclude-on-behalf` may be listed; any other name is a configuration error. The server refuses to start with it set beside `resource_claim` or `auth_url`, where it would do nothing. |
 | `resource_claim` | none | Dotted path of the JWT claim carrying per-repository resource grants. If this is set, enables the granular `ResourceGrantsAuthorizer` (Tier 2) authorizer. |
 | `resource_id_claim` | `resource_id` | The field inside each resource entry that names the resource, for providers whose entry shape cannot be changed. Keycloak's UMA `authorization.permissions` entries carry the resource name in `rsname`, for example: set `resource_claim = "authorization.permissions"`, `resource_id_claim = "rsname"` and `permission_claim = "scopes"` to read them. Tier 2 only. |
 | `resource_id_template` | `urc-{id}` | Template that renders a repository id into the corresponding resource name. `{id}` is replaced by the repository id. When verifying permissions with `ResourceGrantsAuthorizer` (Tier 2), uses this string to search for the matching resource entry in the JWT. |
@@ -490,7 +523,7 @@ With `[server.auth]`, each operation needs an action on the repository. Under `G
 | Obliterate (`lore file obliterate`) | `obliterate`. Neither `write` nor `owner` includes it. |
 | Delete a repository | `owner` or `admin`, or `write` for the repository's creator |
 | Protect or unprotect a branch | `write`, plus `owner`, `admin` or `set-protected`, or being the repository's creator |
-| Change the repository metadata key `unmergeable` | `owner` or `admin`, beside `write` |
+| Change the repository metadata key `unmergeable`, `lock-enforcement` or `chain-enforcement` | `owner` or `admin`, beside `write` |
 | Vend a presigned URL | `presign` |
 
 `[server.auth.jwk]`:
@@ -651,6 +684,8 @@ Lore Server keeps three stores: an immutable store for content-addressed fragmen
 
 `lock_store.mode = "none"` builds no lock store, so `LockService` does not register. The mode exists because `default.toml` sets `[lock_store]` and a layered configuration cannot remove a key a lower layer supplied.
 
+A lock-store plugin that builds a causal lock store, such as `aws` with `causal_dynamodb_table` set, needs a mutable store that lists the repositories it holds: its reaper reaps the repositories the mutable store lists, and a `remote` mutable store lists none, so the server refuses to start with that pairing. The `local` lock store reaps what its own index lists, beside any mutable store.
+
 Each mode reads its settings from a matching sub-table. The `local` mode uses `[immutable_store.local]`, `[mutable_store.local]`, and the in-memory local lock store. Plugin modes such as `aws` read from `[plugins.<name>]` (see [Plugin backends](#plugin-backends)).
 
 ### Local store mode
@@ -674,6 +709,26 @@ Each mode reads its settings from a matching sub-table. The `local` mode uses `[
 > The `composite` mode layers a local cache tier over a durable plugin tier (for example, a local cache in front of S3). It reads `[immutable_store.composite.local]` and `[immutable_store.composite.durable]`, where the durable tier names a plugin mode such as `aws`, or `remote` (see [Remote store mode](#remote-store-mode)). `[immutable_store.composite] local_cache_min_free_bytes` sets the free space, in bytes, read at the local tier's path below which the composite store stops writing to the local tier what it reads, stores and copies; those are still answered and stored durably. Writes start again once free space reaches the threshold plus a tenth. Absent, the local tier is written whatever its free space. Writes that peers send to the local store, such as replicated puts, are not stopped by it. The reading is the one `[server.local_store_monitor]` takes, so with the monitor off the threshold has no effect. Other composite store internals are out of scope here. Of the replicated store's settings, only `congestion_algorithm` is covered, in [Replicated store mode](#replicated-store-mode).
 
 The lock store's `local` mode takes no sub-table — it builds two in-process, in-memory stores with no fields to configure: the lock store, and the causal lock store, which holds each scope's latest entries beside its locks. Neither persists: a server restart clears every lock and latest entry they hold. Because they live entirely within one server process, they coordinate locks only on that node; distributed locking across a multi-node cluster requires a plugin backend such as `aws` (DynamoDB).
+
+### Causal lock store sweeps
+
+A server with a causal lock store, the `local` mode's or a plugin's, runs two sweeps of it for as long as it serves, from startup until it shuts down: the reaper and the item count sampler. Maintenance mode runs neither. Every server of a deployment runs both. Each lock the reaper releases is released by a write conditional on the lock as the sweep found it, so where several servers share a store, one of them releases each expired lock and announces it. With `local` notifications each server announces only to its own subscribers, so a fleet whose servers share a causal lock table needs a notification plugin for subscribers to see the locks any server's reaper releases, as for every other announcement.
+
+The reaper releases each expired lock without concluding it: a reservation its transaction never confirmed, counted in `lore.causal_lock.lock.abandoned`, and a confirmed lock left past its lease, counted in `lore.causal_lock.lock.expired`, with how long it was held, from when it came to its branch, in the histogram `lore.causal_lock.lock.hold_duration` as `ended` `expired`. A repository it couldn't sweep is counted in `lore.causal_lock.reap.failed`, and the next sweep tries it again. It announces the confirmed locks it releases with the `resource_unlocked` notification, in bounded batches: each batch of locks a sweep releases is announced on its own, one notification for each holder branch and user, split again at 1,024 resources or 1 MiB of encoded resources, so one holder branch and user can get several notifications from a sweep. Each names a file under its path at the branch's latest revision, or, where the file's node there no longer holds the file, at the revision the lock was taken against. It leaves out a confirmed lock whose path neither revision gives, and, for each batch that leaves any out, logs a warning with how many. A reservation that was never confirmed was never announced, and sends nothing. An expired lock that an acquisition takes over before a sweep reaches it is replaced by that acquisition, and isn't announced as unlocked.
+
+The sampler sets the gauge `lore.causal_lock.latest.live_entries` to the store's item count. On DynamoDB that's the table's `ItemCount`, which DynamoDB refreshes about every six hours, so the store calls `DescribeTable` for it at most once an hour while its reads succeed, and answers the count it read in between. After a failed read, the next sample calls again.
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `reap_interval_ms` | `600000` | How often the reaper sweeps, in milliseconds. An expired lock blocks no acquisition; the reaper releases one that no acquisition has taken over at most about this long after it expires, besides the time the sweep takes. The `local` mode's store can pass over a lock that a write moved in its index during the sweep, which waits for a later sweep, and its sweep of n locks one branch holds walks past about n²/2,048 index entries in all, in pages of at most 1,024. Each sweep lists every repository's held locks, on every server, so a shorter interval costs more reads. A sweep that takes longer than the interval delays the next one rather than running beside it. With `local` notifications, a sweep announces the locks it releases only to this server's subscribers. From 1 to 86,400,000 (a day); any other value fails startup. |
+| `sample_interval_ms` | `60000` | How often the sampler reads the item count, in milliseconds. From 1 to 86,400,000 (a day); any other value fails startup. |
+
+```toml
+[lock_store]
+mode = "local"
+reap_interval_ms = 600000
+sample_interval_ms = 60000
+```
 
 ### Remote store mode
 
@@ -1132,7 +1187,7 @@ args = ['C:\lore\hooks\protect-branches.py', "branch={metadata:branch_name}", "u
 
 | Field | Default | Description |
 | --- | --- | --- |
-| `notification.mode` | `local` | Notification backend. `local` uses in-process broadcast channels; any other value names a notification plugin. |
+| `notification.mode` | `local` | Notification backend. `local` uses in-process broadcast channels, so each server announces only to its own subscribers: servers that share their stores need a notification plugin for every announcement to reach the subscribers of each. Any other value names a notification plugin. |
 
 ## Examples
 

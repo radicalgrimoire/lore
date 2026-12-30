@@ -54,7 +54,11 @@ pub struct Open {
     #[prost(bool, tag = "3")]
     pub override_indeterminate: bool,
     /// The user the locks are held for. A user other than the caller needs
-    /// `Owner` or `Admin`. Empty takes the locks for the caller.
+    /// `Owner` or `Admin`. Empty takes the locks for the caller. At most 256
+    /// bytes, room for a user's name or id: every lock notification carries the
+    /// owner beside up to 1 MiB of resources, and the bound keeps it far below
+    /// the 4 MiB a subscriber decodes. A longer owner is refused with
+    /// `INVALID_ARGUMENT` and `ERROR_REASON_INVALID_FORMAT`, the field `owner`.
     #[prost(string, tag = "4")]
     pub owner: ::prost::alloc::string::String,
     /// The 16-byte id of another branch in the scope of `branch`. Each lock it
@@ -206,7 +210,8 @@ pub struct EntryResult {
     #[prost(bytes = "bytes", tag = "4")]
     pub scope_id: ::prost::bytes::Bytes,
     /// The 16-byte id of the branch that holds the file's lock. Set with
-    /// `CONTENTION` only.
+    /// `CONTENTION` only, and not on the entries `CONTENTION` names as carrying
+    /// no holder.
     #[prost(bytes = "bytes", tag = "5")]
     pub holder: ::prost::bytes::Bytes,
     /// The user who holds the file's lock. Set with `holder`.
@@ -540,11 +545,22 @@ impl ::prost::Name for QueryResponse {
         "/lore.lock.v1.QueryResponse".into()
     }
 }
-/// Locks to release whoever holds them: the locks on `file_ids` in the scope
-/// `scope_id`, or every lock `owner` holds in the repository. A request that
-/// sets `owner` with `file_ids` or `scope_id`, sets `file_ids` without
-/// `scope_id`, or sets neither `file_ids` nor `owner`, fails with
-/// `INVALID_ARGUMENT`.
+/// Locks to release whoever holds them, in one of two forms:
+///
+/// * The locks on `file_ids` in the scope `scope_id`. Where `branch` is set, a
+///   file's lock is released only while that branch holds it; where `owner` is
+///   set, only while it is held for that user; with both, only while both hold.
+///   A lock that fails a condition stays held and is left out of every answer.
+///   Each condition is part of the store's write that releases the lock.
+/// * Every lock `owner` holds in the repository, with neither `file_ids` nor
+///   `scope_id` nor `branch` set.
+///
+/// A request that sets `branch` without `file_ids` fails with
+/// `INVALID_ARGUMENT`, a reason of `ERROR_REASON_MISSING_REQUIRED_FIELD` and an
+/// `ErrorInfo` field of `file_ids`; one whose `branch` isn't 16 bytes, with a
+/// reason of `ERROR_REASON_INVALID_FORMAT` and a field of `branch`. A request
+/// that sets `scope_id` without `file_ids`, sets `file_ids` without `scope_id`,
+/// or sets neither `file_ids` nor `owner`, fails with `INVALID_ARGUMENT`.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ForceReleaseRequest {
     /// The 16-byte id of the scope of `file_ids`.
@@ -553,9 +569,14 @@ pub struct ForceReleaseRequest {
     /// The 16-byte id of each file whose lock to release.
     #[prost(bytes = "bytes", repeated, tag = "2")]
     pub file_ids: ::prost::alloc::vec::Vec<::prost::bytes::Bytes>,
-    /// A user, to release every lock they hold in the repository.
+    /// A user: with `file_ids`, to release only the locks held for them; alone,
+    /// to release every lock they hold in the repository.
     #[prost(string, tag = "3")]
     pub owner: ::prost::alloc::string::String,
+    /// The 16-byte id of a branch, to release only the locks on `file_ids` it
+    /// holds.
+    #[prost(bytes = "bytes", tag = "4")]
+    pub branch: ::prost::bytes::Bytes,
 }
 impl ::prost::Name for ForceReleaseRequest {
     const NAME: &'static str = "ForceReleaseRequest";
@@ -597,7 +618,13 @@ pub enum Outcome {
     /// `Open.branch`.
     Granted = 0,
     /// The file's lock is held, or reserved by another transaction, by a holder
-    /// the acquisition can't take it from. `holder` and `holder_owner` name it.
+    /// the acquisition can't take it from. `holder` and `holder_owner` name it,
+    /// except after the transaction gave up, when an entry that neither another
+    /// transaction nor a lock of the original lock service on its path blocked
+    /// carries no holder: an entry still undecided, one answered
+    /// `GRANTED` before, whose result this replaces, and one sent after. An entry
+    /// answered `GRANTED` with `already_held` is among them only where the lock
+    /// it named has expired since.
     Contention = 1,
     /// The branch is behind the file's chain latest in the scope: its history of
     /// the file doesn't hold the content the chain latest records. `latest` names
@@ -767,7 +794,7 @@ pub mod causal_lock_service_client {
         ///
         /// Besides the failures every RPC has, the stream fails with:
         ///
-        /// * `INVALID_ARGUMENT` for a message out of order: an `Entry`, `EndOfEntries` or `Confirm` before `Open`, a second `Open` or `EndOfEntries`, any message after `Confirm`, or an `AcquireRequest` that sets none of them.
+        /// * `INVALID_ARGUMENT` for a message out of order: an `Entry`, `EndOfEntries` or `Confirm` before `Open`, a second `Open` or `EndOfEntries`, a message the server has already received when it takes `Confirm`, or an `AcquireRequest` that sets none of them. The server reads nothing after `Confirm`.
         /// * `NOT_FOUND` at `Open` when `Open.branch`, or a set `Open.branch_from`, names no branch.
         /// * `PERMISSION_DENIED` at `Open` when the caller can't push to `Open.branch`, or, without `Owner` or `Admin`, sets `Open.override_indeterminate` or an `Open.owner` other than the caller.
         /// * `FAILED_PRECONDITION` at `Open` with a reason of `ERROR_REASON_MOVE_SOURCE` and an `ErrorInfo` field of `branch_from` when `Open.branch_from` names `Open.branch` itself or a branch in another scope.
@@ -776,7 +803,7 @@ pub mod causal_lock_service_client {
         /// * `RESOURCE_EXHAUSTED` with a reason of `ERROR_REASON_ENTRY_CAP` when the stream would pass the number of entries the server takes in one stream: at `Open` when `Open.entry_count` is over it, before anything is reserved, and otherwise at the first `Entry` past it. The `ErrorInfo`'s `metadata["cap"]` holds the cap, in decimal. A throttle carries no such reason.
         /// * `RESOURCE_EXHAUSTED` with no reason, a throttle a client retries: at `Open`, before anything is reserved, when the server already runs as many acquisitions as it takes at once; and mid-stream, when the store keeps shedding a reservation's write after the server's retries.
         /// * `FAILED_PRECONDITION` at `Confirm` with a reason of `ERROR_REASON_BRANCH_MOVED` when the content of a file the transaction reserved or moves differs between the branch's latest revision at `Open` and its latest revision at `Confirm`. An entry answered `already_held` isn't checked.
-        /// * `DEADLINE_EXCEEDED` when the transaction can't reserve its entries within the server's reservation deadline and no entry waits on another transaction's reservation. An entry that waits on one is answered `CONTENTION` instead, naming that reservation's holder. Either way the transaction ends holding nothing.
+        /// * `DEADLINE_EXCEEDED` when the transaction can't reserve its entries within the server's reservation deadline and no entry waits on another transaction's reservation. An entry that waits on one is answered `CONTENTION` instead, naming that reservation's holder; `Outcome.CONTENTION` says which other entries are answered `CONTENTION` with no holder. Where the store failed a reservation's write in the round that gave up, the stream fails with that failure instead, `RESOURCE_EXHAUSTED` for a throttle, and answers none of the entries it was reserving. In every case the transaction ends holding nothing.
         /// * `DEADLINE_EXCEEDED` when neither side sends a message for the server's idle timeout.
         pub async fn acquire(
             &mut self,
@@ -809,7 +836,7 @@ pub mod causal_lock_service_client {
         /// `INVALID_ARGUMENT`, a reason of `ERROR_REASON_MISSING_REQUIRED_FIELD` and
         /// an `ErrorInfo` field of `branch`. A later request that names a branch
         /// other than the first request's ends the stream with `INVALID_ARGUMENT` and
-        /// no reason.
+        /// no reason. A client may repeat a stream whole.
         pub async fn renew(
             &mut self,
             request: impl tonic::IntoStreamingRequest<Message = super::RenewRequest>,
@@ -838,9 +865,13 @@ pub mod causal_lock_service_client {
         /// `ReleaseResponse` for each entry of each request, as the server releases
         /// it, not necessarily in request order, so an answered entry is final.
         /// `UNAVAILABLE` can follow entries already released: a client resends only
-        /// the entries it got no answer for. `Renew` and `ForceRelease` are safe to
-        /// repeat whole. A stream whose first request leaves `ReleaseRequest.branch`
-        /// empty fails with `INVALID_ARGUMENT`, a reason of
+        /// the entries it got no answer for. The server leaves an entry unanswered
+        /// where the store lost the answer to a release and its resend found no lock,
+        /// so the release may have applied; a resend of an entry whose lock is gone
+        /// answers `released` false, the state the client asked for. A release whose
+        /// answer the store lost may send no `resource_unlocked`, as at any server
+        /// failure. A stream whose first request leaves `ReleaseRequest.branch` empty
+        /// fails with `INVALID_ARGUMENT`, a reason of
         /// `ERROR_REASON_MISSING_REQUIRED_FIELD` and an `ErrorInfo` field of
         /// `branch`. A later request that names a branch other than the first
         /// request's ends the stream with `INVALID_ARGUMENT` and no reason.
@@ -924,12 +955,20 @@ pub mod causal_lock_service_client {
                 .insert(GrpcMethod::new("lore.lock.v1.CausalLockService", "Query"));
             self.inner.server_streaming(req, path, codec).await
         }
-        /// Release locks whoever holds them: files in one scope, or every lock one
-        /// user holds in the repository. Needs `Owner` or `Admin`. Answers a
-        /// `ForceReleaseResponse` for each batch of locks the server releases, as it
-        /// releases them. A batch holds at most the server's batch size of locks, all
-        /// in one scope, so a scope's locks can span several batches. The server
-        /// starts a new batch where a batch is full or the scope changes.
+        /// Release locks whoever holds them: files in one scope, each only while the
+        /// branch and the user the request names, where it names them, hold it, or
+        /// every lock one user holds in the repository. Needs `Owner` or `Admin`.
+        /// Answers a `ForceReleaseResponse` for each batch of locks the server
+        /// releases, as it releases them. The server reads the locks to release in
+        /// windows of at most its batch size and answers each window scope by scope,
+        /// so an answer holds at most the batch size of one scope's locks, and a
+        /// scope's locks can span several answers. Where the store lost the answer to
+        /// a release and its resend found no lock, so the release may have applied,
+        /// the stream ends with `UNAVAILABLE` and that lock in no answer; a client
+        /// repeats the request, which releases what is held there then, and such a
+        /// release may send no `resource_unlocked`. An answered file is final: a
+        /// client that repeats a request naming files sends only the files it got no
+        /// answer for. A request naming an owner selects that user's locks again.
         pub async fn force_release(
             &mut self,
             request: impl tonic::IntoRequest<super::ForceReleaseRequest>,
@@ -992,7 +1031,7 @@ pub mod causal_lock_service_server {
         ///
         /// Besides the failures every RPC has, the stream fails with:
         ///
-        /// * `INVALID_ARGUMENT` for a message out of order: an `Entry`, `EndOfEntries` or `Confirm` before `Open`, a second `Open` or `EndOfEntries`, any message after `Confirm`, or an `AcquireRequest` that sets none of them.
+        /// * `INVALID_ARGUMENT` for a message out of order: an `Entry`, `EndOfEntries` or `Confirm` before `Open`, a second `Open` or `EndOfEntries`, a message the server has already received when it takes `Confirm`, or an `AcquireRequest` that sets none of them. The server reads nothing after `Confirm`.
         /// * `NOT_FOUND` at `Open` when `Open.branch`, or a set `Open.branch_from`, names no branch.
         /// * `PERMISSION_DENIED` at `Open` when the caller can't push to `Open.branch`, or, without `Owner` or `Admin`, sets `Open.override_indeterminate` or an `Open.owner` other than the caller.
         /// * `FAILED_PRECONDITION` at `Open` with a reason of `ERROR_REASON_MOVE_SOURCE` and an `ErrorInfo` field of `branch_from` when `Open.branch_from` names `Open.branch` itself or a branch in another scope.
@@ -1001,7 +1040,7 @@ pub mod causal_lock_service_server {
         /// * `RESOURCE_EXHAUSTED` with a reason of `ERROR_REASON_ENTRY_CAP` when the stream would pass the number of entries the server takes in one stream: at `Open` when `Open.entry_count` is over it, before anything is reserved, and otherwise at the first `Entry` past it. The `ErrorInfo`'s `metadata["cap"]` holds the cap, in decimal. A throttle carries no such reason.
         /// * `RESOURCE_EXHAUSTED` with no reason, a throttle a client retries: at `Open`, before anything is reserved, when the server already runs as many acquisitions as it takes at once; and mid-stream, when the store keeps shedding a reservation's write after the server's retries.
         /// * `FAILED_PRECONDITION` at `Confirm` with a reason of `ERROR_REASON_BRANCH_MOVED` when the content of a file the transaction reserved or moves differs between the branch's latest revision at `Open` and its latest revision at `Confirm`. An entry answered `already_held` isn't checked.
-        /// * `DEADLINE_EXCEEDED` when the transaction can't reserve its entries within the server's reservation deadline and no entry waits on another transaction's reservation. An entry that waits on one is answered `CONTENTION` instead, naming that reservation's holder. Either way the transaction ends holding nothing.
+        /// * `DEADLINE_EXCEEDED` when the transaction can't reserve its entries within the server's reservation deadline and no entry waits on another transaction's reservation. An entry that waits on one is answered `CONTENTION` instead, naming that reservation's holder; `Outcome.CONTENTION` says which other entries are answered `CONTENTION` with no holder. Where the store failed a reservation's write in the round that gave up, the stream fails with that failure instead, `RESOURCE_EXHAUSTED` for a throttle, and answers none of the entries it was reserving. In every case the transaction ends holding nothing.
         /// * `DEADLINE_EXCEEDED` when neither side sends a message for the server's idle timeout.
         async fn acquire(
             &self,
@@ -1020,7 +1059,7 @@ pub mod causal_lock_service_server {
         /// `INVALID_ARGUMENT`, a reason of `ERROR_REASON_MISSING_REQUIRED_FIELD` and
         /// an `ErrorInfo` field of `branch`. A later request that names a branch
         /// other than the first request's ends the stream with `INVALID_ARGUMENT` and
-        /// no reason.
+        /// no reason. A client may repeat a stream whole.
         async fn renew(
             &self,
             request: tonic::Request<tonic::Streaming<super::RenewRequest>>,
@@ -1035,9 +1074,13 @@ pub mod causal_lock_service_server {
         /// `ReleaseResponse` for each entry of each request, as the server releases
         /// it, not necessarily in request order, so an answered entry is final.
         /// `UNAVAILABLE` can follow entries already released: a client resends only
-        /// the entries it got no answer for. `Renew` and `ForceRelease` are safe to
-        /// repeat whole. A stream whose first request leaves `ReleaseRequest.branch`
-        /// empty fails with `INVALID_ARGUMENT`, a reason of
+        /// the entries it got no answer for. The server leaves an entry unanswered
+        /// where the store lost the answer to a release and its resend found no lock,
+        /// so the release may have applied; a resend of an entry whose lock is gone
+        /// answers `released` false, the state the client asked for. A release whose
+        /// answer the store lost may send no `resource_unlocked`, as at any server
+        /// failure. A stream whose first request leaves `ReleaseRequest.branch` empty
+        /// fails with `INVALID_ARGUMENT`, a reason of
         /// `ERROR_REASON_MISSING_REQUIRED_FIELD` and an `ErrorInfo` field of
         /// `branch`. A later request that names a branch other than the first
         /// request's ends the stream with `INVALID_ARGUMENT` and no reason.
@@ -1079,12 +1122,20 @@ pub mod causal_lock_service_server {
             >
             + std::marker::Send
             + 'static;
-        /// Release locks whoever holds them: files in one scope, or every lock one
-        /// user holds in the repository. Needs `Owner` or `Admin`. Answers a
-        /// `ForceReleaseResponse` for each batch of locks the server releases, as it
-        /// releases them. A batch holds at most the server's batch size of locks, all
-        /// in one scope, so a scope's locks can span several batches. The server
-        /// starts a new batch where a batch is full or the scope changes.
+        /// Release locks whoever holds them: files in one scope, each only while the
+        /// branch and the user the request names, where it names them, hold it, or
+        /// every lock one user holds in the repository. Needs `Owner` or `Admin`.
+        /// Answers a `ForceReleaseResponse` for each batch of locks the server
+        /// releases, as it releases them. The server reads the locks to release in
+        /// windows of at most its batch size and answers each window scope by scope,
+        /// so an answer holds at most the batch size of one scope's locks, and a
+        /// scope's locks can span several answers. Where the store lost the answer to
+        /// a release and its resend found no lock, so the release may have applied,
+        /// the stream ends with `UNAVAILABLE` and that lock in no answer; a client
+        /// repeats the request, which releases what is held there then, and such a
+        /// release may send no `resource_unlocked`. An answered file is final: a
+        /// client that repeats a request naming files sends only the files it got no
+        /// answer for. A request naming an owner selects that user's locks again.
         async fn force_release(
             &self,
             request: tonic::Request<super::ForceReleaseRequest>,

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 use crate::authnz::repository_authorizer::Action;
 pub mod admin_service;
+pub mod causal_lock;
 pub mod environment;
 pub mod environment_service;
 pub mod forwarded_lock_service;
@@ -21,6 +22,7 @@ pub mod storage;
 pub mod storage_service;
 pub mod thinclient;
 
+use std::borrow::Cow;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Context as TaskContext;
@@ -84,6 +86,7 @@ use tracing::info;
 use tracing::warn;
 
 use crate::auth::jwt::AuthorizationToken;
+use crate::authnz::repository_authorizer::Grants;
 use crate::authnz::repository_authorizer::PartitionGrants;
 use crate::authnz::repository_authorizer::RawToken;
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
@@ -359,19 +362,20 @@ pub(crate) struct BranchWriteFollowUp<P> {
 
 /// Creates `branch` in `repository`, as `lore_revision::branch::create_at` does without a dry run
 /// or linked repositories, in the scope [`new_branch_scope`] resolves from `scope`, the scope the
-/// request names, in a task that runs to its end ([`run_detached`]). A default-scope branch
-/// stores no `scope` key, whether the request named the default scope or the branch inherited it.
-/// A create that restores the branch records the scope the request names, and keeps the branch's
-/// scope where it names none. A create that names no scope is refused with `FailedPrecondition`
-/// where the scope the restored branch keeps, or the scope a new branch inherits from an archived
-/// branch, is purged ([`lore_revision::branch::CreateScope::InheritedKnown`]): that check reads the
-/// scope's metadata key once, and not for the default scope or a scope inherited from a live
-/// branch. The scope is resolved after the create's argument checks
-/// ([`lore_revision::branch::check_create_arguments`]) and before it writes anything: where the
-/// scope is refused, the task answers that refusal and writes nothing. Once the create succeeds,
-/// the task sends its notification, spawns its post hooks and counts it, with what `follow_up`
-/// holds. A request dropped part way stops neither the create between its writes nor what follows
-/// it.
+/// request names, in a task that runs to its end ([`run_detached`]). A default-scope branch stores
+/// no `scope` key, whether the request named the default scope or the branch inherited it. A create
+/// that restores the branch records the scope the request names, and keeps the branch's scope where
+/// it names none. A create that names no scope is refused with `FailedPrecondition` where the scope
+/// the restored branch keeps, or the scope a new branch inherits from an archived branch, is purged
+/// or marked for purging when the create checks it
+/// ([`lore_revision::branch::CreateScope::InheritedUnpurged`]): that check reads the scope's
+/// metadata key and, only where the key holds metadata, the metadata, one immutable store read, and
+/// reads nothing for the default scope or a scope inherited from a live branch. The scope is resolved after the create's argument
+/// checks ([`lore_revision::branch::check_create_arguments`]) and before it writes anything: where
+/// the scope is refused, the task answers that refusal and writes nothing. Once the create
+/// succeeds, the task sends its notification, spawns its post hooks and counts it, with what
+/// `follow_up` holds. A request dropped part way stops neither the create between its writes nor
+/// what follows it.
 ///
 /// Not an `async fn`, which would hold its arguments until its first poll, and spawn only then.
 #[allow(clippy::too_many_arguments)]
@@ -443,7 +447,7 @@ async fn new_branch_scope(
         return lore_revision::branch::inherited_scope(repository.clone(), stack)
             .await
             .filter_slow_down()?
-            .map(lore_revision::branch::CreateScope::InheritedKnown)
+            .map(lore_revision::branch::CreateScope::InheritedUnpurged)
             .warn_map_err(|err| Status::internal(err.to_string()));
     };
     let live = lore_revision::scope::is_live(repository.clone(), named)
@@ -459,11 +463,11 @@ async fn new_branch_scope(
     Ok(lore_revision::branch::CreateScope::Named(named))
 }
 
-/// The status of a create refused with `err` because the branch would be in a purged scope, which
-/// names the scope as `err` describes it ([`described`]).
+/// The status of a create refused with `err` because the branch would be in a scope a purge removed
+/// or is removing, which names the scope as `err` describes it ([`described`]).
 fn purged_scope_status(err: &BranchError) -> Status {
     Status::failed_precondition(format!(
-        "The branch's scope is gone, as it was purged ({}): name another scope to restore or \
+        "The branch's scope is purged or being purged ({}): name another scope to restore or \
          create the branch, or merge the branch by its ID",
         described(err)
     ))
@@ -622,27 +626,19 @@ impl RepositoryAdministration {
 
 /// Answered from the grants the partition-access layer enumerated for
 /// `repository` when the request carries them, else from one enumeration,
-/// else per action. `Err` when a check failed rather than denied.
+/// else per action ([`caller_grants`]). `Err` when a check failed rather than
+/// denied.
 pub async fn repository_administration(
     authorizer: &Arc<dyn RepositoryAuthorizer>,
     extensions: &Extensions,
     repository: RepositoryId,
 ) -> Result<RepositoryAdministration, Status> {
     let token = get_verified_token(extensions);
-    let enumerated;
-    let grants = if let Some(grants) = extensions
-        .get::<PartitionGrants>()
-        .filter(|grants| grants.repository_id == repository)
-    {
-        Some(&grants.grants)
-    } else {
-        match authorizer.granted_actions(token.as_ref(), repository).await {
-            Ok(grants) => enumerated = grants,
-            Err(status) if is_denial(&status) => return Ok(RepositoryAdministration::Denied),
-            Err(status) => return Err(status),
-        }
-        enumerated.as_ref()
+    let Some(grants) = caller_grants(&**authorizer, extensions, token.as_ref(), repository).await?
+    else {
+        return Ok(RepositoryAdministration::Denied);
     };
+    let grants = grants.held();
     if grants.is_some_and(|grants| !grants.reachable()) {
         return Ok(RepositoryAdministration::Unreachable);
     }
@@ -660,6 +656,102 @@ pub async fn repository_administration(
             RepositoryAdministration::CreatorOnly
         },
     )
+}
+
+/// Whether the caller holds `owner` or `admin` on `repository`, which waives a lock's ownership
+/// check and grants past what only those roles may override. Up to two questions of the
+/// authorizer, answered in memory where the request carries the partition-access layer's grants.
+pub async fn is_elevated(
+    authorizer: &Arc<dyn RepositoryAuthorizer>,
+    extensions: &Extensions,
+    repository: RepositoryId,
+) -> Result<bool, Status> {
+    Ok(authorizer
+        .permits(extensions, repository, Action::Owner)
+        .await?
+        || authorizer
+            .permits(extensions, repository, Action::Admin)
+            .await?)
+}
+
+/// Whether the caller may act for another user's lock in `repository`: conclude its session,
+/// and count as its session on its holder branch. An `owner`, an `admin`, or a caller granted
+/// [`Action::ConcludeOnBehalf`] may. Without authentication no caller holds any of them: every
+/// caller is the same user, or, on a server that trusts unsigned identities, the user its unsigned
+/// token names, which no check verifies. A caller compares the lock's user with its own first and
+/// asks this only where they differ.
+///
+/// Answered as [`repository_administration`] is, from [`caller_grants`]: in memory where the
+/// request carries the partition-access layer's grants, from one enumeration otherwise, and per
+/// action, up to three questions, of an authorizer that can't enumerate. `Err` when a check
+/// failed rather than denied.
+pub async fn may_act_on_behalf(
+    authorizer: &Arc<dyn RepositoryAuthorizer>,
+    extensions: &Extensions,
+    repository: RepositoryId,
+) -> Result<bool, Status> {
+    let token = get_verified_token(extensions);
+    let Some(grants) = caller_grants(&**authorizer, extensions, token.as_ref(), repository).await?
+    else {
+        return Ok(false);
+    };
+    for action in [Action::Owner, Action::Admin, Action::ConcludeOnBehalf] {
+        if permits_with(
+            &**authorizer,
+            grants.held(),
+            token.as_ref(),
+            repository,
+            action,
+        )
+        .await?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// How a caller's action checks are answered once [`caller_grants`] hasn't denied the caller.
+enum CallerGrants<'a> {
+    /// From the caller's grants, in memory: borrowed from the request where the partition-access
+    /// layer enumerated them, owned where enumerated here.
+    Held(Cow<'a, Grants>),
+    /// By the authorizer, which can't enumerate, one question per action.
+    PerAction,
+}
+
+impl CallerGrants<'_> {
+    /// The grants that answer each action check in memory, `None` where the authorizer is asked.
+    fn held(&self) -> Option<&Grants> {
+        match self {
+            Self::Held(grants) => Some(grants),
+            Self::PerAction => None,
+        }
+    }
+}
+
+/// The grants of the caller of `extensions`, holding `token`, on `repository`, for a run of action
+/// checks: those the partition-access layer enumerated when the request carries them for
+/// `repository`, at no cost, else one enumeration by `authorizer`. `None` where the authorizer
+/// denied the enumeration, and `Err` where it failed rather than denied.
+async fn caller_grants<'a>(
+    authorizer: &dyn RepositoryAuthorizer,
+    extensions: &'a Extensions,
+    token: Option<&VerifiedToken<'_>>,
+    repository: RepositoryId,
+) -> Result<Option<CallerGrants<'a>>, Status> {
+    if let Some(grants) = extensions
+        .get::<PartitionGrants>()
+        .filter(|grants| grants.repository_id == repository)
+    {
+        return Ok(Some(CallerGrants::Held(Cow::Borrowed(&grants.grants))));
+    }
+    match authorizer.granted_actions(token, repository).await {
+        Ok(Some(grants)) => Ok(Some(CallerGrants::Held(Cow::Owned(grants)))),
+        Ok(None) => Ok(Some(CallerGrants::PerAction)),
+        Err(status) if is_denial(&status) => Ok(None),
+        Err(status) => Err(status),
+    }
 }
 
 /// Whether `user_id` may administer `repository`, recorded as created by
