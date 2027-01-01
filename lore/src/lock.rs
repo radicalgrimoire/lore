@@ -8,6 +8,7 @@ pub use lore_revision::lock::file::acquire::LoreLockFileNotAcquiredEventData;
 pub use lore_revision::lock::file::acquire::LoreLockFileNotAcquiredReason;
 use lore_revision::lock::file::query::QueryOptions;
 use lore_revision::lock::file::release::ReleaseOptions;
+use lore_revision::lock::file::renew::RenewOptions;
 use lore_revision::lock::file::status::StatusOptions;
 
 use crate::call::armed;
@@ -25,7 +26,7 @@ use crate::interface::LoreString;
 pub struct LoreLockFileAcquireArgs {
     /// Paths to acquire locks on
     pub paths: LoreArray<LoreString>,
-    /// Branch the locks are acquired on
+    /// Branch the locks are acquired on; empty for the current branch
     pub branch: LoreString,
     /// `1` to confirm the locks the causal lock service grants in each part when it denies others,
     /// and run every part, rather than take none of a part with a denial and stop; `0` otherwise.
@@ -38,6 +39,12 @@ pub struct LoreLockFileAcquireArgs {
     /// User, by name or ID, the locks are held for; empty for the caller. Needs a repository
     /// `Owner` or `Admin`
     pub owner: LoreString,
+    /// Branch, by name or ID, in the same scope, whose locks for the caller move to `branch`: those
+    /// on `paths`, or every one it holds in the repository where `paths` is empty; empty to move
+    /// none. A path it holds no lock on is acquired, and where `paths` is empty no new lock is taken.
+    /// A lock that moves stays the caller's, whoever `owner` names. Needs a server that serves causal
+    /// locks
+    pub branch_from: LoreString,
 }
 
 /// Acquires file locks on the specified paths for a given branch.
@@ -61,6 +68,7 @@ pub struct LoreLockFileAcquireArgs {
 /// | [`LoreEvent::LockFileAcquireBegin`](crate::interface::LoreEvent::LockFileAcquireBegin) | Emitted before each group of lock-acquire results |
 /// | [`LoreEvent::LockFileAcquire`](crate::interface::LoreEvent::LockFileAcquire) | Emitted for each file related to the lock-acquired report |
 /// | [`LoreEvent::LockFileNotAcquired`](crate::interface::LoreEvent::LockFileNotAcquired) | Emitted for each file whose lock the causal lock service didn't take, or whose lock is unknown |
+/// | [`LoreEvent::FilterExclude`](crate::interface::LoreEvent::FilterExclude) | Emitted for each path left out; `reason` says which filter does |
 pub fn file_acquire(
     globals: LoreGlobalArgs,
     args: LoreLockFileAcquireArgs,
@@ -86,6 +94,7 @@ fn file_acquire_local(
                 owner: args.owner.to_string(),
                 partial: args.partial != 0,
                 override_indeterminate: args.override_indeterminate != 0,
+                branch_from: args.branch_from.to_string(),
             };
 
             lore_revision::lock::file::acquire::acquire_stacked_in_debug(repository, options)
@@ -102,7 +111,8 @@ fn file_acquire_local(
 pub struct LoreLockFileStatusArgs {
     /// Paths to get the lock status of
     pub paths: LoreArray<LoreString>,
-    /// Branch the locks were acquired on
+    /// Branch the locks were acquired on; empty for the current branch. The causal lock service
+    /// reports a lock whichever branch of the file's scope holds it
     pub branch: LoreString,
 }
 
@@ -126,6 +136,7 @@ pub struct LoreLockFileStatusArgs {
 /// |-------|-------------|
 /// | [`LoreEvent::LockFileStatusBegin`](crate::interface::LoreEvent::LockFileStatusBegin) | Emitted before lock status results begin streaming |
 /// | [`LoreEvent::LockFileStatus`](crate::interface::LoreEvent::LockFileStatus) | Emitted for each locked file with owner and lock details |
+/// | [`LoreEvent::FilterExclude`](crate::interface::LoreEvent::FilterExclude) | Emitted for each path left out; `reason` says which filter does |
 pub fn file_status(
     globals: LoreGlobalArgs,
     args: LoreLockFileStatusArgs,
@@ -194,6 +205,7 @@ pub struct LoreLockFileQueryArgs {
 /// |-------|-------------|
 /// | [`LoreEvent::LockFileQueryBegin`](crate::interface::LoreEvent::LockFileQueryBegin) | Emitted before query results begin streaming |
 /// | [`LoreEvent::LockFileQuery`](crate::interface::LoreEvent::LockFileQuery) | Emitted for each file matching the query |
+/// | [`LoreEvent::FilterExclude`](crate::interface::LoreEvent::FilterExclude) | Emitted where `path` is left out; `reason` says which filter does |
 pub fn file_query(
     globals: LoreGlobalArgs,
     args: LoreLockFileQueryArgs,
@@ -233,11 +245,16 @@ fn file_query_local(
 pub struct LoreLockFileReleaseArgs {
     /// Paths to release locks on
     pub paths: LoreArray<LoreString>,
-    /// Branch the locks were acquired on
+    /// Branch the locks were acquired on; empty for the current branch, and with `holder`, which
+    /// takes no branch
     pub branch: LoreString,
-    /// Owner of the lock
+    /// User, by name or ID, whose locks alone to release; empty for no user. With `paths`, a file
+    /// on which the user holds no lock counts as one without a lock, and where the server can look
+    /// users up, the call fails before it releases any lock if no single user has the name and no
+    /// user the ID. Without `paths`, a forced release releases the locks the branch holds for the
+    /// user
     pub owner: LoreString,
-    /// Owner id of the lock
+    /// ID of that user, which counts in place of `owner` and isn't looked up; empty for none
     pub owner_id: LoreString,
     /// User, by name or ID, whose every lock in the repository a forced release releases through
     /// the causal lock service, on whichever branch holds it; empty for none. Needs a repository
@@ -266,6 +283,7 @@ pub struct LoreLockFileReleaseArgs {
 /// |-------|-------------|
 /// | [`LoreEvent::LockFileReleaseBegin`](crate::interface::LoreEvent::LockFileReleaseBegin) | Emitted before each group of lock-release results |
 /// | [`LoreEvent::LockFileRelease`](crate::interface::LoreEvent::LockFileRelease) | Emitted for each file related to the lock-released report |
+/// | [`LoreEvent::FilterExclude`](crate::interface::LoreEvent::FilterExclude) | Emitted for each path left out, as an ignore rule names it and the instance's revision doesn't hold it |
 pub fn file_release(
     globals: LoreGlobalArgs,
     args: LoreLockFileReleaseArgs,
@@ -294,6 +312,71 @@ fn file_release_local(
             };
 
             lore_revision::lock::file::release::release_stacked_in_debug(repository, options)
+        },
+    )
+}
+
+/// Arguments for renewing the leases of the locks a branch holds for the caller.
+#[repr(C)]
+#[derive(
+    Debug, Clone, PartialEq, LoreArgs, bitcode::Encode, bitcode::Decode, lore_macro::WireSchema,
+)]
+#[handler(file_renew_local)]
+pub struct LoreLockFileRenewArgs {
+    /// Paths to renew the locks on; empty to renew every lock the branch holds for the caller in
+    /// the repository
+    pub paths: LoreArray<LoreString>,
+    /// Branch that holds the locks; empty for the current branch
+    pub branch: LoreString,
+}
+
+/// Renews the leases of the locks a branch holds for the caller.
+///
+/// # Events
+///
+/// ## Standard Events
+///
+/// These events are emitted by all interface functions:
+///
+/// | Event | Description |
+/// |-------|-------------|
+/// | [`LoreEvent::Log`](crate::interface::LoreEvent::Log) | Diagnostic messages throughout execution |
+/// | [`LoreEvent::Complete`](crate::interface::LoreEvent::Complete) | Always emitted at the end; `status` is `0` on success or the error code on failure |
+/// | [`LoreEvent::End`](crate::interface::LoreEvent::End) | Always emitted after `Complete` to signal callback termination |
+///
+/// ## Lock Events
+///
+/// | Event | Description |
+/// |-------|-------------|
+/// | [`LoreEvent::LockFileRenewBegin`](crate::interface::LoreEvent::LockFileRenewBegin) | Emitted before the locks renewed, unless none was and some file's lock isn't held, every path is left out, or the call fails before it finishes a repository |
+/// | [`LoreEvent::LockFileRenew`](crate::interface::LoreEvent::LockFileRenew) | Emitted for each file whose lock was renewed or, in a dry run, whose lock the call would ask to renew |
+/// | [`LoreEvent::LockFileNotRenewed`](crate::interface::LoreEvent::LockFileNotRenewed) | Emitted for each file whose lock the branch doesn't hold for the caller |
+/// | [`LoreEvent::FilterExclude`](crate::interface::LoreEvent::FilterExclude) | Emitted for each path left out, as an ignore rule names it and the instance's revision doesn't hold it |
+pub fn file_renew(
+    globals: LoreGlobalArgs,
+    args: LoreLockFileRenewArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    dispatch_call(globals, args, callback, file_renew_local)
+}
+
+fn file_renew_local(
+    globals: LoreGlobalArgs,
+    args: LoreLockFileRenewArgs,
+    callback: LoreEventCallback,
+) -> impl Future<Output = i32> {
+    repository_call_read(
+        globals,
+        callback,
+        args,
+        file_renew,
+        move |repository, args| {
+            let options = RenewOptions {
+                paths: args.paths,
+                branch: args.branch.to_string(),
+            };
+
+            lore_revision::lock::file::renew::renew_stacked_in_debug(repository, options)
         },
     )
 }

@@ -71,6 +71,7 @@ use lore_server::grpc::causal_lock::acquire::NOTIFIED_LOCKS;
 use lore_server::grpc::causal_lock::acquire::NotificationPart;
 use lore_server::grpc::causal_lock::acquire::WALK_PATH_BYTES;
 use lore_server::grpc::get_write_token;
+use lore_server::hooks::HookDispatcher;
 use lore_server::lock::causal::CausalStore;
 use lore_server::lock::causal::LocalCausalLockStore;
 use lore_server::lock::store::LocalLockStore;
@@ -92,6 +93,10 @@ use crate::store::test_support::store_repository_metadata;
 use crate::store::test_support::test_store_create;
 use crate::util::shared_read::Recorder;
 
+mod call;
+mod lock_hook;
+mod moves;
+mod paths;
 mod service;
 mod unlocked;
 
@@ -140,16 +145,40 @@ impl Fixture {
     /// outermost first, so that each file's path is `directories` joined by `/`, then its name.
     async fn below(count: usize, directories: &[String]) -> Self {
         let (immutable, mutable, _) = test_store_create().await.expect("the stores open");
+        let store = Arc::new(LocalCausalLockStore::new(
+            Lease::default(),
+            Clock::system(),
+            CausalLockMetrics::new(&CausalLockInstrumentProvider),
+        ));
+        Self::over(immutable, mutable, store, count, directories).await
+    }
+
+    /// Another repository of `count` files in this fixture's stores.
+    async fn beside(&self, count: usize) -> Self {
+        Self::over(
+            self.immutable.clone(),
+            self.mutable.clone(),
+            self.store.clone(),
+            count,
+            &[],
+        )
+        .await
+    }
+
+    /// [`Self::below`], in stores that may hold other repositories.
+    async fn over(
+        immutable: Arc<dyn lore_storage::ImmutableStore>,
+        mutable: Arc<dyn lore_storage::MutableStore>,
+        store: Arc<LocalCausalLockStore>,
+        count: usize,
+        directories: &[String],
+    ) -> Self {
         let repository = RepositoryId::from(uuid::Uuid::now_v7());
         let fixture = Self {
             immutable,
             mutable,
             repository,
-            store: Arc::new(LocalCausalLockStore::new(
-                Lease::default(),
-                Clock::system(),
-                CausalLockMetrics::new(&CausalLockInstrumentProvider),
-            )),
+            store,
             branch: BranchId::default(),
             revision: Hash::default(),
             files: Vec::new(),
@@ -439,6 +468,7 @@ impl Fixture {
             causal,
             legacy: None,
             notification: Arc::new(lore_server::notification::local::NotificationSender::default()),
+            hook_dispatcher: Arc::new(HookDispatcher::empty()),
             authorizer: crate::util::test_support::allow_all_authorizer(),
             shutdown: CancellationToken::new(),
         }
@@ -586,6 +616,47 @@ async fn add_directory(state: &State, writer: &Arc<RepositoryContext>, name: &st
         name,
     )
     .await
+}
+
+/// Adds a link named `linked` under the root of `state`, to `revision` of the repository `linked` on
+/// its branch `branch`, answering its node.
+async fn add_link(
+    state: &State,
+    writer: &Arc<RepositoryContext>,
+    linked: RepositoryId,
+    branch: BranchId,
+    revision: Hash,
+) -> NodeID {
+    let link = state
+        .node_add(
+            writer.clone(),
+            ROOT_NODE,
+            lore_revision::node::Node {
+                flags: NodeFlags::Link.bits(),
+                child: ROOT_NODE,
+                address: lore_base::types::Address {
+                    hash: revision,
+                    context: linked.into(),
+                },
+                name_hash: lore_storage::hash::hash_string("linked"),
+                ..Default::default()
+            },
+            "linked",
+        )
+        .await
+        .expect("the link is added");
+    state
+        .link_add(
+            writer.clone(),
+            linked,
+            branch,
+            revision,
+            link,
+            LinkFlags::NoFlags,
+        )
+        .await
+        .expect("the link registers");
+    link
 }
 
 /// Moves the node `node` of `state` under `parent` as `name`, staged as a move.
@@ -1155,6 +1226,17 @@ async fn lock_for(
     branch: BranchId,
     user: &'static str,
 ) {
+    lock_files_for(fixture, service, branch, user, 0..1).await;
+}
+
+/// Takes the locks of the files at `indices` for `branch` and `user`.
+async fn lock_files_for(
+    fixture: &Fixture,
+    service: &LoreCausalLockService,
+    branch: BranchId,
+    user: &'static str,
+    indices: std::ops::Range<usize>,
+) {
     let repository = fixture.repository;
     let mut client = fixture
         .open(service, fixture.open_message(branch), move |request| {
@@ -1162,9 +1244,12 @@ async fn lock_for(
         })
         .await
         .expect("the acquisition opens");
-    fixture.entry(&client, 0).await;
+    let count = indices.len() as u32;
+    for index in indices {
+        fixture.entry(&client, index).await;
+    }
     client.confirm().await;
-    assert_eq!(client.confirmed().await.1.granted, 1);
+    assert_eq!(client.confirmed().await.1.granted, count);
 }
 
 /// The result of an acquisition of file 0 opened with `open` by `user` holding `actions`, and
@@ -1362,10 +1447,13 @@ async fn a_lock_the_branch_holds_for_the_caller_is_granted_already_held_and_writ
     .await;
 }
 
-/// The original lock service's store, counting the queries it answers by path hash.
+/// The original lock service's store, counting the queries it answers by path hash, and answering
+/// whether a repository holds a lock after `delay`.
+#[derive(Default)]
 struct CountingLockStore {
     inner: LocalLockStore,
     by_path: AtomicUsize,
+    delay: Duration,
 }
 
 #[async_trait::async_trait]
@@ -1395,6 +1483,7 @@ impl LockStore for CountingLockStore {
         &self,
         repository: RepositoryId,
     ) -> Result<bool, lore_revision::lock::LockError> {
+        tokio::time::sleep(self.delay).await;
         self.inner.holds_any(repository).await
     }
 
@@ -1423,10 +1512,7 @@ impl LockStore for CountingLockStore {
 async fn entries_read_no_path_where_the_original_lock_service_holds_no_lock_in_the_repository() {
     run(|| async {
         let fixture = Fixture::new(3).await;
-        let legacy = Arc::new(CountingLockStore {
-            inner: LocalLockStore::default(),
-            by_path: AtomicUsize::new(0),
-        });
+        let legacy = Arc::new(CountingLockStore::default());
         legacy
             .lock_resources(
                 "dave",
@@ -2404,35 +2490,14 @@ async fn confirm_reads_nothing_below_a_link_whose_pin_moved() {
         let mut link = NodeID::default();
         fixture
             .edit_branch(async |state, writer| {
-                link = state
-                    .node_add(
-                        writer.clone(),
-                        ROOT_NODE,
-                        lore_revision::node::Node {
-                            flags: NodeFlags::Link.bits(),
-                            child: ROOT_NODE,
-                            address: lore_base::types::Address {
-                                hash: Hash::from_u64(0x11),
-                                context: linked.into(),
-                            },
-                            name_hash: lore_storage::hash::hash_string("linked"),
-                            ..Default::default()
-                        },
-                        "linked",
-                    )
-                    .await
-                    .expect("the link is added");
-                state
-                    .link_add(
-                        writer.clone(),
-                        linked,
-                        BranchId::default(),
-                        Hash::from_u64(0x11),
-                        link,
-                        LinkFlags::NoFlags,
-                    )
-                    .await
-                    .expect("the link registers");
+                link = add_link(
+                    state,
+                    writer,
+                    linked,
+                    BranchId::default(),
+                    Hash::from_u64(0x11),
+                )
+                .await;
             })
             .await;
 
@@ -3320,7 +3385,9 @@ async fn an_idle_stream_ends_at_the_server_s_shutdown_and_cancels_its_reservatio
         assert!(fixture.holder(0).await.is_some());
 
         shutdown.cancel();
-        assert_eq!(client.failure().await.code(), Code::Unavailable);
+        let ended = client.failure().await;
+        assert_eq!(ended.code(), Code::Unavailable);
+        assert!(ended.get_error_details().error_info().is_none());
         until(|| async { fixture.holder(0).await.is_none() }).await;
     })
     .await;
@@ -3677,26 +3744,6 @@ async fn an_entry_for_a_mergeable_file_is_not_unmergeable_and_reserves_nothing()
         assert_eq!(outcome(&results[0]), Outcome::NotUnmergeable);
         assert_eq!(confirmed.granted, 0);
         assert!(fixture.holder(0).await.is_none());
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn moving_locks_from_another_branch_is_not_served() {
-    run(|| async {
-        let fixture = Fixture::new(1).await;
-        let service = fixture.service();
-        let other = fixture.another_branch("other").await;
-        let open = lock_v1::Open {
-            branch_from: Bytes::copy_from_slice(other.data()),
-            ..fixture.open_message(fixture.branch)
-        };
-        let refused = fixture
-            .open(&service, open, |request| request)
-            .await
-            .err()
-            .expect("the move is refused");
-        assert_eq!(refused.code(), Code::Unimplemented);
     })
     .await;
 }
@@ -4134,12 +4181,17 @@ async fn a_file_the_branch_deleted_is_granted_only_where_it_carries_the_conclude
 async fn a_store_failure_mid_stream_ends_it_as_a_throttle_or_unavailable() {
     run(|| async {
         let fixture = Fixture::new(1).await;
-        for (error, code) in [
+        for (error, code, reason) in [
             (
                 (|| lore_base::error::SlowDown.into()) as fn() -> lore_revision::lock::LockError,
                 Code::ResourceExhausted,
+                None,
             ),
-            (|| lore_base::error::Unavailable.into(), Code::Unavailable),
+            (
+                || lore_base::error::Unavailable.into(),
+                Code::Unavailable,
+                Some(ErrorReason::LockStoreUnavailable),
+            ),
         ] {
             let store = Arc::new(FaultyCausalStore {
                 inner: fixture.store.clone(),
@@ -4153,9 +4205,9 @@ async fn a_store_failure_mid_stream_ends_it_as_a_throttle_or_unavailable() {
             fixture.entry(&client, 0).await;
             let status = client.failure().await;
             assert_eq!(status.code(), code);
-            assert!(
-                status.get_error_details().error_info().is_none(),
-                "the failure carries no reason"
+            assert_eq!(
+                lore_proto::lore::error::v1::lore_error_info(&status).map(|(reason, _)| reason),
+                reason
             );
         }
     })

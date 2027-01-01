@@ -142,7 +142,9 @@ use crate::change;
 use crate::change::FileAction;
 use crate::change::NodeChange;
 use crate::change::NodeChangeState;
+use crate::errors::Damaged;
 use crate::errors::InvalidArguments;
+use crate::errors::InvalidNodeHierarchy;
 use crate::errors::LinkNotFound;
 use crate::errors::LinkPinsDiverge;
 use crate::errors::NodeNotFound;
@@ -150,6 +152,8 @@ use crate::errors::NotFound;
 use crate::errors::Oversized;
 use crate::errors::SlowDown;
 use crate::errors::StateErrors;
+use crate::errors::is_absent;
+use crate::errors::is_damaged;
 use crate::filter::Filter;
 use crate::filter::FilterMode;
 use crate::filter::FilterPath;
@@ -1517,7 +1521,7 @@ impl StateData {
 
     /// Whether the header carries the state magic, which every revision state's does, whatever its
     /// format version.
-    pub(crate) fn has_state_magic(&self) -> bool {
+    pub fn has_state_magic(&self) -> bool {
         self.magic == STATE_MAGIC
     }
 
@@ -1899,7 +1903,8 @@ fn read_records<T: FromBytes>(bytes: &[u8], count: u32) -> Result<Vec<T>, StateE
         .collect()
 }
 
-const MAX_BLOCK_CACHE: usize = 5000;
+/// The most node blocks a State keeps in memory for reuse, the oldest replaced first.
+pub const MAX_BLOCK_CACHE: usize = 5000;
 /// How many file metadata blocks a state keeps from checking recycled slots, at 65,568 bytes
 /// each. Adds land in the few blocks with free slots, so a handful is the usual working set.
 #[lore_macro::test_pub]
@@ -2072,7 +2077,7 @@ fn push_named_child(children: &mut Vec<StateNamedNode>, child: StateNamedNode) {
 /// The failure a read of a revision's state data reports: a missing address or payload is
 /// [`NotFound`]; a cancel, a slow-down, the remote's refusal of the caller, and a remote that is
 /// disconnected, not connected or in maintenance keep their variants; any other failure is
-/// `Internal`.
+/// `Internal`, which [`is_damaged`] tells where the content was read and can't be used.
 #[lore_macro::test_pub]
 fn state_data_read_failure(err: ImmutableError) -> StateError {
     match err {
@@ -2089,6 +2094,9 @@ fn state_data_read_failure(err: ImmutableError) -> StateError {
         ImmutableError::Disconnected(traced) => StateError::Disconnected(traced),
         ImmutableError::NotConnected(traced) => StateError::NotConnected(traced),
         ImmutableError::Maintenance(traced) => StateError::Maintenance(traced),
+        err if is_damaged(&err) => {
+            StateError::internal_with_context(Damaged::caused_by(err), "Failed to read state data")
+        }
         err => StateError::internal_with_context(err, "Failed to read state data"),
     }
 }
@@ -2585,15 +2593,15 @@ impl State {
             };
 
             if !data.has_state_magic() {
-                Err(StateError::internal("Corrupt header"))
+                Err(Damaged::internal("Corrupt header"))
             } else if data.format == 0 || data.format > StateFormat::LinkMergeState as u32 {
                 if data.format > StateFormat::LinkMergeState as u32 && data.format < 0xFFF {
-                    Err(StateError::internal(format!(
+                    Err(Damaged::internal(format!(
                         "Upgrade format: {}",
                         data.format
                     )))
                 } else {
-                    Err(StateError::internal(format!(
+                    Err(Damaged::internal(format!(
                         "Invalid format: {}",
                         data.format
                     )))
@@ -3539,6 +3547,14 @@ impl State {
         self.runtime_read().block_count()
     }
 
+    /// The node blocks the State itself keeps in memory: those for reuse, at most
+    /// [`MAX_BLOCK_CACHE`], or those registered for its next save where they are more, as each block
+    /// it loads of a revision whose names it hashes anew is.
+    pub fn kept_block_count(&self) -> usize {
+        let runtime = self.runtime_read();
+        runtime.block_cache.len().max(runtime.block_dirty.len())
+    }
+
     pub async fn block(
         &self,
         repository: Arc<RepositoryContext>,
@@ -3630,7 +3646,7 @@ impl State {
             (tree.block_count as usize, tree.hash_node)
         };
         if block_index >= block_count {
-            return Err(StateError::internal(format!(
+            return Err(Damaged::internal(format!(
                 "Invalid block index: {block_index}"
             )));
         }
@@ -3720,7 +3736,7 @@ impl State {
 
         let block_hash = block_hash_bytes.as_type_slice::<Hash>();
         if block_index >= block_hash.len() {
-            return Err(StateError::internal(format!(
+            return Err(Damaged::internal(format!(
                 "Invalid block index: {block_index}"
             )));
         }
@@ -3831,6 +3847,11 @@ impl State {
         Ok(blocks)
     }
 
+    /// Node block `block_index` with its names, each read from the store where it isn't in memory,
+    /// once for all the tasks that need it meanwhile. A task that keeps this future without polling it,
+    /// as in a buffered stream it has stopped reading, drops it before it asks for the names of a block
+    /// elsewhere: it would wait for the read it holds up itself, as every other task that needs those
+    /// names of the State does meanwhile.
     pub async fn block_with_nametable(
         &self,
         repository: Arc<RepositoryContext>,
@@ -6470,7 +6491,7 @@ impl State {
     /// ([`Self::find_live_subnode`]): one below goes on under the live directory, and a path names
     /// the live node. Where not `LIVE`, the last component stops at the first node of its name, for
     /// a caller that asks only whether the path is held, as that search ends at a deleted node.
-    pub(crate) async fn find_to_link<const LIVE: bool>(
+    pub async fn find_to_link<const LIVE: bool>(
         &self,
         repository: &Arc<RepositoryContext>,
         root: NodeID,
@@ -6595,13 +6616,18 @@ impl State {
     }
 
     /// The path from `ancestor` down to `node`, or `None` where the parent chain leaves the tree
-    /// without reaching `ancestor`. `ancestor` itself is the empty path.
-    async fn path_from_ancestor(
+    /// without reaching `ancestor`. `ancestor` itself is the empty path. A parent chain that loops, as
+    /// a stored tree can hold one, fails as an invalid hierarchy.
+    ///
+    /// Where [`PathOfNames::LIVE`], it answers `None` for a chain that loops too, and where a node on
+    /// it is discarded, as a detached one is, or has a name no read answers, or the path has more than
+    /// [`MAX_LIVE_PATH`] bytes, and it fails as cancelled once its call is.
+    async fn path_from_ancestor<P: PathOfNames>(
         &self,
         repository: Arc<RepositoryContext>,
         mut node: NodeID,
         ancestor: NodeID,
-    ) -> Result<Option<RelativePathBuf>, StateError> {
+    ) -> Result<Option<P>, StateError> {
         let mut nodes = vec![];
         while node != ancestor {
             #[cfg(feature = "state-hooks")]
@@ -6610,24 +6636,55 @@ impl State {
             if !node.is_valid_node_id() {
                 return Ok(None);
             }
+            if P::LIVE {
+                check_cancelled()?;
+                if nodes.len() >= MAX_LIVE_PATH {
+                    return Ok(None);
+                }
+            }
+            if walk_loops(&nodes, node) {
+                return if P::LIVE {
+                    Ok(None)
+                } else {
+                    Err(InvalidNodeHierarchy {
+                        node,
+                        expected_parent: ancestor,
+                        actual_parent: node,
+                    }
+                    .into())
+                };
+            }
             nodes.push(node);
 
             let block = self
                 .block(repository.clone(), NodeBlock::index(node))
                 .await?;
+            if P::LIVE && block.node(Node::index(node)).is_discarded() {
+                return Ok(None);
+            }
             node = block.node_parent(node);
         }
 
-        let mut path = RelativePathBuf::new();
+        let mut path = P::default();
         for node in nodes.iter().rev() {
             #[cfg(feature = "state-hooks")]
             crate::state::node::hooks::reached_reader(crate::state::node::hooks::Point::NodePath)
                 .await;
+            if P::LIVE {
+                check_cancelled()?;
+                let name = self
+                    .node_name_ref_or_skip(repository.clone(), *node)
+                    .await?;
+                if !name.is_some_and(|name| path.push_name(&name)) {
+                    return Ok(None);
+                }
+                continue;
+            }
             let name = self
                 .node_name_ref(repository.clone(), *node)
                 .await
                 .forward::<StateError>("Node name")?;
-            path.push(name);
+            path.push_name(&name);
         }
 
         Ok(Some(path))
@@ -6645,9 +6702,25 @@ impl State {
         node: NodeID,
     ) -> Result<String, StateError> {
         Ok(self
-            .path_from_ancestor(repository, node, ROOT_NODE)
+            .path_from_ancestor::<String>(repository, node, ROOT_NODE)
             .await?
-            .map_or_else(String::new, |path| path.to_string()))
+            .unwrap_or_default())
+    }
+
+    /// [`Self::node_path`] of a node a lookup from the root can reach, and `None` for one it can't,
+    /// which a save may have stored all the same: one detached, below a directory that is, or below
+    /// one that is below itself. `None` too for a node whose path has a name no read answers, or more
+    /// than [`MAX_LIVE_PATH`] bytes, which it finds without reading more names than that. Fails as
+    /// cancelled once its call is.
+    pub async fn live_node_path(
+        &self,
+        repository: Arc<RepositoryContext>,
+        node: NodeID,
+    ) -> Result<Option<String>, StateError> {
+        let path = self
+            .path_from_ancestor::<LivePath>(repository, node, ROOT_NODE)
+            .await?;
+        Ok(path.map(|LivePath(path)| path))
     }
 
     /// The path of `node` below `ancestor`, or `None` where `ancestor` does not hold it.
@@ -6661,7 +6734,7 @@ impl State {
         ancestor: NodeID,
     ) -> Result<Option<RelativePath>, StateError> {
         Ok(self
-            .path_from_ancestor(repository, node, ancestor)
+            .path_from_ancestor::<RelativePathBuf>(repository, node, ancestor)
             .await?
             .map(RelativePathBuf::freeze))
     }
@@ -6903,9 +6976,9 @@ impl State {
                 #[cfg(feature = "state-hooks")]
                 drop(waiting);
                 if tree.magic != TREE_MAGIC {
-                    return Err(StateError::internal("Tree corrupt header"));
+                    return Err(Damaged::internal("Tree corrupt header"));
                 } else if tree.format == 0 || tree.format > TreeFormat::Initial as u32 {
-                    return Err(StateError::internal(format!(
+                    return Err(Damaged::internal(format!(
                         "Tree invalid format: {}",
                         tree.format
                     )));
@@ -8520,7 +8593,8 @@ pub struct AttributedRevision {
 #[derive(Default)]
 pub struct AttributionFailures {
     pub count: u32,
-    pub error: Option<StateError>,
+    /// Boxed, as few walks have one.
+    pub error: Option<Box<StateError>>,
 }
 
 impl AttributionFailures {
@@ -8528,7 +8602,7 @@ impl AttributionFailures {
     pub fn failed(&mut self, err: StateError) {
         self.count = self.count.saturating_add(1);
         if self.error.is_none() {
-            self.error = Some(err);
+            self.error = Some(Box::new(err));
         }
     }
 
@@ -8552,6 +8626,7 @@ pub struct RepositorySpan {
 
 /// The entries of a tree walk, the repositories they are in, and with attribution the revisions
 /// they name and what attribution could not read.
+#[lore_macro::test_pub]
 #[derive(Default)]
 pub struct TreeWalk {
     pub paths: Vec<TreePath>,
@@ -8564,6 +8639,9 @@ pub struct TreeWalk {
     pub attribution_failures: AttributionFailures,
     /// The index of each revision in `revisions`, by repository and revision, while the walk runs.
     indices: HashMap<(RepositoryId, Hash), u32>,
+    /// The revisions whose link registry the walk found damaged, each logged once, though every link
+    /// of a revision reads it.
+    damaged_registries: Vec<(RepositoryId, Hash)>,
 }
 
 impl TreeWalk {
@@ -8804,8 +8882,8 @@ pub async fn gather_tree_paths(
         include_last_revision,
     )
     .await?;
-    // A linked subtree that fails to read is skipped, so the walk checks once more before it
-    // reports a complete tree.
+    // A linked subtree the store holds no usable copy of is skipped, so the walk checks once more
+    // before it reports a complete tree.
     check_cancelled()?;
     walk.indices = HashMap::new();
     Ok(walk)
@@ -8917,9 +8995,12 @@ async fn enumerate_children(
     Box::pin((*attribution).finish(walk)).await
 }
 
-/// Skips the linked subtree at `revision` of `repository` that failed with `err`: logs the failure,
-/// at debug level for what is not found, and counts it in `failures` where given. A read refused
-/// as `SlowDown`, and a cancelled walk, are returned instead, to fail the walk.
+/// Skips the linked subtree at `revision` of `repository` that failed with `err` where the store
+/// holds no usable subtree there: one that doesn't exist ([`is_absent`]), logged at debug level, one
+/// that is damaged ([`is_damaged`]), or a link to a node that isn't a directory, each logged as a
+/// warning. Counts it in `failures` where given. Any other failure, such as a read that failed or
+/// was refused as `SlowDown`, and a cancelled walk, are returned, to fail the walk, with the link in
+/// their trace.
 #[lore_macro::test_pub]
 fn skip_linked_subtree(
     prefix: &str,
@@ -8928,14 +9009,14 @@ fn skip_linked_subtree(
     err: StateError,
     failures: Option<&mut AttributionFailures>,
 ) -> Result<(), StateError> {
-    match err {
-        _ if err.is_slow_down_or_cancelled() => return Err(err),
-        _ if is_absent(&err) => {
-            lore_debug!("{prefix} at {repository} @ {revision}: {err}");
-        }
-        _ => {
-            lore_warn!("{prefix} at {repository} @ {revision}: {err}");
-        }
+    if is_absent(&err) {
+        lore_debug!("{prefix} at {repository} @ {revision}: {err}");
+    } else if is_damaged(&err) || err.is_invalid_path() {
+        lore_warn!("{prefix} at {repository} @ {revision}: {err}");
+    } else {
+        return Err(err).forward_with::<StateError, _>(|| {
+            format!("listing what the link to {repository} @ {revision} holds")
+        });
     }
     if let Some(failures) = failures {
         failures.failed(err);
@@ -8943,16 +9024,29 @@ fn skip_linked_subtree(
     Ok(())
 }
 
-/// Whether `err` says what was read is not there.
-fn is_absent(err: &StateError) -> bool {
-    matches!(
-        err,
-        StateErrors::NotFound(_)
-            | StateErrors::NodeNotFound(_)
-            | StateErrors::LinkNotFound(_)
-            | StateErrors::RevisionNotFound(_)
-            | StateErrors::AddressNotFound(_)
-    )
+/// Whether a link of `revision` in `repository` tracks its parent's branch, from what its lookup in
+/// the link registry `found`. A reference the registry doesn't hold, or a damaged registry, logged
+/// as [`TreeWalk::damaged_registries`] says, reads as pinned; a registry that failed to read fails.
+fn tracks_parent(
+    found: Result<LinkReference, StateError>,
+    repository: RepositoryId,
+    revision: Hash,
+    walk: &mut TreeWalk,
+) -> Result<bool, StateError> {
+    match found {
+        Ok(link) => Ok(link.is_tracking()),
+        Err(err) if is_absent(&err) => Ok(false),
+        Err(err) if is_damaged(&err) => {
+            if !walk.damaged_registries.contains(&(repository, revision)) {
+                walk.damaged_registries.push((repository, revision));
+                lore_warn!(
+                    "Listing the links of {repository} @ {revision} as pinned, as their registry is damaged: {err}"
+                );
+            }
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -9002,17 +9096,11 @@ async fn gather_tree_paths_node(
     } else {
         NodeFlags::NoFlags
     };
-    // An unresolvable link reference falls back to pinned.
     let tracking = if node.is_link() {
-        let link = node.linked_node();
-        match state
-            .link_find(repository.clone(), link.repository, node_id)
-            .await
-        {
-            Ok(link_ref) => link_ref.is_tracking(),
-            Err(err) if err.is_slow_down() => return Err(err),
-            Err(_) => false,
-        }
+        let found = state
+            .link_find(repository.clone(), node.linked_node().repository, node_id)
+            .await;
+        tracks_parent(found, repository.id, state.revision(), walk)?
     } else {
         false
     };
@@ -9592,18 +9680,76 @@ fn ensure_link_readable(
     Err(NodeNotFound.into())
 }
 
+/// The most bytes of a path [`State::live_node_path`] answers, about the longest a file system takes,
+/// as a stored tree can hold one of any length.
+pub const MAX_LIVE_PATH: usize = 32 * 1_024;
+
+/// A path [`State::path_from_ancestor`] builds from names: a [`RelativePathBuf`], which keeps the path
+/// in lower case beside it, or, for a caller that needs the path alone, a `String`, or a [`LivePath`].
+trait PathOfNames: Default {
+    /// Whether the path is only of a node a lookup from the root can reach.
+    const LIVE: bool = false;
+
+    /// Adds `name` below the path, or answers false where a [`LivePath`] would pass
+    /// [`MAX_LIVE_PATH`].
+    fn push_name(&mut self, name: &str) -> bool;
+}
+
+impl PathOfNames for RelativePathBuf {
+    fn push_name(&mut self, name: &str) -> bool {
+        self.push(name);
+        true
+    }
+}
+
+impl PathOfNames for String {
+    /// The first name makes room for a path of common length, which then takes one allocation.
+    fn push_name(&mut self, name: &str) -> bool {
+        if self.is_empty() {
+            self.reserve(128.max(name.len()));
+        } else {
+            self.push('/');
+        }
+        self.push_str(name);
+        true
+    }
+}
+
+/// The path [`State::live_node_path`] answers.
+#[derive(Default)]
+struct LivePath(String);
+
+impl PathOfNames for LivePath {
+    const LIVE: bool = true;
+
+    fn push_name(&mut self, name: &str) -> bool {
+        self.0.len() + 1 + name.len() <= MAX_LIVE_PATH && self.0.push_name(name)
+    }
+}
+
+/// Whether a walk that went through `walked` and comes to `next` goes round in a loop: `next` is the
+/// node the walk came to as its length last reached a power of two. Every loop is found that way
+/// within three times the nodes on it and before it, at one comparison a step. A walk that keeps its
+/// nodes holds nothing more for it across an await, unlike a [`SiblingCycleGuard`].
+fn walk_loops(walked: &[NodeID], next: NodeID) -> bool {
+    walked
+        .len()
+        .checked_ilog2()
+        .is_some_and(|power| walked[(1 << power) - 1] == next)
+}
+
 /// Where a walk of a path stops, as [`State::find_to_link`] answers it: at `node`, which the
 /// leading `length` bytes of the path name.
 #[derive(Clone, Copy)]
-pub(crate) struct PathStop {
-    pub(crate) node: NodeID,
-    pub(crate) length: usize,
-    pub(crate) at: Stop,
+pub struct PathStop {
+    pub node: NodeID,
+    pub length: usize,
+    pub at: Stop,
 }
 
 /// What a walk of a path stops at.
 #[derive(Clone, Copy)]
-pub(crate) enum Stop {
+pub enum Stop {
     /// The end of the path.
     End,
     /// A link, which mounts what it names.
@@ -15366,7 +15512,7 @@ fn describe_collected<'a>(
         };
         let described = match described {
             Ok(described) => Some(described).filter(|d| d.match_made != StoreMatch::MatchNone),
-            Err(err) if err.is_absent() => None,
+            Err(err) if is_absent(&err) => None,
             Err(err) => return Err(err).forward_any("describing a fragment to collect"),
         };
         if let Some(described) = described {

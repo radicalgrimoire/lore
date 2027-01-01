@@ -31,6 +31,7 @@ use crate::grpc::check_request_cancelled;
 use crate::grpc::delete_branch_detached;
 use crate::grpc::forwarded_requests::CallerContext;
 use crate::grpc::forwarded_requests::ForwardedRequests;
+use crate::grpc::found_or_status;
 use crate::grpc::hook_error_to_status;
 use crate::grpc::require_action;
 use crate::hooks::HookContext;
@@ -140,10 +141,10 @@ pub async fn branch_delete_implementation(
     lore_base::task_local::scope(&LORE_CONTEXT, execution, async move {
         // Load before delete so the idempotent already-deleted path
         // can still build the response from the preserved metadata.
-        let pre_metadata = branch::metadata_stacked_in_debug(repository.clone(), branch_id)
-            .await
-            .filter_slow_down()?
-            .map_err(|_err| Status::not_found(format!("Branch {branch_id} not found")))?;
+        let pre_metadata = found_or_status(
+            branch::metadata_stacked_in_debug(repository.clone(), branch_id).await,
+            |_err| Status::not_found(format!("Branch {branch_id} not found")),
+        )?;
 
         let hook_ctx = HookContext::builder()
             .correlation_id(correlation_id)

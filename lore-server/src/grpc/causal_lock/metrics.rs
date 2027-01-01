@@ -13,9 +13,36 @@ use opentelemetry::metrics::Counter;
 use opentelemetry::metrics::Histogram;
 use opentelemetry::metrics::UpDownCounter;
 
-/// The `surface` attribute of every acquisition the causal lock service runs.
-fn surface() -> KeyValue {
-    KeyValue::new("surface", "lore.lock.v1")
+/// The lock service that asked for an acquisition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Surface {
+    /// The causal lock service, through an `Acquire` stream.
+    Causal,
+    /// The original lock service, through a call inside the server.
+    Original,
+}
+
+impl Surface {
+    /// The `surface` attribute of the service's acquisitions.
+    fn attribute(self) -> KeyValue {
+        KeyValue::new(
+            "surface",
+            match self {
+                Self::Causal => "lore.lock.v1",
+                Self::Original => "urc.lock",
+            },
+        )
+    }
+
+    /// The attributes of a sample of an instrument that names the surface only of another service's
+    /// acquisitions than the causal lock service's: `attributes`, whose last is
+    /// [`Self::attribute`], or those before it.
+    fn named(self, attributes: &[KeyValue]) -> &[KeyValue] {
+        match self {
+            Self::Causal => &attributes[..attributes.len() - 1],
+            Self::Original => attributes,
+        }
+    }
 }
 
 /// How an acquisition transaction ended, the `outcome` of its `acquire.transaction` sample.
@@ -23,14 +50,18 @@ fn surface() -> KeyValue {
 pub enum TransactionEnd {
     /// It confirmed.
     Confirmed,
-    /// It ended without confirming: the client closed the stream, or the stream failed.
+    /// It reserved its entries and stopped there, as asked.
+    Reserved,
+    /// It ended without confirming: the client closed the stream, the stream failed, or the call that
+    /// drove it was refused or failed.
     Cancelled,
     /// The server's shutdown ended the stream, recorded as `cancelled`.
     ShutDown,
-    /// Neither side sent a message for the idle timeout, or the transaction couldn't reserve its
-    /// entries within its deadline and the store failed none of its last round's reservations.
+    /// Neither side sent a message for the idle timeout, the transaction couldn't reserve its
+    /// entries within its deadline and the store failed none of its last round's reservations, or a
+    /// call's reservation ran out, was released, or was too close to its end to confirm.
     TimedOut,
-    /// A reserved file changed on the branch before the confirm.
+    /// A file the transaction reserved or moves the lock of changed on the branch before the confirm.
     BranchMoved,
     /// An entry's file id didn't sort above the previous entry's.
     OrderRejected,
@@ -38,28 +69,33 @@ pub enum TransactionEnd {
     EntryCapRefused,
     /// The server ran as many streams as it takes at once when the stream opened.
     StreamCapRefused,
+    /// The server ran as many calls as it takes at once until the call's deadline.
+    NoPlace,
 }
 
 impl TransactionEnd {
     fn name(self) -> &'static str {
         match self {
             Self::Confirmed => "confirmed",
+            Self::Reserved => "reserved",
             Self::Cancelled | Self::ShutDown => "cancelled",
             Self::TimedOut => "timed_out",
             Self::BranchMoved => "branch_moved",
             Self::OrderRejected => "order_rejected",
-            Self::EntryCapRefused | Self::StreamCapRefused => "cap_refused",
+            Self::EntryCapRefused | Self::StreamCapRefused | Self::NoPlace => "cap_refused",
         }
     }
 
     /// The `transaction` sample's attributes: the surface and the outcome, and for a refusal at
     /// a cap, which cap refused it.
-    fn attributes(self) -> Vec<KeyValue> {
-        let mut attributes = vec![surface(), KeyValue::new("outcome", self.name())];
+    fn attributes(self, surface: Surface) -> Vec<KeyValue> {
+        let mut attributes = vec![surface.attribute(), KeyValue::new("outcome", self.name())];
         match self {
             Self::EntryCapRefused => attributes.push(KeyValue::new("cap", "entries")),
             Self::StreamCapRefused => attributes.push(KeyValue::new("cap", "streams")),
+            Self::NoPlace => attributes.push(KeyValue::new("cap", "calls")),
             Self::Confirmed
+            | Self::Reserved
             | Self::Cancelled
             | Self::ShutDown
             | Self::TimedOut
@@ -141,7 +177,9 @@ impl Tally {
     }
 }
 
-/// The instruments of the acquisitions, built once per service.
+/// The instruments of the acquisitions, built once per service. Each sample names the [`Surface`]
+/// that asked for the acquisition: in `acquire.outcome`, `acquire.latency`, `acquire.batch_size` and
+/// `acquire.transaction` always, and in the others where it isn't the causal lock service.
 #[derive(Clone)]
 pub struct AcquireMetrics {
     outcome: Counter<u64>,
@@ -153,13 +191,14 @@ pub struct AcquireMetrics {
     entries_open: UpDownCounter<i64>,
     override_indeterminate: Counter<u64>,
     advisory_allowed: Counter<u64>,
+    moved: Counter<u64>,
 }
 
 impl AcquireMetrics {
     /// The instruments `acquire.outcome`, `acquire.latency`, `acquire.batch_size`,
     /// `acquire.relation`, `acquire.transaction`, `acquire.stream_duration`,
-    /// `acquire.entries_open`, `acquire.override_indeterminate` and `advisory.allowed` in the
-    /// namespace of `provider`.
+    /// `acquire.entries_open`, `acquire.override_indeterminate`, `advisory.allowed` and `lock.moved`
+    /// in the namespace of `provider`.
     pub fn new(provider: &impl InstrumentProvider) -> Self {
         let counts = vec![
             1., 10., 100., 1_000., 5_000., 10_000., 25_000., 50_000., 100_000.,
@@ -178,20 +217,25 @@ impl AcquireMetrics {
                 .build(),
             override_indeterminate: provider.counter("acquire.override_indeterminate"),
             advisory_allowed: provider.counter("advisory.allowed"),
+            moved: provider.counter("lock.moved"),
         }
     }
 
     /// Records one reservation round: `entries` entries reserved and decided in `elapsed`.
-    pub fn batch(&self, entries: usize, elapsed: Duration) {
-        self.batch_size.record(entries as u64, &[surface()]);
+    pub fn batch(&self, surface: Surface, entries: usize, elapsed: Duration) {
+        self.batch_size
+            .record(entries as u64, &[surface.attribute()]);
         self.latency.record(
             elapsed.as_secs_f64() * 1_000.0,
-            &[surface(), KeyValue::new("entries", entries_bucket(entries))],
+            &[
+                surface.attribute(),
+                KeyValue::new("entries", entries_bucket(entries)),
+            ],
         );
     }
 
     /// Records the relation the caught-up check found for one entry, with its hops.
-    pub fn relation(&self, relation: Relation) {
+    pub fn relation(&self, surface: Surface, relation: Relation) {
         let (name, hops) = match relation {
             Relation::CaughtUp => ("caught_up", 0),
             Relation::CarriesDelete => ("carries_delete", 0),
@@ -200,38 +244,75 @@ impl AcquireMetrics {
             Relation::Indeterminate { hops } => ("indeterminate", hops),
             Relation::NotInBranch => ("not_in_branch", 0),
         };
+        let attributes = [KeyValue::new("relation", name), surface.attribute()];
         self.relation
-            .record(u64::from(hops), &[KeyValue::new("relation", name)]);
+            .record(u64::from(hops), surface.named(&attributes));
     }
 
-    /// Adds `change` to the unconfirmed reservations of the live streams.
-    pub fn entries_open(&self, change: i64) {
+    /// Adds `change` to the unconfirmed reservations of the live acquisitions.
+    pub fn entries_open(&self, surface: Surface, change: i64) {
         if change != 0 {
-            self.entries_open.add(change, &[]);
+            self.entries_open
+                .add(change, surface.named(&[surface.attribute()]));
         }
     }
 
-    /// Records a stream refused at `Open` as `end`, a refusal at a cap, for `entries` entries,
-    /// the count `Open` declared.
-    pub fn refused(&self, end: TransactionEnd, entries: usize) {
-        self.transaction.record(entries as u64, &end.attributes());
+    /// Records `locks` locks a confirm moved to another branch, of which `unconcluded` left an edit
+    /// unconcluded on the branch they moved from.
+    pub fn moved(&self, locks: usize, unconcluded: usize) {
+        self.count_moves("moved", locks, unconcluded);
     }
 
-    /// Records the end of one acquisition stream of `entries` entries in `scope`, open for
-    /// `open`, and what it counted in `tally`. Takes `scope` as the value of the scope's
-    /// attribute.
-    pub fn stream(
+    /// Records `locks` locks that didn't move, because the store didn't move them, the confirm of the
+    /// reservations before them failed, or a stream that takes no new lock found the source branch
+    /// not holding them, of which `unconcluded` have an edit left unconcluded there.
+    pub fn not_moved(&self, locks: usize, unconcluded: usize) {
+        self.count_moves("not_moved", locks, unconcluded);
+    }
+
+    /// Records `locks` locks under `outcome`, of which `unconcluded` have an unconcluded edit: one
+    /// count for each value of `source_unconcluded` that has any.
+    fn count_moves(&self, outcome: &'static str, locks: usize, unconcluded: usize) {
+        for (source_unconcluded, count) in [(true, unconcluded), (false, locks - unconcluded)] {
+            if count > 0 {
+                self.moved.add(
+                    count as u64,
+                    &[
+                        KeyValue::new("outcome", outcome),
+                        KeyValue::new("source_unconcluded", source_unconcluded),
+                    ],
+                );
+            }
+        }
+    }
+
+    /// Records an acquisition refused before it began as `end`, a refusal at a cap, for `entries`
+    /// entries: the count a stream's `Open` declared, and none for a call without a place, which has
+    /// resolved none.
+    pub fn refused(&self, surface: Surface, end: TransactionEnd, entries: usize) {
+        self.transaction
+            .record(entries as u64, &end.attributes(surface));
+    }
+
+    /// Records the end of one acquisition of `entries` entries in `scope`, open for `open`, and what
+    /// it counted in `tally`. Takes `scope` as the value of the scope's attribute.
+    pub fn acquisition(
         &self,
+        surface: Surface,
         scope: String,
         end: TransactionEnd,
         entries: usize,
         open: Duration,
         tally: &Tally,
     ) {
-        self.transaction.record(entries as u64, &end.attributes());
+        self.transaction
+            .record(entries as u64, &end.attributes(surface));
         self.stream_duration.record(
             open.as_secs_f64() * 1_000.0,
-            &[KeyValue::new("entries", entries_bucket(entries))],
+            surface.named(&[
+                KeyValue::new("entries", entries_bucket(entries)),
+                surface.attribute(),
+            ]),
         );
         if tally.outcomes.iter().any(|count| *count > 0) {
             let scope = KeyValue::new("scope", scope);
@@ -241,7 +322,7 @@ impl AcquireMetrics {
                         count,
                         &[
                             KeyValue::new("outcome", outcome_name(*outcome)),
-                            surface(),
+                            surface.attribute(),
                             scope.clone(),
                         ],
                     );
@@ -255,17 +336,23 @@ impl AcquireMetrics {
             if count > 0 {
                 self.advisory_allowed.add(
                     count,
-                    &[
+                    surface.named(&[
                         KeyValue::new("axis", "chain"),
                         KeyValue::new("outcome", outcome_name(strict)),
-                    ],
+                        surface.attribute(),
+                    ]),
                 );
             }
         }
         for (named_owner, count) in [false, true].into_iter().zip(tally.overrides) {
             if count > 0 {
-                self.override_indeterminate
-                    .add(count, &[KeyValue::new("named_owner", named_owner)]);
+                self.override_indeterminate.add(
+                    count,
+                    surface.named(&[
+                        KeyValue::new("named_owner", named_owner),
+                        surface.attribute(),
+                    ]),
+                );
             }
         }
     }

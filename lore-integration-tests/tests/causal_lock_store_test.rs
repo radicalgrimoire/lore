@@ -48,6 +48,7 @@ mod causal_lock_store_tests {
     use lore_revision::lock::causal::suite::Harness;
     use lore_revision::lock::causal::suite::SlowSink;
     use lore_revision::lore::RepositoryId;
+    use lore_revision::node::NodeID;
     use lore_revision::repository::RepositoryContext;
     use lore_revision::scope;
     use lore_revision::state::allow_all_repositories;
@@ -56,6 +57,8 @@ mod causal_lock_store_tests {
     use lore_server::grpc::causal_lock::CausalLockServiceParts;
     use lore_server::grpc::causal_lock::DEFAULT_MAX_ACQUIRE_STREAMS;
     use lore_server::grpc::causal_lock::LoreCausalLockService;
+    use lore_server::grpc::causal_lock::acquire::call::BranchFiles;
+    use lore_server::grpc::causal_lock::acquire::call::NotLocked;
     use lore_server::grpc::repository::v1::scope_purge::clear_entries;
     use lore_server::lock::causal::CausalStore;
     use lore_server::plugins::LockStorePluginFactory;
@@ -991,20 +994,19 @@ mod causal_lock_store_tests {
         Ok(())
     }
 
-    /// One acquisition through the causal lock service's `Acquire` stream, over a store on its
-    /// own table: every entry is granted, and the confirm leaves each file locked, confirmed, by
-    /// the branch under the stream's transaction.
+    /// Three acquisitions through the causal lock service's `Acquire` stream, over a store on its own
+    /// table: the first locks every file for its branch, the second moves each lock to another
+    /// branch, and the third, which takes no new lock, moves them back once one of them ended. In each
+    /// every entry is granted, and the confirm leaves each file locked, confirmed, by the stream's
+    /// branch under the stream's transaction, but the one whose lock ended, which it names not moved.
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_acquisition_through_the_service_confirms_its_locks_on_the_table()
+    async fn acquisitions_through_the_service_confirm_and_move_locks_on_the_table()
     -> Result<(), Box<dyn Error>> {
         use futures::StreamExt;
         use lore_proto::lore::lock::v1 as lock_v1;
         use lore_proto::lore::lock::v1::acquire_request::Msg;
         use lore_proto::lore::lock::v1::acquire_response::Msg as Answer;
         use lore_revision::branch;
-        use lore_revision::node::ROOT_NODE;
-        use lore_revision::state::State;
-        use lore_revision::test_util::in_memory;
         use lore_server::grpc::causal_lock::AcquireLimits;
         use lore_server::grpc::causal_lock::CausalLockServiceParts;
         use lore_server::grpc::causal_lock::LoreCausalLockService;
@@ -1046,31 +1048,32 @@ mod causal_lock_store_tests {
                 let metadata = metadata.serialize(context.clone()).await?;
                 lore_revision::repository::metadata_store_hash(context.clone(), metadata).await?;
                 let holder = Context::from(uuid::Uuid::now_v7());
-                branch::create(
+                let mover = Context::from(uuid::Uuid::now_v7());
+                for (branch, name) in [(holder, "main"), (mover, "feature")] {
+                    branch::create(
+                        context.clone(),
+                        &lore_server::grpc::get_write_token(),
+                        branch,
+                        name,
+                        branch::default_category(),
+                        "creator",
+                        1,
+                        vec![],
+                        false,
+                        false,
+                    )
+                    .await?;
+                }
+                let (nodes, revision) = commit_files(&context, holder, 3).await;
+                branch::store_latest(
                     context.clone(),
-                    &lore_server::grpc::get_write_token(),
-                    holder,
-                    "main",
-                    branch::default_category(),
-                    "creator",
-                    1,
-                    vec![],
-                    false,
-                    false,
+                    mover,
+                    Hash::default(),
+                    revision,
+                    branch::BranchLatestStatus::Convergent,
                 )
                 .await?;
-                let writer = in_memory::repository_in(immutable.clone(), mutable.clone(), repository);
-                let state = State::new();
-                let mut nodes = Vec::new();
-                for index in 0..3 {
-                    let name = format!("f{index}.bin");
-                    let file = in_memory::file(&name);
-                    let node = in_memory::add(&state, writer.clone(), ROOT_NODE, file, &name).await;
-                    nodes.push((file.address.context, node));
-                }
-                let revision = in_memory::commit(&writer, &state, Hash::default(), holder).await;
                 let scope = scope::default_scope_id(repository);
-                nodes.sort_by_key(|(file, _)| *file);
 
                 let service = LoreCausalLockService::new(
                     CausalLockServiceParts {
@@ -1081,6 +1084,7 @@ mod causal_lock_store_tests {
                         notification: Arc::new(
                             lore_server::notification::local::NotificationSender::default(),
                         ),
+                        hook_dispatcher: Default::default(),
                         authorizer: Arc::new(
                             lore_server::authnz::repository_authorizer::AllowAllRepositoryAuthorizer,
                         ),
@@ -1089,55 +1093,75 @@ mod causal_lock_store_tests {
                     std::num::NonZeroUsize::new(4).expect("nonzero"),
                     AcquireLimits::default(),
                 );
-                let send = |msg| Ok(lock_v1::AcquireRequest { msg: Some(msg) });
-                let mut requests = vec![send(Msg::Open(lock_v1::Open {
-                    branch: bytes::Bytes::copy_from_slice(holder.data()),
-                    revision: bytes::Bytes::copy_from_slice(revision.data()),
-                    ..Default::default()
-                }))];
-                requests.extend(nodes.iter().map(|(file, node)| {
-                    send(Msg::Entry(lock_v1::Entry {
-                        file_id: bytes::Bytes::copy_from_slice(file.data()),
-                        node_id: *node,
-                    }))
-                }));
-                requests.push(send(Msg::Confirm(lock_v1::Confirm {})));
-                let mut request = tonic::Request::new(futures::stream::iter(requests));
-                request.metadata_mut().insert_bin(
-                    lore_transport::grpc::REPOSITORY_ID_KEY,
-                    tonic::metadata::BinaryMetadataValue::from_bytes(repository.data()),
-                );
-                let mut responses = service.acquire_from(request).await?.into_inner();
-                let mut transaction = Vec::new();
-                let mut granted = 0;
-                let mut not_taken = Vec::new();
-                let confirmed = loop {
-                    match responses.next().await.expect("the stream answers")?.msg {
-                        Some(Answer::Opened(opened)) => transaction = opened.transaction_id.to_vec(),
-                        Some(Answer::Result(result)) => {
-                            assert!(not_taken.is_empty(), "no result follows a NotTaken batch");
-                            assert_eq!(result.outcome(), lock_v1::Outcome::Granted);
-                            granted += 1;
+                for (branch, from, ended) in [
+                    (holder, None, 0),
+                    (mover, Some(holder), 0),
+                    (holder, Some(mover), 1),
+                ] {
+                    let file_key = |file| FileKey {
+                        key: entry_key(repository, scope, file),
+                        file,
+                    };
+                    let ending: Vec<_> = from
+                        .iter()
+                        .flat_map(|from| nodes[..ended].iter().map(|(file, _)| (*from, file_key(*file))))
+                        .collect();
+                    store.release(None, &ending, &mut Released::default()).await?;
+                    let send = |msg| Ok(lock_v1::AcquireRequest { msg: Some(msg) });
+                    let mut requests = vec![send(Msg::Open(lock_v1::Open {
+                        branch: bytes::Bytes::copy_from_slice(branch.data()),
+                        branch_from: from.map_or_default(bytes::Bytes::from),
+                        moves_only: ended > 0,
+                        revision: bytes::Bytes::copy_from_slice(revision.data()),
+                        ..Default::default()
+                    }))];
+                    requests.extend(nodes.iter().map(|(file, node)| {
+                        send(Msg::Entry(lock_v1::Entry {
+                            file_id: bytes::Bytes::copy_from_slice(file.data()),
+                            node_id: *node,
+                        }))
+                    }));
+                    requests.push(send(Msg::Confirm(lock_v1::Confirm {})));
+                    let mut request = tonic::Request::new(futures::stream::iter(requests));
+                    request.metadata_mut().insert_bin(
+                        lore_transport::grpc::REPOSITORY_ID_KEY,
+                        tonic::metadata::BinaryMetadataValue::from_bytes(repository.data()),
+                    );
+                    let mut responses = service.acquire_from(request).await?.into_inner();
+                    let mut transaction = Vec::new();
+                    let mut granted = 0;
+                    let mut not_taken = Vec::new();
+                    let confirmed = loop {
+                        match responses.next().await.expect("the stream answers")?.msg {
+                            Some(Answer::Opened(opened)) => transaction = opened.transaction_id.to_vec(),
+                            Some(Answer::Result(result)) => {
+                                assert!(not_taken.is_empty(), "no result follows a NotTaken batch");
+                                assert_eq!(result.outcome(), lock_v1::Outcome::Granted);
+                                assert_eq!(result.moved, from.is_some());
+                                granted += 1;
+                            }
+                            Some(Answer::NotTaken(batch)) => not_taken.push(batch),
+                            Some(Answer::Confirmed(confirmed)) => break confirmed,
+                            None => panic!("an answer names a message"),
                         }
-                        Some(Answer::NotTaken(batch)) => not_taken.push(batch),
-                        Some(Answer::Confirmed(confirmed)) => break confirmed,
-                        None => panic!("an answer names a message"),
+                    };
+                    assert_eq!(granted, 3);
+                    assert_eq!(confirmed.granted as usize, nodes.len() - ended);
+                    assert_eq!(confirmed.not_confirmed_count, 0);
+                    assert_eq!(confirmed.not_moved_count as usize, ended);
+                    assert_eq!(not_taken.len(), ended, "no empty batch is sent");
+                    let keys: Vec<Hash> = nodes
+                        .iter()
+                        .map(|(file, _)| entry_key(repository, scope, *file))
+                        .collect();
+                    let locks = store.holders(&keys).await?;
+                    assert_eq!(locks[..ended], vec![None; ended], "no new lock is taken");
+                    for lock in locks.into_iter().skip(ended) {
+                        let lock = lock.expect("each file is locked");
+                        assert!(lock.confirmed);
+                        assert_eq!(lock.branch, branch);
+                        assert_eq!(lock.transaction.as_bytes()[..], transaction[..]);
                     }
-                };
-                assert_eq!(granted, 3);
-                assert_eq!(confirmed.granted, 3);
-                assert_eq!(confirmed.not_confirmed_count, 0);
-                assert_eq!(confirmed.not_moved_count, 0);
-                assert!(not_taken.is_empty(), "no empty batch is sent");
-                let keys: Vec<Hash> = nodes
-                    .iter()
-                    .map(|(file, _)| entry_key(repository, scope, *file))
-                    .collect();
-                for lock in store.holders(&keys).await? {
-                    let lock = lock.expect("each file is locked");
-                    assert!(lock.confirmed);
-                    assert_eq!(lock.branch, holder);
-                    assert_eq!(lock.transaction.as_bytes()[..], transaction[..]);
                 }
                 Ok(())
             })
@@ -1242,12 +1266,148 @@ mod causal_lock_store_tests {
                 notification: Arc::new(
                     lore_server::notification::local::NotificationSender::default(),
                 ),
+                hook_dispatcher: Default::default(),
                 authorizer,
                 shutdown: Default::default(),
             },
             DEFAULT_MAX_ACQUIRE_STREAMS,
             AcquireLimits::default(),
         )
+    }
+
+    /// A call inside the server that stops at its reservations reads them back from `DynamoDB`, and
+    /// takes again, under another transaction, what was released or ran out: until it cancels them,
+    /// each file is reserved for it. A call that confirms then takes their locks, and one for another
+    /// user is refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_inside_the_server_takes_again_the_reservations_it_lost()
+    -> Result<(), Box<dyn Error>> {
+        let execution =
+            lore_server::util::setup_execution("test", String::default(), String::default());
+        LORE_CONTEXT
+            .scope(execution, async move {
+                let clock = Clock::manual(1_700_000_000_000);
+                let store = Arc::new(DynamoDbCausalLockStore::new(
+                    client().await?,
+                    fresh_table("causal-call").await?.as_str(),
+                    LEASE,
+                    clock.clone(),
+                    CausalLockMetrics::new(&CausalLockInstrumentProvider),
+                ));
+                let service = service_over(&store, Arc::new(AllowAllRepositoryAuthorizer)).await;
+                let named = files_on_a_branch(3).await;
+                let keys = named.files.iter();
+                let keys: Vec<FileKey> = keys
+                    .map(|&(file, _)| FileKey {
+                        key: entry_key(named.repository.id, named.scope, file),
+                        file,
+                    })
+                    .collect();
+                let holders = async || {
+                    let keys: Vec<Hash> = keys.iter().map(|file| file.key).collect();
+                    let holders = store.holders(&keys).await.expect("the holders read");
+                    let holders = holders.into_iter().flatten();
+                    holders.map(|lock| lock.transaction).collect::<Vec<_>>()
+                };
+
+                let place = service.lock_place(1).await?;
+                let reserved = service.reserve_files(place, "alice", vec![named.clone()]);
+                let mut reserved = reserved.await.expect("the call reserves");
+                let first = holders().await;
+                let mut released = Vec::new();
+                store
+                    .force_release(&keys[1..2], None, &mut released)
+                    .await?;
+                assert_eq!(holders().await.len(), 2);
+                reserved.keep().await.expect("the file is reserved again");
+                let second = holders().await;
+                assert_eq!((second[0], second[2]), (first[0], first[2]));
+                assert_ne!(second[1], first[1]);
+
+                clock.advance(LEASE.reservation_ms + 1);
+                assert_eq!(holders().await, []);
+                reserved.keep().await.expect("the files are reserved again");
+                let third = holders().await;
+                assert_eq!(third.len(), 3);
+                assert!(third.iter().all(|taken| *taken > second[1]));
+                reserved.cancel().await;
+                assert_eq!(holders().await, []);
+
+                let place = service.lock_place(1).await?;
+                let locked = service.lock_files(&place, "alice", vec![named.clone()], None);
+                let taken = locked.await.expect("the call locks")[0].transaction;
+                assert_eq!(holders().await, [taken; 3]);
+                let refused = service.lock_files(&place, "bob", vec![named], None).await;
+                assert!(
+                    matches!(refused, Err(NotLocked::Refused { files, .. }) if files.len() == 3)
+                );
+                assert_eq!(holders().await, [taken; 3]);
+                Ok(())
+            })
+            .await
+    }
+
+    /// A branch of a new repository in memory whose latest revision holds `count` files, named as a
+    /// call that locks them all names it.
+    async fn files_on_a_branch(count: usize) -> BranchFiles {
+        use lore_revision::branch;
+        use lore_revision::test_util::in_memory;
+
+        let context = server_repository().await;
+        let branch = in_memory::branch_id();
+        branch::create_record(
+            context.clone(),
+            branch,
+            "main",
+            branch::default_category(),
+            "creator",
+            1,
+            vec![],
+            None,
+            Hash::default(),
+            branch::BranchLatestStatus::Convergent,
+            Context::default(),
+        )
+        .await
+        .expect("the branch is created");
+        let (files, revision) = commit_files(&context, branch, count).await;
+        BranchFiles {
+            scope: scope::default_scope_id(context.id),
+            named: (context.id, branch),
+            latest: in_memory::revision_state(&context, revision).await,
+            repository: context,
+            branch,
+            files,
+        }
+    }
+
+    /// Commits `count` files with the extension `bin` as the first revision of `branch` of
+    /// `repository`: each file's id and node, in ascending order of id, and the revision.
+    async fn commit_files(
+        repository: &RepositoryContext,
+        branch: Context,
+        count: usize,
+    ) -> (Vec<(Context, NodeID)>, Hash) {
+        use lore_revision::node::ROOT_NODE;
+        use lore_revision::state::State;
+        use lore_revision::test_util::in_memory;
+
+        let (immutable, mutable) = (
+            repository.immutable_store(),
+            repository.mutable_store.clone(),
+        );
+        let writer = in_memory::repository_in(immutable, mutable, repository.id);
+        let state = State::new();
+        let mut files = Vec::with_capacity(count);
+        for index in 0..count {
+            let name = format!("f{index}.bin");
+            let file = in_memory::file(&name);
+            let node = in_memory::add(&state, writer.clone(), ROOT_NODE, file, &name).await;
+            files.push((file.address.context, node));
+        }
+        files.sort_unstable();
+        let revision = in_memory::commit(&writer, &state, Hash::default(), branch).await;
+        (files, revision)
     }
 
     /// A `Query` naming a scope lists, through the `held` index on `DynamoDB`, the held locks of
@@ -1291,6 +1451,55 @@ mod causal_lock_store_tests {
         assert_eq!(
             query_files(&service, repository, QueryRequest::default()).await?,
             everything
+        );
+        Ok(())
+    }
+
+    /// A `Status` over `DynamoDB` answers when a held lock expires and when a reservation lapses,
+    /// each as the store records it, and no expiry for a file without a lock.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_status_answers_when_a_held_lock_and_a_reservation_expire()
+    -> Result<(), Box<dyn Error>> {
+        use futures::TryStreamExt;
+        use lore_proto::lore::lock::v1::StatusRequest;
+
+        let store = fresh_store("causal-status").await?;
+        let repository = RepositoryId::from(uuid::Uuid::new_v4());
+        let [scope, branch, held, reserved, free] = std::array::from_fn(|_| random_context());
+        let (transaction, held_key) =
+            reserve_file(&store, repository, scope, branch, "alice", held).await;
+        confirm_file(&store, transaction, held_key).await;
+        let (_, reserved_key) =
+            reserve_file(&store, repository, scope, branch, "alice", reserved).await;
+        let recorded: Vec<u64> = store
+            .holders(&[held_key, reserved_key])
+            .await?
+            .into_iter()
+            .map(|holder| holder.expect("each file is locked").expires_at)
+            .collect();
+        assert!(recorded[1] < recorded[0]);
+
+        let service = service_over(&store, Arc::new(AllowAllRepositoryAuthorizer)).await;
+        let mut request = tonic::Request::new(futures::stream::iter([Ok(StatusRequest {
+            scope_id: scope.data().to_vec().into(),
+            file_ids: [held, reserved, free]
+                .map(|file| file.data().to_vec().into())
+                .into(),
+        })]));
+        request.metadata_mut().insert_bin(
+            lore_transport::grpc::REPOSITORY_ID_KEY,
+            tonic::metadata::BinaryMetadataValue::from_bytes(repository.data()),
+        );
+        let answered: Vec<(bool, u64)> = service
+            .status_from(request)
+            .await?
+            .into_inner()
+            .map_ok(|answer| (answer.confirmed, answer.expires_at))
+            .try_collect()
+            .await?;
+        assert_eq!(
+            answered,
+            [(true, recorded[0]), (false, recorded[1]), (false, 0)]
         );
         Ok(())
     }

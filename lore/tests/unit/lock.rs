@@ -14,19 +14,31 @@ use lore_revision::event::LoreEvent;
 use lore_revision::interface::LoreArray;
 use lore_revision::interface::LoreGlobalArgs;
 use lore_revision::interface::LoreString;
+use lore_revision::lock::UNAUTHENTICATED_USER;
 use lore_revision::lock::causal_client::ORIGINAL_LOCK_SERVICE_WARNING;
 use lore_revision::lock::file::acquire::LoreLockFileNotAcquiredReason;
 use lore_revision::lore::RepositoryId;
 use lore_transport::EnvironmentConfig;
 use lore_transport::test_util::held_protocol::HeldProtocol;
+use lore_transport::test_util::lock_server::HELD_UNTIL;
 use lore_transport::test_util::lock_server::ScriptedLockServer;
+use lore_transport::test_util::lock_server::lock_store_unavailable;
+use lore_transport::test_util::revision_server::ScriptedRevisionServer;
 use lore_transport::types::EnvironmentServerConfig;
 use tonic::Status;
 
 use crate::call::test_support::recording_callback;
 
+mod moves;
+mod release_owner;
+mod release_view;
+mod renew;
+
 /// The authentication address of the remote of a test that runs against an authenticating server.
 const AUTH_URL: &str = "ucs-auth://auth.invalid";
+
+/// The address the remote of a test serves its locks at, which isn't the remote's own.
+const LOCK_URL: &str = "test-locks://locks.invalid";
 
 /// The access token of the user whose ID is `alice` and whose display name is `Alice`:
 /// `{"iss":"lore","sub":"alice","name":"Alice","exp":2000000000,"aud":["example.com"]}`. A remote
@@ -46,8 +58,9 @@ fn online(root: &std::path::Path) -> LoreGlobalArgs {
 const PATHS: [&str; 2] = ["dir0/file0.txt", "dir1/file1.txt"];
 
 /// An instance at `root` of a repository of its own holding a committed file at each of
-/// [`PATHS`], whose remote advertises `config`, and [`AUTH_URL`] where `authenticated`, and serves
-/// the lock services of `server` for the repository.
+/// [`PATHS`], whose remote advertises `config`, and [`AUTH_URL`] where `authenticated`, serves the
+/// lock services of `server` for the repository at [`LOCK_URL`] alone, and holds no metadata of a
+/// branch.
 async fn instance_locking(
     root: &std::path::Path,
     config: EnvironmentServerConfig,
@@ -75,17 +88,27 @@ async fn instance_holding_its_remote(
         std::fs::write(path, "content").expect("write a file");
     }
     crate::check_sweep::stage_and_commit(root, "files").await;
-    let protocol = HeldProtocol::holding_environment().serving_locks(
-        EnvironmentConfig {
-            endpoint: authenticated.then(|| lore_transport::types::Endpoint {
-                auth_url: Some(AUTH_URL.to_string()),
-                ..Default::default()
-            }),
-            config: Some(config),
-            ..EnvironmentConfig::default()
-        },
-        vec![(repository, server.lock(repository).await)],
-    );
+    let revision = ScriptedRevisionServer::new(Default::default())
+        .revision()
+        .await;
+    let protocol = HeldProtocol::holding_environment()
+        .serving_revision(move || revision.clone())
+        .serving_locks(
+            EnvironmentConfig {
+                endpoint: Some(lore_transport::types::Endpoint {
+                    auth_url: authenticated.then(|| AUTH_URL.to_string()),
+                    lock_url: Some(LOCK_URL.to_string()),
+                    ..Default::default()
+                }),
+                config: Some(config),
+                ..EnvironmentConfig::default()
+            },
+            vec![(repository, server.lock(repository).await)],
+        )
+        .serving_unnamed_locks(vec![(
+            repository,
+            server.lock_as(repository, UNAUTHENTICATED_USER).await,
+        )]);
     let protocol = Arc::new(protocol);
     crate::check_sweep::name_the_remote(root, protocol.clone());
     protocol
@@ -112,6 +135,7 @@ async fn acquire_paths(
             partial: 0,
             override_indeterminate: 0,
             owner: LoreString::default(),
+            branch_from: LoreString::default(),
         },
         callback,
     )
@@ -202,6 +226,7 @@ async fn an_original_acquisition_for_a_named_user_asks_under_the_users_id() {
             partial: 0,
             override_indeterminate: 0,
             owner: LoreString::from("Alice"),
+            branch_from: LoreString::default(),
         },
         callback,
     )
@@ -373,6 +398,7 @@ async fn acquire_cancelled_reporting(
             partial: 0,
             override_indeterminate: 0,
             owner: LoreString::default(),
+            branch_from: LoreString::default(),
         },
         callback,
     );
@@ -439,7 +465,7 @@ async fn an_original_acquisition_cancelled_while_it_retries_releases_what_it_too
         PATHS[1],
         Status::resource_exhausted("the test throttles this lock"),
     );
-    server.throttle_legacy_unlocks(1);
+    server.fail_next_legacy_unlock(Status::resource_exhausted("the test throttles this unlock"));
     instance_locking(
         root.path(),
         EnvironmentServerConfig {
@@ -586,13 +612,104 @@ async fn a_denied_file_is_reported_not_acquired_with_its_reason() {
 
 /// The paths of [`PATHS`] in the instance at `root`, as a call names them.
 fn named_paths(root: &std::path::Path) -> LoreArray<LoreString> {
+    paths_in(root, &PATHS)
+}
+
+/// `paths` in the instance at `root`, as a call names them.
+fn paths_in(root: &std::path::Path, paths: &[&str]) -> LoreArray<LoreString> {
     LoreArray::from(
-        PATHS
+        paths
             .iter()
             .map(|path| LoreString::from(root.join(path).to_string_lossy().as_ref()))
             .collect::<Vec<_>>()
             .into_boxed_slice(),
     )
+}
+
+/// A lock server that records every caller as the one user a server without authentication does.
+fn unauthenticating_server() -> Arc<ScriptedLockServer> {
+    let server = ScriptedLockServer::new();
+    server.serve_as(UNAUTHENTICATED_USER);
+    server
+}
+
+/// Creates the branch `name` in the instance `globals` name, and answers the events the create
+/// delivered.
+async fn create(globals: LoreGlobalArgs, name: &str) -> Vec<LoreEvent> {
+    let (events, callback) = recording_callback();
+    let status = lore::branch::create(
+        globals,
+        lore::branch::LoreBranchCreateArgs {
+            branch: LoreString::from(name),
+            category: LoreString::default(),
+            id: LoreString::default(),
+            scope: LoreString::default(),
+        },
+        callback,
+    )
+    .await;
+    assert_eq!(status, 0, "create {name}");
+    events.lock().expect("the events").clone()
+}
+
+/// The file of [`PATHS`] the view of an instance of [`instance_with_a_view`] keeps.
+const INSIDE: &str = PATHS[0];
+
+/// The file of [`PATHS`] that view leaves out, with the directory that holds it.
+const OUTSIDE: &str = PATHS[1];
+
+/// An instance at `root` that holds the lock of each of [`PATHS`], and whose view then leaves out
+/// the directory of [`OUTSIDE`]. Its remote serves the causal lock service where `causal`, and the
+/// original one alone otherwise, from `server`.
+async fn instance_with_a_view(
+    root: &std::path::Path,
+    server: &Arc<ScriptedLockServer>,
+    causal: bool,
+) {
+    let config = EnvironmentServerConfig {
+        causal_locks: causal,
+        ..EnvironmentServerConfig::default()
+    };
+    instance_locking(root, config, server, false).await;
+    assert_eq!(acquire(root).await.0, 0);
+    assert_eq!(held(server), PATHS.len());
+    std::fs::write(root.join(".lore").join("view"), "/dir1/\n").expect("write the view");
+}
+
+/// Ignore rules that name every `.log` file, none of which the revision holds, and [`INSIDE`], which
+/// it does.
+const RULES: &str = "*.log\n/dir0/file0.txt\n";
+
+/// A rule that names a directory alone.
+const RULES_NAMING_A_DIRECTORY: &str = "build/\n";
+
+/// Rules that ignore every file but the `.txt` files, by including each directory again.
+const RULES_LISTING_WHAT_TO_KEEP: &str = "*\n!*/\n!*.txt\n";
+
+/// [`instance_with_a_view`], whose ignore file holds `rules`.
+async fn instance_ignoring(
+    root: &std::path::Path,
+    server: &Arc<ScriptedLockServer>,
+    causal: bool,
+    rules: &str,
+) {
+    instance_with_a_view(root, server, causal).await;
+    std::fs::write(root.join(".loreignore"), rules).expect("write the ignore file");
+}
+
+/// How many of the locks `server` granted, through either service, it holds.
+fn held(server: &ScriptedLockServer) -> usize {
+    let causal = server
+        .acquisitions()
+        .iter()
+        .flat_map(|acquired| {
+            acquired
+                .entries
+                .iter()
+                .filter(|entry| server.holder(acquired.repository, &entry.file_id).is_some())
+        })
+        .count();
+    causal + server.legacy_held().len()
 }
 
 /// An instance at `root` whose remote serves causal locks from `server`, and advertises
@@ -644,34 +761,262 @@ async fn force_release_with(
     args: lore::lock::LoreLockFileReleaseArgs,
     dry_run: bool,
 ) -> (i32, Vec<u64>, Vec<String>) {
+    let globals = LoreGlobalArgs {
+        force: 1,
+        dry_run: u8::from(dry_run),
+        ..online(root)
+    };
+    let mut release = file_release(globals, args).await;
+    release.released.sort();
+    let totals = release.reports.iter().map(|(count, _)| *count).collect();
+    (release.status, totals, release.released)
+}
+
+/// What a release delivered: its status, its reports, and the paths it reports, in order.
+#[derive(Debug, PartialEq)]
+struct Release {
+    status: i32,
+    /// The count of each release report, and whether it says that no lock was found.
+    reports: Vec<(u64, u8)>,
+    released: Vec<String>,
+    /// The paths a filter left out, each with the filter's reason.
+    left_out: Vec<(String, u8)>,
+}
+
+/// Releases locks as `globals` and `args` say.
+async fn file_release(
+    globals: LoreGlobalArgs,
+    args: lore::lock::LoreLockFileReleaseArgs,
+) -> Release {
     let (events, callback) = recording_callback();
-    let status = lore::lock::file_release(
+    let mut release = Release {
+        status: lore::lock::file_release(globals, args, callback).await,
+        reports: Vec::new(),
+        released: Vec::new(),
+        left_out: Vec::new(),
+    };
+    for event in events.lock().expect("the events").iter() {
+        match event {
+            LoreEvent::LockFileReleaseBegin(data) => {
+                release.reports.push((data.count, data.not_found));
+            }
+            LoreEvent::LockFileRelease(data) => release.released.push(data.path.to_string()),
+            LoreEvent::FilterExclude(data) => {
+                release.left_out.push((data.path.to_string(), data.reason));
+            }
+            _ => {}
+        }
+    }
+    release
+}
+
+/// Releases the locks on `paths` in the instance at `root`, forced as `force` says.
+async fn release(root: &std::path::Path, force: bool, paths: &[&str]) -> Release {
+    release_with(online(root), root, force, paths).await
+}
+
+/// [`release`] with the global arguments `globals`.
+async fn release_with(
+    globals: LoreGlobalArgs,
+    root: &std::path::Path,
+    force: bool,
+    paths: &[&str],
+) -> Release {
+    file_release(
         LoreGlobalArgs {
-            force: 1,
-            dry_run: u8::from(dry_run),
-            ..online(root)
+            force: u8::from(force),
+            ..globals
         },
-        args,
-        callback,
+        lore::lock::LoreLockFileReleaseArgs {
+            paths: paths_in(root, paths),
+            branch: LoreString::default(),
+            owner: LoreString::default(),
+            owner_id: LoreString::default(),
+            holder: LoreString::default(),
+        },
     )
-    .await;
-    let events = events.lock().expect("the events").clone();
-    let totals = events
-        .iter()
-        .filter_map(|event| match event {
-            LoreEvent::LockFileReleaseBegin(data) => Some(data.count),
-            _ => None,
-        })
-        .collect();
-    let mut released: Vec<String> = events
-        .iter()
-        .filter_map(|event| match event {
-            LoreEvent::LockFileRelease(data) => Some(data.path.to_string()),
-            _ => None,
-        })
-        .collect();
-    released.sort();
-    (status, totals, released)
+    .await
+}
+
+/// The original lock service of `server`, which takes `batch` resources in a request, in the
+/// instance at `root` it is made for, and holds the locks on `held` alone.
+async fn instance_with_original_locks(
+    root: &std::path::Path,
+    server: &Arc<ScriptedLockServer>,
+    batch: usize,
+    held: &[&str],
+) {
+    for path in held {
+        server.hold_legacy(path);
+    }
+    let config = EnvironmentServerConfig {
+        max_lock_batch: Some(batch),
+        ..EnvironmentServerConfig::default()
+    };
+    instance_locking(root, config, server, false).await;
+}
+
+/// Through the original lock service, a release that names a file whose lock isn't held releases
+/// the lock on the other and reports that one alone, whichever is named first, forced or not, with
+/// both files in one request or each in its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_original_release_reports_the_lock_released_beside_a_file_without_one() {
+    for batch in [PATHS.len(), 1] {
+        for force in [false, true] {
+            for (held, named) in [
+                (PATHS[0], PATHS),
+                (PATHS[1], PATHS),
+                (PATHS[0], [PATHS[1], PATHS[0]]),
+            ] {
+                let root = TempDir::new("lore-lock-original-release-missing-");
+                let server = ScriptedLockServer::new();
+                instance_with_original_locks(root.path(), &server, batch, &[held]).await;
+
+                let released = release(root.path(), force, &named).await;
+
+                let case = format!("batch {batch}, force {force}, held {held}, named {named:?}");
+                let expected = Release {
+                    status: 0,
+                    reports: vec![(1, 0)],
+                    released: vec![held.to_string()],
+                    left_out: Vec::new(),
+                };
+                assert_eq!(released, expected, "{case}");
+                assert!(server.legacy_held().is_empty(), "{case}");
+                assert_eq!(
+                    server.legacy_requests().1,
+                    PATHS.len().div_ceil(batch),
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+/// Through the original lock service, a release of files none of which has a lock succeeds and
+/// reports that it found none, with the files in one request or each in its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_original_release_of_files_without_a_lock_reports_none_found() {
+    for batch in [PATHS.len(), 1] {
+        let root = TempDir::new("lore-lock-original-release-none-");
+        let server = ScriptedLockServer::new();
+        instance_with_original_locks(root.path(), &server, batch, &[]).await;
+
+        let released = release(root.path(), false, &PATHS).await;
+
+        let expected = Release {
+            status: 0,
+            reports: vec![(0, 1)],
+            released: Vec::new(),
+            left_out: Vec::new(),
+        };
+        assert_eq!(released, expected, "batch {batch}");
+    }
+}
+
+/// Through the original lock service, a release whose request for one file is refused, as another
+/// user holds its lock, and whose request for the other finds no lock, fails with the refusal and
+/// doesn't report that no lock was found, since one was kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_original_release_that_keeps_a_lock_does_not_report_none_found() {
+    let root = TempDir::new("lore-lock-original-release-kept-");
+    let server = ScriptedLockServer::new();
+    server.fail_legacy_unlocks_of(
+        PATHS[0],
+        Status::failed_precondition("another user holds the lock"),
+    );
+    instance_with_original_locks(root.path(), &server, 1, &[PATHS[0]]).await;
+
+    let released = release(root.path(), false, &PATHS).await;
+
+    let expected = Release {
+        status: LoreErrorCode::Internal as i32,
+        reports: Vec::new(),
+        released: Vec::new(),
+        left_out: Vec::new(),
+    };
+    assert_eq!(released, expected);
+    assert_eq!(server.legacy_held(), [PATHS[0]]);
+}
+
+/// Through the original lock service, a release that released the locks but whose answer was lost,
+/// as its connection dropped or the server's lock store became unavailable, fails with that failure
+/// and doesn't report that no lock was found, though the request sent again finds none.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_original_release_whose_answer_is_lost_does_not_report_none_found() {
+    for (status, code) in [
+        (lock_store_unavailable(), LoreErrorCode::Unavailable),
+        (
+            Status::unavailable("going away"),
+            LoreErrorCode::Disconnected,
+        ),
+    ] {
+        let root = TempDir::new("lore-lock-original-release-lost-");
+        let server = ScriptedLockServer::new();
+        server.lose_next_legacy_unlock_answer(status);
+        instance_with_original_locks(root.path(), &server, PATHS.len(), &PATHS).await;
+
+        let released = release(root.path(), false, &PATHS).await;
+
+        let expected = Release {
+            status: code as i32,
+            reports: Vec::new(),
+            released: Vec::new(),
+            left_out: Vec::new(),
+        };
+        assert_eq!(released, expected);
+        assert!(server.legacy_held().is_empty());
+        assert_eq!(server.legacy_requests().1, 2, "the request is sent again");
+    }
+}
+
+/// Through the original lock service, a release whose first request failed and released nothing, as
+/// its connection dropped or the server's lock store was unavailable, reports the locks that the
+/// request sent again releases.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_original_release_reports_what_a_request_sent_again_releases() {
+    for status in [lock_store_unavailable(), Status::unavailable("going away")] {
+        let root = TempDir::new("lore-lock-original-release-again-");
+        let server = ScriptedLockServer::new();
+        server.fail_next_legacy_unlock(status);
+        instance_with_original_locks(root.path(), &server, PATHS.len(), &PATHS).await;
+
+        let released = release(root.path(), false, &PATHS).await;
+
+        let expected = Release {
+            status: 0,
+            reports: vec![(PATHS.len() as u64, 0)],
+            released: PATHS.iter().map(ToString::to_string).collect(),
+            left_out: Vec::new(),
+        };
+        assert_eq!(released, expected);
+        assert!(server.legacy_held().is_empty());
+        assert_eq!(server.legacy_requests().1, 2, "the request is sent again");
+    }
+}
+
+/// Through the original lock service, a release whose request for one file is refused and whose
+/// request for the other releases its lock reports that lock.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_original_release_reports_what_it_released_beside_a_refused_request() {
+    let root = TempDir::new("lore-lock-original-release-in-part-");
+    let server = ScriptedLockServer::new();
+    server.fail_legacy_unlocks_of(
+        PATHS[0],
+        Status::failed_precondition("another user holds the lock"),
+    );
+    instance_with_original_locks(root.path(), &server, 1, &PATHS).await;
+
+    let released = release(root.path(), false, &PATHS).await;
+
+    let expected = Release {
+        status: 0,
+        reports: vec![(1, 0)],
+        released: vec![PATHS[1].to_string()],
+        left_out: Vec::new(),
+    };
+    assert_eq!(released, expected);
+    assert_eq!(server.legacy_held(), [PATHS[0]]);
 }
 
 /// A forced release through the causal lock service reads every message the server answers,
@@ -891,49 +1236,56 @@ async fn a_forced_release_of_the_branch_leaves_a_lock_that_moved_to_another_bran
     assert_eq!(released.len(), 1);
 }
 
-/// A forced release of the branch's locks held for one user, named by `owner_id`, leaves held a
-/// listed lock that passes to another user as the `ForceRelease` arrives, and leaves it out of the
-/// release report; the user's other lock is released and reported.
+/// A forced release for one user, named by `owner_id`, of the locks on named files or of every lock
+/// the branch holds for that user, leaves held one that passes to another user as the
+/// `ForceRelease` arrives, and leaves it out of the release report; the user's other lock is
+/// released and reported.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forced_release_of_a_users_locks_leaves_a_lock_that_passed_to_another_user() {
-    let root = TempDir::new("lore-lock-force-owner-passed-");
-    let server = ScriptedLockServer::new();
-    server.serve_as("test-identity");
-    instance_holding(root.path(), &server, true).await;
-    let acquisition = &server.acquisitions()[0];
-    let repository = acquisition.repository;
-    let passed = acquisition.entries[0].file_id.clone();
-    let kept = acquisition.entries[1].file_id.clone();
-    let branch = server
-        .holder(repository, &passed)
-        .expect("the lock is held");
-    server.hold_for(repository, passed.clone(), branch.clone(), "someone");
-    server.hold_for(repository, kept.clone(), branch.clone(), "someone");
-    server.hand_over_at_force_release(0, passed.clone(), branch.clone(), "another");
+    for paths in [true, false] {
+        let root = TempDir::new("lore-lock-force-owner-passed-");
+        let server = ScriptedLockServer::new();
+        server.serve_as("test-identity");
+        instance_holding(root.path(), &server, true).await;
+        let acquisition = &server.acquisitions()[0];
+        let repository = acquisition.repository;
+        let passed = acquisition.entries[0].file_id.clone();
+        let kept = acquisition.entries[1].file_id.clone();
+        let branch = server
+            .holder(repository, &passed)
+            .expect("the lock is held");
+        server.hold_for(repository, passed.clone(), branch.clone(), "someone");
+        server.hold_for(repository, kept.clone(), branch.clone(), "someone");
+        server.hand_over_at_force_release(0, passed.clone(), branch.clone(), "another");
 
-    let (status, totals, released) = force_release_with(
-        root.path(),
-        lore::lock::LoreLockFileReleaseArgs {
-            paths: LoreArray::default(),
-            branch: LoreString::default(),
-            owner: LoreString::default(),
-            owner_id: LoreString::from("someone"),
-            holder: LoreString::default(),
-        },
-        false,
-    )
-    .await;
+        let (status, totals, released) = force_release_with(
+            root.path(),
+            lore::lock::LoreLockFileReleaseArgs {
+                paths: if paths {
+                    named_paths(root.path())
+                } else {
+                    LoreArray::default()
+                },
+                branch: LoreString::default(),
+                owner: LoreString::default(),
+                owner_id: LoreString::from("someone"),
+                holder: LoreString::default(),
+            },
+            false,
+        )
+        .await;
 
-    assert_eq!(status, 0);
-    assert_eq!(server.force_releases(), 1);
-    assert_eq!(server.holder(repository, &passed), Some(branch));
-    assert_eq!(
-        server.owner(repository, &passed).as_deref(),
-        Some("another")
-    );
-    assert!(server.holder(repository, &kept).is_none());
-    assert_eq!(totals, [1]);
-    assert_eq!(released.len(), 1);
+        assert_eq!(status, 0, "with paths: {paths}");
+        assert_eq!(server.force_releases(), 1);
+        assert_eq!(server.holder(repository, &passed), Some(branch));
+        assert_eq!(
+            server.owner(repository, &passed).as_deref(),
+            Some("another")
+        );
+        assert!(server.holder(repository, &kept).is_none());
+        assert_eq!(totals, [1]);
+        assert_eq!(released.len(), 1);
+    }
 }
 
 /// Against a server without authentication, which records every caller as one user, a forced
@@ -1057,6 +1409,91 @@ async fn a_forced_release_whose_status_read_fails_releases_nothing() {
     assert_eq!(server.force_releases(), 0);
 }
 
+/// How a lock request fails where the server's lock store is unavailable and where its connection
+/// drops, each with the code the call completes with.
+fn store_failures() -> [(Status, LoreErrorCode); 2] {
+    [
+        (lock_store_unavailable(), LoreErrorCode::Unavailable),
+        (
+            Status::unavailable("going away"),
+            LoreErrorCode::Disconnected,
+        ),
+    ]
+}
+
+/// Each lock call that both lock services serve, and that fails because the server's lock store is
+/// unavailable, completes with `LORE_ERROR_CODE_UNAVAILABLE`, which the command line exits with, and
+/// one the server fails with a bare `UNAVAILABLE` with `LORE_ERROR_CODE_DISCONNECTED`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lock_call_whose_store_is_unavailable_completes_as_unavailable() {
+    for causal_locks in [true, false] {
+        let root = TempDir::new("lore-lock-store-unavailable-");
+        let server = ScriptedLockServer::new();
+        instance_locking(
+            root.path(),
+            EnvironmentServerConfig {
+                causal_locks,
+                ..EnvironmentServerConfig::default()
+            },
+            &server,
+            false,
+        )
+        .await;
+        for (failure, code) in store_failures() {
+            server.fail_requests(failure);
+
+            let (acquired, events) = acquire(root.path()).await;
+            let (_events, callback) = recording_callback();
+            let status = lore::lock::file_status(
+                online(root.path()),
+                lore::lock::LoreLockFileStatusArgs {
+                    paths: named_paths(root.path()),
+                    branch: LoreString::default(),
+                },
+                callback,
+            )
+            .await;
+            let (_events, callback) = recording_callback();
+            let query = lore::lock::file_query(
+                online(root.path()),
+                lore::lock::LoreLockFileQueryArgs {
+                    branch: LoreString::default(),
+                    owner: LoreString::default(),
+                    path: LoreString::default(),
+                },
+                callback,
+            )
+            .await;
+            let (_events, callback) = recording_callback();
+            let release = lore::lock::file_release(
+                online(root.path()),
+                lore::lock::LoreLockFileReleaseArgs {
+                    paths: named_paths(root.path()),
+                    branch: LoreString::default(),
+                    owner: LoreString::default(),
+                    owner_id: LoreString::default(),
+                    holder: LoreString::default(),
+                },
+                callback,
+            )
+            .await;
+            let forced = force_release(root.path(), LoreArray::default(), "", false)
+                .await
+                .0;
+
+            assert_eq!(
+                [acquired, status, query, release, forced],
+                [code as i32; 5],
+                "causal locks: {causal_locks}"
+            );
+            assert!(events.iter().all(|event| match event {
+                LoreEvent::LockFileNotAcquired(data) => data.error_code == code,
+                _ => true,
+            }));
+        }
+    }
+}
+
 /// A dry run of a forced release of every lock a user holds reports the locks it would release,
 /// and releases none.
 #[tokio::test(flavor = "multi_thread")]
@@ -1178,36 +1615,49 @@ async fn a_release_of_a_path_not_in_the_revision_is_file_not_found() {
     assert!(server.releases().is_empty());
 }
 
-/// A query of one path reports the lock on its file, read through `Status`.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_query_of_a_path_reports_the_lock_on_its_file() {
-    let root = TempDir::new("lore-lock-query-path-");
-    let server = ScriptedLockServer::new();
-    instance_holding(root.path(), &server, false).await;
-
+/// Queries the lock on the first of [`PATHS`] in the instance at `root`, held by `branch` or, where
+/// empty, by any branch. Answers the path and the expiry of each lock reported.
+async fn query_first_path(root: &std::path::Path, branch: &str) -> Vec<(String, u64)> {
     let (events, callback) = recording_callback();
     let status = lore::lock::file_query(
-        online(root.path()),
+        online(root),
         lore::lock::LoreLockFileQueryArgs {
-            branch: LoreString::default(),
+            branch: LoreString::from(branch),
             owner: LoreString::default(),
-            path: LoreString::from(root.path().join(PATHS[0]).to_string_lossy().as_ref()),
+            path: LoreString::from(root.join(PATHS[0]).to_string_lossy().as_ref()),
         },
         callback,
     )
     .await;
-    let events = events.lock().expect("the events").clone();
-
     assert_eq!(status, 0);
-    let listed: Vec<String> = events
+    let events = events.lock().expect("the events").clone();
+    events
         .iter()
         .filter_map(|event| match event {
-            LoreEvent::LockFileQuery(data) => Some(data.path.to_string()),
+            LoreEvent::LockFileQuery(data) => Some((data.path.to_string(), data.expires_at)),
             _ => None,
         })
-        .collect();
-    assert_eq!(listed, [PATHS[0]]);
+        .collect()
+}
+
+/// A query of one path reports the lock on its file and when it expires, read through one `Status`
+/// stream, and reports nothing where the file is only reserved.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_of_a_path_reports_the_held_lock_on_its_file() {
+    let root = TempDir::new("lore-lock-query-path-");
+    let server = ScriptedLockServer::new();
+    instance_holding(root.path(), &server, false).await;
+
+    assert_eq!(
+        query_first_path(root.path(), "").await,
+        [(PATHS[0].to_owned(), HELD_UNTIL)]
+    );
     assert_eq!(server.statuses().len(), 1);
+
+    for entry in &server.acquisitions()[0].entries {
+        server.report_unconfirmed(entry.file_id.clone());
+    }
+    assert_eq!(query_first_path(root.path(), "").await, []);
 }
 
 /// A forced release of every lock a user holds releases each, through one owner-wide
@@ -1273,30 +1723,12 @@ async fn a_query_of_a_path_on_a_branch_reports_only_that_branch_s_lock() {
     let root = TempDir::new("lore-lock-query-branch-");
     let server = ScriptedLockServer::new();
     instance_holding(root.path(), &server, false).await;
-    let query = |root: std::path::PathBuf| async move {
-        let (events, callback) = recording_callback();
-        let status = lore::lock::file_query(
-            online(&root),
-            lore::lock::LoreLockFileQueryArgs {
-                branch: LoreString::from(lore_revision::branch::DEFAULT_DEFAULT_NAME),
-                owner: LoreString::default(),
-                path: LoreString::from(root.join(PATHS[0]).to_string_lossy().as_ref()),
-            },
-            callback,
-        )
-        .await;
-        assert_eq!(status, 0);
-        let events = events.lock().expect("the events").clone();
-        events
-            .iter()
-            .filter_map(|event| match event {
-                LoreEvent::LockFileQuery(data) => Some(data.path.to_string()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
+    let branch = lore_revision::branch::DEFAULT_DEFAULT_NAME;
 
-    assert_eq!(query(root.path().to_path_buf()).await, [PATHS[0]]);
+    assert_eq!(
+        query_first_path(root.path(), branch).await,
+        [(PATHS[0].to_owned(), HELD_UNTIL)]
+    );
     let acquisition = &server.acquisitions()[0];
     for entry in &acquisition.entries {
         server.hold(
@@ -1305,18 +1737,18 @@ async fn a_query_of_a_path_on_a_branch_reports_only_that_branch_s_lock() {
             bytes::Bytes::from_static(&[7; 16]),
         );
     }
-    assert!(query(root.path().to_path_buf()).await.is_empty());
+    assert_eq!(query_first_path(root.path(), branch).await, []);
 }
 
 /// A query without a branch lists the locks of the current branch's scope, and one with a branch
-/// those that branch holds.
+/// those that branch holds, each with when it expires.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_query_without_a_branch_lists_the_current_branch_s_scope() {
     let root = TempDir::new("lore-lock-query-scope-");
     let server = ScriptedLockServer::new();
     instance_holding(root.path(), &server, false).await;
     for branch in ["", lore_revision::branch::DEFAULT_DEFAULT_NAME] {
-        let (_events, callback) = recording_callback();
+        let (events, callback) = recording_callback();
         let status = lore::lock::file_query(
             online(root.path()),
             lore::lock::LoreLockFileQueryArgs {
@@ -1328,6 +1760,16 @@ async fn a_query_without_a_branch_lists_the_current_branch_s_scope() {
         )
         .await;
         assert_eq!(status, 0, "branch {branch:?}");
+        let expiries: Vec<u64> = events
+            .lock()
+            .expect("the events")
+            .iter()
+            .filter_map(|event| match event {
+                LoreEvent::LockFileQuery(data) => Some(data.expires_at),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(expiries, [HELD_UNTIL; PATHS.len()], "branch {branch:?}");
     }
     let repository = server.acquisitions()[0].repository;
     let queries = server.queries();
@@ -1454,36 +1896,16 @@ async fn a_release_reports_only_the_locks_it_released() {
         bytes::Bytes::from_static(&[7; 16]),
     );
     let release = |root: std::path::PathBuf| async move {
-        let (events, callback) = recording_callback();
-        let status = lore::lock::file_release(
-            online(&root),
-            lore::lock::LoreLockFileReleaseArgs {
-                paths: named_paths(&root),
-                branch: LoreString::default(),
-                owner: LoreString::default(),
-                owner_id: LoreString::default(),
-                holder: LoreString::default(),
-            },
-            callback,
-        )
-        .await;
-        assert_eq!(status, 0);
-        let events = events.lock().expect("the events").clone();
-        let begins: Vec<(u64, u8)> = events
-            .iter()
-            .filter_map(|event| match event {
-                LoreEvent::LockFileReleaseBegin(data) => Some((data.count, data.not_found)),
-                _ => None,
-            })
-            .collect();
-        let released: Vec<String> = events
-            .iter()
-            .filter_map(|event| match event {
-                LoreEvent::LockFileRelease(data) => Some(data.path.to_string()),
-                _ => None,
-            })
-            .collect();
-        (begins, released)
+        let args = lore::lock::LoreLockFileReleaseArgs {
+            paths: named_paths(&root),
+            branch: LoreString::default(),
+            owner: LoreString::default(),
+            owner_id: LoreString::default(),
+            holder: LoreString::default(),
+        };
+        let release = file_release(online(&root), args).await;
+        assert_eq!(release.status, 0);
+        (release.reports, release.released)
     };
 
     let (begins, released) = release(root.path().to_path_buf()).await;

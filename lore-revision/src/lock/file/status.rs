@@ -22,8 +22,10 @@ use crate::lock::causal_client::route;
 use crate::lock::util::assemble_resource_for_path;
 use crate::lock::util::fold_batch_results;
 use crate::lock::util::lock_batch_size;
+use crate::lock::util::lock_path_filters;
 use crate::lock::util::lock_path_node;
 use crate::lock::util::lock_tree;
+use crate::lore::RepositoryId;
 use crate::lore_debug;
 use crate::lore_error;
 use crate::lore_trace;
@@ -45,6 +47,7 @@ pub enum StatusError {
     Disconnected,
     InvalidArguments,
     SlowDown,
+    Unavailable,
     NotAuthorized,
     NotAuthenticated,
     Maintenance,
@@ -153,7 +156,7 @@ async fn status_causal(
     let paths = causal_client::relative_paths(&repository, options.paths.as_slice())
         .forward::<StatusError>("Invalid path")?;
     let force = execution_context().globals().force();
-    let routes = route::route(&repository, &tree, branch, &paths, force)
+    let routes = route::route(&repository, &tree, branch, &paths, lock_path_filters(force))
         .await
         .forward::<StatusError>("resolving the files to report")?;
     causal_client::status(&remote, &routes)
@@ -183,13 +186,13 @@ async fn status_original(
     let mut resources = HashSet::<lock::LockResource>::with_capacity(options.paths.len());
 
     lore_debug!("Inspecting {} path(s)", options.paths.len());
-    let force = execution_context().globals().force();
+    let filters = lock_path_filters(execution_context().globals().force());
     for path in options.paths.as_slice().iter() {
         let relative_path =
             RelativePath::new_from_user_path(repository.require_path()?, path.as_str())
                 .forward_with::<StatusError, _>(|| format!("Invalid path: {}", path.as_str()))?;
 
-        let Some(node) = lock_path_node(&repository, &state, &relative_path, force)
+        let Some(node) = lock_path_node(&repository, &state, &relative_path, filters)
             .await
             .forward::<StatusError>("checking a lock path against the filter")?
         else {
@@ -207,52 +210,7 @@ async fn status_original(
         resources.insert(resource);
     }
 
-    let resources_count = resources.len();
-    let resources_values = Vec::from_iter(resources);
-    let batch_iterator = resources_values.chunks(lock_batch_size(&remote.environment));
-    let num_batches = batch_iterator.len();
-
-    let mut batches: JoinSet<Result<Vec<LockData>, StatusError>> = JoinSet::new();
-    let mut batches_results = Vec::with_capacity(num_batches);
-    for batch_resources in batch_iterator {
-        let batch_resources = batch_resources.to_vec();
-        let remote = remote.clone();
-        let repository_id = repository.id;
-        lore_spawn!(batches, async move {
-            let response = remote
-                .lock(repository_id)
-                .await
-                .forward_with::<StatusError, _>(|| {
-                    format!("Failed to connect to remote {}", remote.remote_url())
-                })?
-                .status(&Vec::from_iter(batch_resources))
-                .await
-                .forward::<StatusError>("Failed to fetch lock status")?;
-
-            Ok(response)
-        });
-    }
-
-    let mut task_error: Result<(), StatusError> = Ok(());
-    while let Some(task_result) = batches.join_next().await {
-        if let Ok(result) = task_result {
-            batches_results.push(result);
-        } else {
-            task_error = Err(StatusError::internal("Failed executing batch task"));
-        }
-    }
-    task_error?;
-
-    let (mut locks, num_batch_success, first_batch_error) =
-        fold_batch_results(batches_results, resources_count);
-    let num_batch_failed = num_batches - num_batch_success;
-
-    if num_batch_failed > 0 {
-        lore_error!("Failed to status {num_batch_failed} batch(es) out of {num_batches}");
-
-        return Err(first_batch_error
-            .unwrap_or_else(|| StatusError::internal("Failed to fetch lock status")));
-    }
+    let mut locks = read_original(repository.id, &remote, Vec::from_iter(resources)).await?;
 
     locks.sort_by(|lock_a, lock_b| {
         lock_a
@@ -279,6 +237,64 @@ async fn status_original(
     }
 
     Ok(())
+}
+
+/// The locks held on `resources` of the repository `repository_id`, as the original lock service on
+/// `remote` answers them, in batches sent at once. Fails where any batch fails, and makes no
+/// request where there is no resource.
+pub(crate) async fn read_original(
+    repository_id: RepositoryId,
+    remote: &Arc<lore_transport::Connection>,
+    resources: Vec<lock::LockResource>,
+) -> Result<Vec<LockData>, StatusError> {
+    let resources_count = resources.len();
+    let batch_size = lock_batch_size(&remote.environment);
+    let num_batches = resources_count.div_ceil(batch_size);
+    let mut resources = resources.into_iter();
+
+    let mut batches: JoinSet<Result<Vec<LockData>, StatusError>> = JoinSet::new();
+    let mut batches_results = Vec::with_capacity(num_batches);
+    for _ in 0..num_batches {
+        let batch_resources: Vec<lock::LockResource> =
+            resources.by_ref().take(batch_size).collect();
+        let remote = remote.clone();
+        lore_spawn!(batches, async move {
+            let response = remote
+                .lock(repository_id)
+                .await
+                .forward_with::<StatusError, _>(|| {
+                    format!("Failed to connect to remote {}", remote.remote_url())
+                })?
+                .status(&batch_resources)
+                .await
+                .forward::<StatusError>("Failed to fetch lock status")?;
+
+            Ok(response)
+        });
+    }
+
+    let mut task_error: Result<(), StatusError> = Ok(());
+    while let Some(task_result) = batches.join_next().await {
+        if let Ok(result) = task_result {
+            batches_results.push(result);
+        } else {
+            task_error = Err(StatusError::internal("Failed executing batch task"));
+        }
+    }
+    task_error?;
+
+    let (locks, num_batch_success, first_batch_error) =
+        fold_batch_results(batches_results, resources_count);
+    let num_batch_failed = num_batches - num_batch_success;
+
+    if num_batch_failed > 0 {
+        lore_error!("Failed to status {num_batch_failed} batch(es) out of {num_batches}");
+
+        return Err(first_batch_error
+            .unwrap_or_else(|| StatusError::internal("Failed to fetch lock status")));
+    }
+
+    Ok(locks)
 }
 
 /// [`status`] for cross-crate use.

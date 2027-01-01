@@ -35,7 +35,7 @@ fn lock_service(lock_store: store::MockMockLockStore) -> LoreLockService {
 }
 
 /// `count` resources on one branch, each with its own full-length hash.
-fn resources(count: usize) -> Vec<Resource> {
+pub(super) fn resources(count: usize) -> Vec<Resource> {
     (0..count)
         .map(|index| {
             let mut hash = [0u8; size_of::<Hash>()];
@@ -298,15 +298,21 @@ mod lock {
     }
 
     /// A lock the store fails is answered with the code of the store's error: the retryable
-    /// `UNAVAILABLE` for a store that is unavailable, and `CANCELLED` for a store that stops at the
-    /// request's cancellation.
+    /// `UNAVAILABLE`, with the reason that names the lock store, for a store that is unavailable, and
+    /// `CANCELLED` for a store that stops at the request's cancellation.
     #[tokio::test]
     async fn a_lock_the_store_fails_is_answered_with_the_code_of_its_error() {
-        let cases: [(fn() -> lore_revision::lock::LockError, Code); 2] = [
-            (|| lore_base::error::Unavailable.into(), Code::Unavailable),
-            (|| lore_base::error::Cancelled.into(), Code::Cancelled),
+        use lore_proto::lore::error::v1::ErrorReason;
+
+        let cases = [
+            (
+                (|| lore_base::error::Unavailable.into()) as fn() -> lore_revision::lock::LockError,
+                Code::Unavailable,
+                Some(ErrorReason::LockStoreUnavailable),
+            ),
+            (|| lore_base::error::Cancelled.into(), Code::Cancelled, None),
         ];
-        for (error, code) in cases {
+        for (error, code, reason) in cases {
             let mut lock_store = store::with_limit(None);
             lock_store
                 .expect_lock_resources()
@@ -332,6 +338,10 @@ mod lock {
                 .expect_err("a failed store fails the lock");
 
             assert_eq!(refused.code(), code, "{refused:?}");
+            assert_eq!(
+                lore_proto::lore::error::v1::lore_error_info(&refused).map(|(reason, _)| reason),
+                reason
+            );
         }
     }
 }
@@ -812,7 +822,7 @@ mod unlock {
             .withf(move |owner, validate_user, repo, resources| {
                 owner == "caller" && *validate_user && *repo == repository && resources.len() == 1
             })
-            .return_once(|_, _, _, _| Ok(vec![]));
+            .return_once(|_, _, _, resources| Ok(resources.to_vec()));
         let lock_service = lock_service_forwarding(
             lock_store,
             Arc::new(AllowAllRepositoryAuthorizer),
@@ -1060,7 +1070,7 @@ mod actions {
         lock_store
             .expect_unlock_resources()
             .withf(move |_, validate_user, _, _| *validate_user == validate)
-            .return_once(|_, _, _, _| Ok(vec![]));
+            .return_once(|_, _, _, resources| Ok(resources.to_vec()));
         lock_store
     }
 
@@ -1641,6 +1651,7 @@ mod lock_hook {
     use tonic::metadata::MetadataValue;
 
     use super::*;
+    use crate::grpc::stalled_notification::StalledNotification;
     use crate::util::hook_recorder::context_recording_dispatcher;
     use crate::util::hook_recorder::next_context;
 
@@ -1811,65 +1822,6 @@ mod lock_hook {
         );
     }
 
-    /// Announces nothing: its lock announcement never finishes, and nothing else is asked of it.
-    struct StalledNotification;
-
-    #[async_trait::async_trait]
-    impl lore_revision::notification::NotificationSender for StalledNotification {
-        async fn branch_created(&self, _: RepositoryId, _: BranchId) {
-            unreachable!("only locks are announced")
-        }
-
-        async fn branch_pushed(&self, _: RepositoryId, _: BranchId, _: &str, _: Hash, _: u64) {
-            unreachable!("only locks are announced")
-        }
-
-        async fn branch_deleted(&self, _: RepositoryId, _: BranchId) {
-            unreachable!("only locks are announced")
-        }
-
-        async fn resource_locked(
-            &self,
-            _: RepositoryId,
-            _: BranchId,
-            _: &str,
-            _: &[lore_base::types::LockResource],
-        ) {
-            std::future::pending::<()>().await;
-        }
-
-        async fn resource_unlocked(
-            &self,
-            _: RepositoryId,
-            _: BranchId,
-            _: &str,
-            _: &[lore_base::types::LockResource],
-        ) {
-            unreachable!("only locks are announced")
-        }
-
-        async fn obliterate(
-            &self,
-            _: RepositoryId,
-            _: lore_base::types::Address,
-        ) -> Result<(), lore_revision::notification::NotificationError> {
-            unreachable!("only locks are announced")
-        }
-
-        async fn compliance_check(
-            &self,
-            _: &str,
-            _: RepositoryId,
-            _: BranchId,
-            _: &str,
-            _: Hash,
-            _: u64,
-            _: Option<String>,
-        ) {
-            unreachable!("only locks are announced")
-        }
-    }
-
     /// The hook reports granted locks before the lock announcement, so a request dropped while
     /// that announcement is under way still reports the locks it took.
     #[tokio::test]
@@ -1877,7 +1829,7 @@ mod lock_hook {
         let (hook_dispatcher, mut contexts) = context_recording_dispatcher(&[HookPoint::Lock]);
         let service = LoreLockService::new(
             Arc::new(LocalLockStore::default()),
-            Arc::new(StalledNotification),
+            Arc::new(StalledNotification::default()),
             Arc::new(AllowAllRepositoryAuthorizer),
             None,
             Duration::from_secs(60),

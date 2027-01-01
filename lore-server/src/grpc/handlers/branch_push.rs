@@ -10,6 +10,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use lore_base::error::AddressNotFound;
+use lore_base::error::is_absent;
 use lore_base::lore_drain_tasks;
 use lore_base::lore_spawn;
 use lore_base::runtime::LORE_CONTEXT;
@@ -75,6 +76,7 @@ use crate::grpc::FilterSlowDownExt;
 use crate::grpc::ServerResultExt;
 use crate::grpc::check_request_cancelled;
 use crate::grpc::extract_correlation_id;
+use crate::grpc::found_or;
 use crate::grpc::get_repository;
 use crate::grpc::get_user_id;
 use crate::grpc::get_write_token;
@@ -1271,18 +1273,25 @@ pub(crate) async fn push_loaded(
     })
 }
 
+/// The metadata of `branch`, refused with `NOT_FOUND`, for which a client creates the branch, where
+/// the repository has none. A branch whose metadata pointer names content the store doesn't hold
+/// exists with a broken record, and answers `INTERNAL`, as a read that fails does.
 async fn load_branch_metadata(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
 ) -> Result<Metadata, Status> {
-    let metadata_hash = branch::metadata_hash(repository.clone(), branch)
-        .await
-        .filter_slow_down()?
-        .map_err(|_err| Status::not_found(format!("Branch {branch} not found")))?;
+    let failed =
+        |err: &BranchError| Status::internal(format!("Failed to load branch metadata: {err}"));
+    let metadata_hash = found_or(
+        branch::metadata_hash(repository.clone(), branch).await,
+        |_err| Status::not_found(format!("Branch {branch} not found")),
+        failed,
+    )?;
     branch::load_metadata(repository, metadata_hash)
         .await
         .filter_slow_down()?
-        .warn_map_err(|err| Status::internal(format!("Failed to load branch metadata: {err}")))
+        .filter_cancelled()?
+        .warn_map_err(failed)
 }
 
 /// Refuses a push the caller's `access` does not cover: a protected branch needs
@@ -1377,9 +1386,9 @@ async fn load_head_and_incoming(
         branch::load_latest_local(repository.clone(), branch),
         State::deserialize(repository, latest),
     );
-    // Any failure to read the latest revision reads as none. The branch metadata check is what
-    // tells an empty branch from a missing one.
-    let head = head.filter_slow_down()?.unwrap_or_default();
+    // An absent latest revision reads as none. The branch metadata check is what tells an empty
+    // branch from a missing one.
+    let head = none_or_status(head, is_absent)?.unwrap_or_default();
     let incoming = incoming.filter_slow_down()?.warn_map_err(|err| {
         if err.is_not_found() {
             Status::not_found(format!(
@@ -1940,10 +1949,11 @@ fn first_missing_fragment(batch: &[Address], answers: &[StoreMatchResult]) -> Op
 /// The state of the second parent `state` names, or `None` when it names none.
 ///
 /// Only a merge revision names one, and both the revision number the merge takes and the
-/// fragments it is verified against come from that parent. A parent the store cannot
-/// answer for is reported as `FAILED_PRECONDITION` naming its address, as a missing
-/// fragment is. The address is the one the load asked for, since a state the store cannot
-/// answer for is reported as a plain absence carrying no address of its own.
+/// fragments it is verified against come from that parent. A parent the store doesn't
+/// hold is reported as `FAILED_PRECONDITION` naming its address, as a missing fragment
+/// is. The address is the one the load asked for, since a state the store doesn't hold is
+/// reported as a plain absence carrying no address of its own. A read that fails answers
+/// `RESOURCE_EXHAUSTED` where the store is overloaded and `INTERNAL` otherwise.
 async fn load_other_parent_state(
     repository: Arc<RepositoryContext>,
     state: &State,
@@ -1999,6 +2009,7 @@ async fn collect_new_addresses(
             .instrument(span!(Level::DEBUG, "collect_new_addresses"))
             .await
             .filter_cancelled()?
+            .filter_slow_down()?
             .warn_map_err(|err| {
                 if let Some(converted_error) = err.as_address_not_found() {
                     return address_not_found_status(
@@ -2083,8 +2094,10 @@ async fn collect_new_addresses(
 /// the tip of the line it merged.
 ///
 /// A missing fragment is reported as `FAILED_PRECONDITION` naming the address,
-/// whether the walk cannot read it or the store answers that it is absent.
-/// `NOT_FOUND` is left to name an absent branch, which a caller restores with a create.
+/// whether the walk or the check of what it collected finds that the store doesn't hold
+/// it. `NOT_FOUND` is left to name an absent branch, which a caller restores with a
+/// create. A read that fails answers `RESOURCE_EXHAUSTED` where the store is overloaded
+/// and `INTERNAL` otherwise.
 async fn verify_fragments(
     repository: Arc<RepositoryContext>,
     local_tier: Option<&Arc<dyn lore_storage::ImmutableStore>>,

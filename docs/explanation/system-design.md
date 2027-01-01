@@ -1342,15 +1342,21 @@ The rule is simple: operations on *committed state* consult the view only; opera
   perfectly legitimate committed paths. Resetting to a revision is one of them, so the ignore
   file has no say in what a reset restores or removes.
 - Operations on the working directory or staging area - staging, status, locking - filter through
-  both. The view limits what the operation sees on disk; the ignore file then further excludes
-  things the user has declared shouldn't be staged. The ignore file is asked only about paths the
-  tree does not hold yet: a path already staged or committed keeps flowing through staging, status
-  and locking like any other. A change staged outside the view, for example by a merge, is still
-  listed by status and committed like any other.
+  both, except that releasing or renewing a lock does not consult the view. The view limits what the
+  operation sees on disk; the ignore file then further excludes things the user has declared
+  shouldn't be staged. The ignore file is asked only about paths the tree does not hold yet: a path
+  already staged or committed keeps flowing through staging, status and locking like any other,
+  except that a server that serves causal locks locks only committed files, so locking there asks the
+  ignore file about a path that is only staged. A change staged outside the view, for example by a
+  merge, is still listed by status and committed like any other.
 
 This split is what keeps `.loreignore` from breaking earlier history: a newly-added ignore
 rule does not retroactively excise committed files, because committed-state operations consult
 the view only.
+
+Neither a release nor a renewal consults the view because the remote keeps a lock for a branch and a
+user, not for an instance. The view may have changed since the lock was taken, or another instance may
+have taken it. The lock blocks others either way, and one with a lease expires either way.
 
 #### 12.5 Lazy fetch
 
@@ -1464,13 +1470,15 @@ in a tool and re-doing the work. For these files, optimistic concurrency (commit
 conflict, merge) is the wrong model. A file is unmergeable by its own decision, recorded with it in
 the revision, or else by the repository's list of unmergeable file extensions.
 
-Lore offers explicit file-level locking for this case. Three operations cover it:
+Lore offers explicit file-level locking for this case. Four operations cover it:
 
 - *Acquire*. A user takes a lock on a file before editing it. The lock is recorded server-side
   and visible to other clients.
 - *Release*. The lock is released when the user is done with the file, freeing it for others
   to acquire.
 - *Query*. Anyone can ask whether a file is locked and, if so, by whom.
+- *Renew*. A lock taken through the causal lock service lasts for a lease, so that an abandoned
+  one doesn't block a file for good. Its holder renews the lease to keep the lock for longer.
 
 A locked file cannot be modified by anyone other than the lock holder; an attempt by another
 client to push a change to a locked file is rejected by the server before the change becomes
@@ -2481,12 +2489,13 @@ the parent, not whether the pin moves on its own. Two modes:
 
 - *Auto-follow enabled* (the default). When a new branch is created in the parent, Lore
   creates a corresponding branch in each auto-follow-enabled linked repository, starting
-  at the link's currently-pinned revision. The link records which branch in the linked
-  repo it belongs to; subsequent operations on the parent's branch (merging, updating
-  pins) flow through to the same-named branch in the linked repository. This is what
-  gives multi-repo workflows their branch-and-merge symmetry: a parent branch named
-  `feature-x` automatically gets a `feature-x` in each linked repository, with the same
-  metadata.
+  at the link's currently-pinned revision. A change below the link that isn't committed
+  yet stays uncommitted, and the branch starts at the revision the change was made on.
+  The link records which branch in the linked repo it belongs to; subsequent operations
+  on the parent's branch (merging, updating pins) flow through to the same-named branch
+  in the linked repository. This is what gives multi-repo workflows their
+  branch-and-merge symmetry: a parent branch named `feature-x` automatically gets a
+  `feature-x` in each linked repository, with the same metadata.
 - *Auto-follow disabled.* The link does not grow new branches when the parent does, and is not
   eligible for cross-link merge operations. This is the right choice for vendored third-party
   content - the parent's branch operations should not pollute the linked repository's branch space.
@@ -2500,11 +2509,21 @@ A parent may link one repository at several paths, each mount exposing another f
 it. The mounts share one pin, branch and flags, and move together.
 
 A branch create also reaches nested links, up to a link depth limit, so the repositories they link
-get the branch too. Each such repository gets one branch, starting at the newest of the pins that
-reach it; where those pins have diverged, branch creation is refused. A link that named another
-branch moves onto the new one, with a revision on the new branch that repins it. A branch creation
-that fails in one linked repository deletes the branches it already created. A linked repository
-that refuses the caller doesn't get the branch; the first commit through that link creates it there.
+get the branch too. Each such repository gets one branch. It starts at the newest of the pins at
+which the next commit, or the revision another of the new branches starts at, links the repository.
+So a link that an uncommitted change or a pending merge removed counts, and follows the new branch
+once the change is undone or the merge aborted. One that the change repins counts at its new pin
+alone. A repository that only such replaced pins link gets the branch too, at the newest of them.
+Branch creation is refused where those pins have diverged, and where the remote lacks the revision
+the branch would start at or, as far as the local store knows, one below it, as after a merge, a
+commit made offline, or a branch create that repinned a nested link, until that revision is pushed.
+In the revision a branch starts at, a link that named another branch moves onto the new one, with a
+revision on the new branch that repins it, and so does a link to a revision such a one replaces. An
+older pin of that repository keeps its links as they are, so the branch can't hold both that
+revision and the commit of a change made on the older pin: branch creation is refused over such an
+uncommitted change. A branch creation that fails in one linked repository deletes the branches it
+already created. A linked repository that refuses the caller doesn't get the branch; the first
+commit through that link creates it there.
 
 Merging the parent carries its link changes. A link's row - its pin, the branch it follows, its
 flags and the folder it mounts - merges three ways against the common ancestor. A row one branch

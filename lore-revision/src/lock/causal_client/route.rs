@@ -9,6 +9,7 @@ use lore_error_set::prelude::*;
 
 use crate::branch;
 use crate::errors::*;
+use crate::filter::FilterMode;
 use crate::link::resolve_link_chain;
 use crate::lock::util::lock_path_filtered;
 use crate::lore::BranchId;
@@ -70,7 +71,8 @@ pub struct OwningRepository {
     /// The branch of the repository that holds the locks: the command's branch, or the branch a
     /// link crossed on the way resolves to.
     pub branch: BranchId,
-    /// The scope of `branch` in the repository.
+    /// The scope of `branch` in the repository; zero where [`route_files`] routed the files, which
+    /// reads none.
     pub scope: ScopeId,
     /// The entries, in ascending order of their file ids compared as bytes, each file once.
     pub entries: Vec<LockEntry>,
@@ -97,6 +99,19 @@ pub struct Routes {
     pub no_entry: Vec<(String, NoEntry)>,
 }
 
+impl Routes {
+    /// Whether the paths name any file, for a command that needs each path to have an entry: not
+    /// where a filter left every path out. Fails for the first path with none.
+    pub fn names_any_file(&self) -> Result<bool, FileNotFound> {
+        match self.no_entry.first() {
+            Some((path, _)) => Err(FileNotFound {
+                resource: path.clone(),
+            }),
+            None => Ok(!self.repositories.is_empty()),
+        }
+    }
+}
+
 /// Where the working tree shows a repository, and what an entry below it is resolved against.
 struct Mount {
     /// The mount path, empty for the repository the command runs in.
@@ -119,58 +134,24 @@ struct Mount {
     ancestors: Vec<RepositoryId>,
 }
 
-/// Routes `paths`, which name files of `repository` through `tree`, a committed revision of it on
-/// `branch`, to the repositories that own the files: each path's links are followed down to the
-/// innermost repository, whose committed revision its node is read in, and the path routed there
-/// as [`route_path`] describes. A path the filter leaves out has no route.
+/// Routes `paths` as [`route_files`] does, and reads the scope of each repository's branch.
 ///
-/// Each link on the way to a repository is resolved for the first path that crosses it, and its
-/// mount recorded: a later path starts at the deepest mount recorded that it is below. Each path
-/// then costs one walk of its names below that mount and one node read. Each repository costs one
-/// read of the branch's metadata for its scope, at most [`SCOPE_LOOKUPS`] at once, in the
-/// repositories' order ([`in_order_bounded`]), and one repository's read in place. Where the local
-/// store holds no metadata for the branch, as for a branch the instance never synchronized, the
-/// scope is the one the remote's metadata records ([`routed_scope`]): that miss costs one
-/// `BranchMetadataGet`, one read of the metadata blob and one local write; a branch the remote
-/// doesn't hold either fails as `BranchNotFound`, and a failure to reach the remote or to read from
-/// it fails with that failure's error.
-///
-/// Two mounts of one repository whose revisions or branches differ fail as [`LinkPinsDiverge`]:
-/// one request carries one revision and one branch.
+/// Beside what [`route_files`] costs, each repository costs one read of the branch's metadata for
+/// its scope, at most [`REPOSITORIES_AT_ONCE`] at once, in the repositories' order
+/// ([`in_order_bounded`]), and one repository's read in place. Where the local store holds no
+/// metadata for the branch, as for a branch the instance never synchronized, the scope is the one
+/// the remote's metadata records ([`routed_scope`]): that miss costs one `BranchMetadataGet`, one
+/// read of the metadata blob and one local write; a branch the remote doesn't hold either fails as
+/// `BranchNotFound`, and a failure to reach the remote or to read from it fails with that failure's
+/// error.
 pub async fn route(
     repository: &Arc<RepositoryContext>,
     tree: &Arc<State>,
     branch: BranchId,
     paths: &[RelativePath],
-    force: bool,
+    filters: FilterMode,
 ) -> Result<Routes, RouteError> {
-    let mut mounts = vec![Mount {
-        path: RelativePath::new(),
-        names: 0,
-        repository: repository.clone(),
-        state: tree.clone(),
-        current: tree.clone(),
-        node: crate::node::ROOT_NODE,
-        branch,
-        unfollowed: None,
-        ancestors: vec![repository.id],
-    }];
-    let mut index = MountIndex::new();
-    let mut routes = Routes::default();
-    for path in paths {
-        check_cancelled()?;
-        let mount = deepest_mount(&index, path);
-        let (owner, node) = resolve_below(&mut mounts, &mut index, mount, path).await?;
-        let owner = &mounts[owner];
-        match route_path(repository, tree, owner, node, path, force).await? {
-            PathRoute::Entry(entry) => {
-                let at = owning_repository(&mut routes, &mounts, owner)?;
-                routes.repositories[at].entries.push(entry);
-            }
-            PathRoute::NoEntry(why) => routes.no_entry.push((path.as_str().to_owned(), why)),
-            PathRoute::Excluded => lore_trace!("Path excluded by filter: {}", path.as_str()),
-        }
-    }
+    let mut routes = route_files(repository, tree, branch, paths, filters).await?;
     match &mut routes.repositories[..] {
         [owning] => {
             owning.scope = Box::pin(routed_scope(owning.repository.clone(), owning.branch))
@@ -193,23 +174,71 @@ pub async fn route(
             }
         }
     }
+    Ok(routes)
+}
+
+/// Routes `paths`, which name files of `repository` through `tree`, a committed revision of it on
+/// `branch`, to the repositories that own the files, for requests that name no scope: each path's
+/// links are followed down to the innermost repository, whose committed revision its node is read
+/// in, and the path routed there as [`route_path`] describes. A path one of `filters` leaves out has
+/// no route.
+///
+/// Each link on the way to a repository is resolved for the first path that crosses it, and its
+/// mount recorded: a later path starts at the deepest mount recorded that it is below. Each path
+/// then costs one walk of its names below that mount and one node read.
+///
+/// Two mounts of one repository whose revisions or branches differ fail as [`LinkPinsDiverge`]: the
+/// entries of one repository are resolved against one revision and name locks of one branch.
+pub async fn route_files(
+    repository: &Arc<RepositoryContext>,
+    tree: &Arc<State>,
+    branch: BranchId,
+    paths: &[RelativePath],
+    filters: FilterMode,
+) -> Result<Routes, RouteError> {
+    let mut mounts = vec![Mount {
+        path: RelativePath::new(),
+        names: 0,
+        repository: repository.clone(),
+        state: tree.clone(),
+        current: tree.clone(),
+        node: crate::node::ROOT_NODE,
+        branch,
+        unfollowed: None,
+        ancestors: vec![repository.id],
+    }];
+    let mut index = MountIndex::new();
+    let mut routes = Routes::default();
+    for path in paths {
+        check_cancelled()?;
+        let mount = deepest_mount(&index, path);
+        let (owner, node) = resolve_below(&mut mounts, &mut index, mount, path).await?;
+        let owner = &mounts[owner];
+        match route_path(repository, tree, owner, node, path, filters).await? {
+            PathRoute::Entry(entry) => {
+                let at = owning_repository(&mut routes, &mounts, owner)?;
+                routes.repositories[at].entries.push(entry);
+            }
+            PathRoute::NoEntry(why) => routes.no_entry.push((path.as_str().to_owned(), why)),
+            PathRoute::Excluded => lore_trace!("Path excluded by filter: {}", path.as_str()),
+        }
+    }
     for owning in &mut routes.repositories {
         in_file_order(&mut owning.entries);
     }
     Ok(routes)
 }
 
-/// The most scope lookups [`route`] runs at once: on a cold cache each costs a `BranchMetadataGet`
-/// and a write to the local store.
+/// The most repositories a lock command asks at once, for their scopes or their locks.
 #[lore_macro::test_pub]
-const SCOPE_LOOKUPS: usize = 8;
+const REPOSITORIES_AT_ONCE: usize = 8;
 
-/// Runs `lookup` for each index below `count`, at most [`SCOPE_LOOKUPS`] at once, and hands each
-/// result to `done` with its index, in index order. After a failure it starts no more, and once
-/// the lookups in flight have finished it returns the first failure. Allocates one task per lookup
-/// and the queue that orders them.
+/// Runs `lookup` for each index below `count`, at most [`REPOSITORIES_AT_ONCE`] at once, and hands
+/// each result to `done` with its index, in index order. After a failure it starts no more, and
+/// once the lookups in flight have finished it returns the first failure. Allocates one task per
+/// lookup and the queue that orders them.
 #[lore_macro::test_pub]
-async fn in_order_bounded<T, E, Fut>(
+pub(super) async fn in_order_bounded<T, E, Fut>(
     count: usize,
     mut lookup: impl FnMut(usize) -> Fut,
     mut done: impl FnMut(usize, T),
@@ -221,7 +250,7 @@ where
     let mut next = 0;
     let mut failure = None;
     loop {
-        while failure.is_none() && next < count && lookups.len() < SCOPE_LOOKUPS {
+        while failure.is_none() && next < count && lookups.len() < REPOSITORIES_AT_ONCE {
             let at = next;
             lookups.push_back(futures::FutureExt::map(lookup(at), move |found| {
                 (at, found)
@@ -261,21 +290,32 @@ async fn remote_scope(
     branch: BranchId,
 ) -> Result<ScopeId, branch::BranchError> {
     let hash = remote_metadata_hash(repository.clone(), branch).await?;
-    if hash.is_zero() {
-        return Err(BranchNotFound {
+    scope_at(&repository, hash).await?.ok_or_else(|| {
+        BranchNotFound {
             branch: branch.to_string(),
         }
-        .into());
+        .into()
+    })
+}
+
+/// The scope the branch metadata at `hash` records, the default scope where it records none, and
+/// `None` for a zero hash, a branch with no metadata.
+pub(super) async fn scope_at(
+    repository: &Arc<RepositoryContext>,
+    hash: Hash,
+) -> Result<Option<ScopeId>, branch::BranchError> {
+    if hash.is_zero() {
+        return Ok(None);
     }
     let metadata = branch::load_metadata(repository.clone(), hash).await?;
-    branch::scope(&metadata, repository.id)
+    branch::scope(&metadata, repository.id).map(Some)
 }
 
 /// Puts `entries` in ascending order of file id compared as bytes, the order an acquisition sends
 /// its entries in, each file once: a file named twice, through two mounts or by two spellings,
 /// keeps its first path.
 #[lore_macro::test_pub]
-fn in_file_order(entries: &mut Vec<LockEntry>) {
+pub(super) fn in_file_order(entries: &mut Vec<LockEntry>) {
     entries.sort_by_key(|entry| <[u8; 16]>::from(entry.file_id));
     entries.dedup_by_key(|entry| entry.file_id);
 }
@@ -286,16 +326,16 @@ enum PathRoute {
     Entry(LockEntry),
     /// The path has no entry, for the reason given.
     NoEntry(NoEntry),
-    /// The filter leaves the path out.
+    /// A filter leaves the path out.
     Excluded,
 }
 
 /// Routes `path`, whose links resolve to `owner` and, where its names resolve, `node` there.
 ///
-/// Unless `force`, the path's node is read first and the path checked against the filter, which
+/// Where `filters` names any, the path's node is read first and the path checked against them, which
 /// needs the read. A path behind a link that doesn't follow its parent's branches is then a
-/// [`NoEntry::Unfollowed`], as the link alone decides it, and under `force` it costs no read.
-/// Otherwise the node is read where the filter didn't read it: a node the revision doesn't have is
+/// [`NoEntry::Unfollowed`], as the link alone decides it, and with no filter it costs no read.
+/// Otherwise the node is read where the check didn't read it: a node the revision doesn't have is
 /// a [`NoEntry::NotInRevision`], any other read failure fails the routing, and a node other than a
 /// file fails as [`InvalidPath`].
 async fn route_path(
@@ -304,12 +344,13 @@ async fn route_path(
     owner: &Mount,
     node: Option<NodeID>,
     path: &RelativePath,
-    force: bool,
+    filters: FilterMode,
 ) -> Result<PathRoute, RouteError> {
-    let filtered = if force {
+    let filtered = if filters.is_empty() {
         None
     } else {
-        let Some(found) = lock_path_filtered(repository, tree, path, read_node(owner, node).await)
+        let found = read_node(owner, node).await;
+        let Some(found) = lock_path_filtered(repository, tree, path, found, filters)
             .await
             .forward_any::<RouteError>("checking a lock path against the filter")?
         else {

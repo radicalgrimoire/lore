@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT
 //! `lore.lock.v1.CausalLockService`, the causal lock service: its `Acquire` stream, which runs
 //! one lock transaction against the causal lock store, and the RPCs that renew, release, report,
-//! list and force-release the store's locks.
+//! list and force-release the store's locks. A call inside the server acquires locks through
+//! [`acquire::call`].
 
 use std::num::NonZeroU32;
 use std::num::NonZeroUsize;
@@ -25,6 +26,7 @@ use tonic::Status;
 use tonic::Streaming;
 
 use crate::authnz::repository_authorizer::RepositoryAuthorizer;
+use crate::hooks::HookDispatcher;
 use crate::lock::causal::CausalStore;
 
 pub mod acquire;
@@ -32,10 +34,12 @@ pub(crate) mod archive;
 mod fields;
 mod force_release;
 pub mod metrics;
+pub mod paths;
 mod query;
 mod release;
 mod renew;
 mod status;
+pub mod trees;
 #[cfg(not(feature = "test-util"))]
 pub(crate) mod unlocked;
 #[cfg(feature = "test-util")]
@@ -81,7 +85,8 @@ pub struct AcquireLimits {
     /// How long the stream waits for a message, or for the client to take a result.
     pub idle_timeout: Duration,
     /// How long the transaction's reservations go on before it gives up: by default within the
-    /// default lease, the lease the server builds its causal lock stores with.
+    /// default lease, the lease the server builds its causal lock stores with. The deadline is also
+    /// that of a call inside the server, counted from when it asks for its place.
     pub bounds: Bounds,
 }
 
@@ -95,7 +100,7 @@ impl Default for AcquireLimits {
     }
 }
 
-/// What every stream of the service shares.
+/// What every stream of the service, and every call inside the server, shares.
 pub(crate) struct Shared {
     pub(crate) immutable_store: Arc<dyn lore_storage::ImmutableStore>,
     pub(crate) mutable_store: Arc<dyn lore_storage::MutableStore>,
@@ -103,12 +108,16 @@ pub(crate) struct Shared {
     /// The original lock service's store, whose locks deny an acquisition for contention.
     pub(crate) legacy: Option<Arc<dyn LockStore>>,
     pub(crate) notification: Arc<dyn NotificationSender>,
+    /// Dispatches the `Lock` hooks of the locks that acquisitions newly grant.
+    pub(crate) hook_dispatcher: Arc<HookDispatcher>,
     pub(crate) authorizer: Arc<dyn RepositoryAuthorizer>,
     /// One permit per `Acquire` stream that runs.
     pub(crate) streams: Arc<Semaphore>,
+    /// The places of the calls inside the server that work on locks.
+    pub(crate) calls: acquire::call::CallPlaces,
     pub(crate) limits: AcquireLimits,
     /// The server's shutdown signal, which each `Acquire` stream checks as it waits for its client
-    /// and before it confirms.
+    /// and before it confirms, and a call inside the server before it confirms.
     pub(crate) shutdown: CancellationToken,
     pub(crate) metrics: metrics::AcquireMetrics,
     /// `lock.force_released`: the locks `ForceRelease` released.
@@ -132,10 +141,12 @@ pub struct CausalLockServiceParts {
     pub causal: CausalStore,
     pub legacy: Option<Arc<dyn LockStore>>,
     pub notification: Arc<dyn NotificationSender>,
+    /// Dispatches the `Lock` hooks of the locks that acquisitions newly grant.
+    pub hook_dispatcher: Arc<HookDispatcher>,
     pub authorizer: Arc<dyn RepositoryAuthorizer>,
     /// The server's shutdown signal: once it is cancelled, an `Acquire` stream ends with
-    /// `UNAVAILABLE` where it waits for its client, next does or next confirms, and cancels the
-    /// reservations it hasn't confirmed.
+    /// `UNAVAILABLE` where it waits for its client, next does or next confirms, as does a call inside
+    /// the server that confirms, and cancels the reservations it hasn't confirmed.
     pub shutdown: CancellationToken,
 }
 
@@ -172,8 +183,10 @@ impl LoreCausalLockService {
                 causal: parts.causal,
                 legacy: parts.legacy,
                 notification: parts.notification,
+                hook_dispatcher: parts.hook_dispatcher,
                 authorizer: parts.authorizer,
                 streams: Arc::new(Semaphore::new(max_streams.get())),
+                calls: acquire::call::CallPlaces::default(),
                 limits,
                 shutdown: parts.shutdown,
                 metrics: metrics::AcquireMetrics::new(provider),
@@ -194,6 +207,7 @@ impl LoreCausalLockService {
     where
         S: Stream<Item = Result<lock_v1::AcquireRequest, Status>> + Send + Unpin + 'static,
     {
+        let request = acquire::with_lock_hook(request, &self.shared.hook_dispatcher);
         acquire::handler(self.shared.clone(), request).await
     }
 

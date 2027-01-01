@@ -241,6 +241,11 @@ pub mod lock_service_client {
     )]
     use tonic::codegen::*;
     use tonic::codegen::http::Uri;
+    /// Every RPC fails with `UNAVAILABLE`, which a client retries, when the server's
+    /// lock store can't be reached, doesn't answer in time or fails on its side. The
+    /// status details then carry a `google.rpc.ErrorInfo` with `domain`
+    /// `lore.error.v1` and `reason` `ERROR_REASON_LOCK_STORE_UNAVAILABLE`, as
+    /// `lore/error/v1/error.proto` defines it.
     #[derive(Debug, Clone)]
     pub struct LockServiceClient<T> {
         inner: tonic::client::Grpc<T>,
@@ -386,7 +391,12 @@ pub mod lock_service_client {
                 .insert(GrpcMethod::new("urc.lock.LockService", "Status"));
             self.inner.unary(req, path, codec).await
         }
-        /// Unlocks resources, no-ops if no lock exists
+        /// Releases the locks held on the resources, and answers the resources whose
+        /// lock it released. Fails with NOT_FOUND where none of them has a lock, and
+        /// with FAILED_PRECONDITION, releasing none, where another user holds one when
+        /// the server checks it, unless the caller is an owner or admin of the
+        /// repository. A lock another user takes on a resource the server found without
+        /// one is left alone and left out of the answer
         pub async fn unlock(
             &mut self,
             request: impl tonic::IntoRequest<super::UnlockRequest>,
@@ -463,7 +473,12 @@ pub mod lock_service_server {
             &self,
             request: tonic::Request<super::StatusRequest>,
         ) -> std::result::Result<tonic::Response<super::StatusResponse>, tonic::Status>;
-        /// Unlocks resources, no-ops if no lock exists
+        /// Releases the locks held on the resources, and answers the resources whose
+        /// lock it released. Fails with NOT_FOUND where none of them has a lock, and
+        /// with FAILED_PRECONDITION, releasing none, where another user holds one when
+        /// the server checks it, unless the caller is an owner or admin of the
+        /// repository. A lock another user takes on a resource the server found without
+        /// one is left alone and left out of the answer
         async fn unlock(
             &self,
             request: tonic::Request<super::UnlockRequest>,
@@ -477,6 +492,11 @@ pub mod lock_service_server {
             tonic::Status,
         >;
     }
+    /// Every RPC fails with `UNAVAILABLE`, which a client retries, when the server's
+    /// lock store can't be reached, doesn't answer in time or fails on its side. The
+    /// status details then carry a `google.rpc.ErrorInfo` with `domain`
+    /// `lore.error.v1` and `reason` `ERROR_REASON_LOCK_STORE_UNAVAILABLE`, as
+    /// `lore/error/v1/error.proto` defines it.
     #[derive(Debug)]
     pub struct LockServiceServer<T> {
         inner: Arc<T>,

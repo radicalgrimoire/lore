@@ -65,6 +65,27 @@ pub struct LoreBranchCreateArgs {
 /// keeps its scope. The branch's local metadata records a named scope, and the push that creates or
 /// restores the branch on the remote names it.
 ///
+/// The call also creates the branch in each linked repository, except those linked with
+/// `disable_branching` set and those that refuse the caller. Where the pins to start it at there
+/// diverged, the remote lacks the revision it would start at or, as far as the local store knows,
+/// one below it, or the branch couldn't hold an uncommitted change below a link, it fails with
+/// `InvalidArguments` and creates no branch. The branch is created in the layers last: where that
+/// fails, the repository already has the branch, and a forced call has replaced the old one.
+///
+/// Where the call finds a branch with the name, it fails with `BranchAlreadyExists`, unless the
+/// global `force` argument is set. It then checks the linked repositories as above, but not those
+/// of layers, before it archives anything. It archives the branch with the name, in the local store
+/// and, where it can, on the remote, and creates the new one. Where the archive fails and the name
+/// is still taken, the call creates no branch and fails with the archive's failure, the local
+/// store's where both failed: `DeleteProtected`, `DeleteDefault` or `DeleteCurrent` for a branch no
+/// archive takes, or the error of the local store or the remote. Where the remote's archive fails
+/// and the name is free, as where the remote can't be reached, the call creates the branch, and the
+/// remote may keep the old one. A forced call can still fail with `BranchAlreadyExists`, as where
+/// `id` names a live branch of another name, or where no archive failed and another branch took the
+/// name meanwhile.
+///
+/// Warns, in a log event, of each edited file whose lock the branch it leaves holds for the caller.
+///
 /// # Events
 ///
 /// ## Standard Events
@@ -81,6 +102,7 @@ pub struct LoreBranchCreateArgs {
 ///
 /// | Event | Description |
 /// |-------|-------------|
+/// | [`LoreEvent::BranchArchive`](crate::interface::LoreEvent::BranchArchive) | Emitted by a forced create once the local archive succeeds, before the branch is created or the call fails; `local` and `remote` tell where the archive is known to have reached the branch |
 /// | [`LoreEvent::BranchCreate`](crate::interface::LoreEvent::BranchCreate) | Emitted when the branch has been successfully created, includes branch name and id |
 /// | [`LoreEvent::BranchScope`](crate::interface::LoreEvent::BranchScope) | Emitted after a create that doesn't restore the branch, with the scope it is created in or inherits, unless the local store fails to read the scope it inherits |
 ///
@@ -1113,6 +1135,8 @@ pub struct LoreBranchSwitchArgs {
 
 /// Switches the working directory to a different branch or revision.
 ///
+/// Warns, in a log event, of each edited file whose lock the branch it leaves holds for the caller.
+///
 /// # Events
 ///
 /// ## Standard Events
@@ -1701,7 +1725,7 @@ async fn resolve_branch_id_or_current(
 
     match branch::resolve_stacked_in_debug(repository, branch).await {
         Ok(status) => Ok(status.id),
-        Err(err) if lore_base::error::is_refusal(&err) => Err(err).forward_any("resolving branch"),
+        Err(err) if !err.is_branch_not_found() => Err(err).forward_any("resolving branch"),
         Err(_err) => Err(BranchMetadataError::from(
             lore_base::error::InvalidArguments {
                 reason: format!("branch '{branch}' not found"),

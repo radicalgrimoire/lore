@@ -49,6 +49,10 @@ pub enum ConfirmReply {
     DropAfterNotTaken,
     /// It fails the stream with `UNAVAILABLE` and holds nothing.
     DropWithoutHolding,
+    /// It fails the stream as one whose lock store is unavailable and holds nothing.
+    Outage,
+    /// It fails the stream with `INTERNAL` and holds nothing.
+    Fail,
     /// It fails the stream with `FAILED_PRECONDITION` and `ERROR_REASON_BRANCH_MOVED`, and holds
     /// nothing.
     BranchMoved,
@@ -97,14 +101,17 @@ type Held = HashMap<(RepositoryId, Bytes), Bytes>;
 /// `Release` releases only that user's, and it refuses `ForceRelease` when told to, as for a caller
 /// with neither `Owner` nor `Admin`. Its original service holds the lock on each path it is asked
 /// to lock, answering those it didn't hold, and gives up each it is asked to unlock, answering
-/// those it held. It refuses a lock request with the status the test sets once it has answered the
-/// number the test lets through, or when the request names the path the test sets, throttles the
-/// next unlock requests the test names, and fails every unlock request, or each that names the path
-/// the test sets. It counts its requests. Its `Status` reads one scope a stream, and its `Release`
-/// and `Renew` one branch, as [`stream_key`] reads them. Its `Release` answers each request's
-/// entries last first. It cuts a `Release` short, leaves a `Release` or `ForceRelease` open after
-/// its first answer, and replaces a result at a confirm when told to, and it records each `Query`
-/// request.
+/// those it held, or `NOT_FOUND` where it held none. It refuses a lock request with the status the
+/// test sets once it has answered the number the test lets through, or when the request names the
+/// path the test sets, fails every unlock request, each that names the path the test sets, or the
+/// next one, and loses the answer of the next one that releases a lock. It counts its requests. Its
+/// `Status` reads one scope a stream, and its `Release` and `Renew` one branch, as [`stream_key`]
+/// reads them. Its `Renew` renews that user's locks until [`RENEWED_UNTIL`], first dropping the
+/// lock the test names and leaving out the file it sets, or fails for the repository the test sets.
+/// Its `Release` answers each request's entries last first. It cuts a `Release` short, leaves a
+/// `Release` or `ForceRelease` open after its first answer, and replaces a result at a confirm when
+/// told to, it records each `Query` request, and it fails every request of both services with the
+/// status the test sets.
 #[derive(Default)]
 pub struct ScriptedLockServer {
     outcomes: Mutex<HashMap<Bytes, v1::EntryResult>>,
@@ -120,8 +127,9 @@ pub struct ScriptedLockServer {
     serving_scope: Mutex<Option<Bytes>>,
     legacy_held: Mutex<HashSet<String>>,
     legacy_owners: Mutex<Vec<String>>,
-    legacy_unlocks_throttled: Mutex<usize>,
     legacy_unlocks_failing: Mutex<Option<(Option<String>, Status)>>,
+    legacy_unlock_answer_lost: Mutex<Option<Status>>,
+    legacy_unlock_failing_once: Mutex<Option<Status>>,
     legacy_locks: Mutex<usize>,
     legacy_unlocks: Mutex<usize>,
     withholding: std::sync::atomic::AtomicBool,
@@ -132,6 +140,8 @@ pub struct ScriptedLockServer {
     unconfirmed: Mutex<Vec<Bytes>>,
     unmoved: Mutex<Vec<Bytes>>,
     failing_status: std::sync::atomic::AtomicBool,
+    failing: Mutex<Option<Status>>,
+    failed: std::sync::atomic::AtomicUsize,
     cutting_force_release: Mutex<Option<Status>>,
     cutting_release: Mutex<Option<Status>>,
     on_cut: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -149,8 +159,26 @@ pub struct ScriptedLockServer {
     handing_over: Mutex<Option<(Bytes, Bytes, String)>>,
     throttling: std::sync::atomic::AtomicBool,
     renewals: Mutex<Vec<v1::RenewRequest>>,
+    failing_renewals_of: Mutex<Option<(RepositoryId, Status)>>,
+    gone_at_renewal: Mutex<Option<(RepositoryId, Bytes)>>,
+    unanswered_renewal: Mutex<Option<Bytes>>,
+    lacking_branch: Mutex<Option<Bytes>>,
     handing_over_at_force: Mutex<Option<(usize, Bytes, Bytes, String)>>,
+    legacy_holders: Mutex<HashMap<String, String>>,
+    legacy_statuses: Mutex<usize>,
+    legacy_statuses_failing: Mutex<Option<(String, Status)>>,
+    statuses_gathering: Mutex<Option<Arc<tokio::sync::Barrier>>>,
 }
+
+/// When a lock a [`ScriptedLockServer`] renews expires, in Unix milliseconds.
+pub const RENEWED_UNTIL: u64 = 1_800_000_000_000;
+
+/// When each lock a `Query` or a `Status` answers expires.
+pub const HELD_UNTIL: u64 = RENEWED_UNTIL - 1_000;
+
+/// The user a call comes from, in place of the one the server serves as.
+#[derive(Clone, Copy)]
+struct CallFrom(&'static str);
 
 fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -250,6 +278,33 @@ impl ScriptedLockServer {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Answers each causal `Status` stream only once `count` of them have opened, so that streams
+    /// that wait for one another never end.
+    pub fn gather_statuses(&self, count: usize) {
+        *locked(&self.statuses_gathering) = Some(Arc::new(tokio::sync::Barrier::new(count)));
+    }
+
+    /// Fails every request of both lock services with `status` from now on.
+    pub fn fail_requests(&self, status: Status) {
+        *locked(&self.failing) = Some(status);
+    }
+
+    /// How many requests [`Self::fail_requests`] failed.
+    pub fn failed_requests(&self) -> usize {
+        self.failed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// `request`, failed as [`Self::fail_requests`] says.
+    #[allow(clippy::result_large_err)]
+    fn admit(&self, request: Request<()>) -> Result<Request<()>, Status> {
+        let Some(status) = locked(&self.failing).clone() else {
+            return Ok(request);
+        };
+        self.failed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(status)
+    }
+
     /// Ends the next `ForceRelease` with `status` after the message of the first file it releases,
     /// as a connection that drops part way does with `UNAVAILABLE`.
     pub fn cut_next_force_release(&self, status: Status) {
@@ -268,6 +323,36 @@ impl ScriptedLockServer {
     pub fn throttle_next_answers(&self) {
         self.throttling
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Fails every `Renew` for `repository` with `status`.
+    pub fn fail_renewals_of(&self, repository: RepositoryId, status: Status) {
+        *locked(&self.failing_renewals_of) = Some((repository, status));
+    }
+
+    /// Drops the lock on `file_id` of `repository` as the next `Renew` arrives, as one that expires
+    /// after a `Query` listed it does.
+    pub fn drop_at_renewal(&self, repository: RepositoryId, file_id: impl Into<Bytes>) {
+        *locked(&self.gone_at_renewal) = Some((repository, file_id.into()));
+    }
+
+    /// Refuses every `Renew` and `Query` naming `branch` with `NOT_FOUND`, as a server without the
+    /// branch does.
+    pub fn lack_branch(&self, branch: Bytes) {
+        *locked(&self.lacking_branch) = Some(branch);
+    }
+
+    /// Fails where the test had the server lack `branch`.
+    fn having_branch(&self, branch: &Bytes) -> Result<(), Status> {
+        if locked(&self.lacking_branch).as_ref() == Some(branch) {
+            return Err(Status::not_found("no such branch"));
+        }
+        Ok(())
+    }
+
+    /// Leaves the file `file_id` out of the answers of every `Renew`.
+    pub fn leave_renewal_unanswered(&self, file_id: impl Into<Bytes>) {
+        *locked(&self.unanswered_renewal) = Some(file_id.into());
     }
 
     /// Every `Renew` request so far.
@@ -366,6 +451,23 @@ impl ScriptedLockServer {
         locked(&self.legacy_held).insert(path.to_owned());
     }
 
+    /// Holds the lock of the original service on `path` for the user `owner`, as its `Status`
+    /// answers. It answers a lock held for no user the test names as the caller's.
+    pub fn hold_legacy_for(&self, path: &str, owner: &str) {
+        locked(&self.legacy_holders).insert(path.to_owned(), owner.to_owned());
+        self.hold_legacy(path);
+    }
+
+    /// Fails with `status` each `Status` request of the original service that names `path`.
+    pub fn fail_legacy_statuses_of(&self, path: &str, status: Status) {
+        *locked(&self.legacy_statuses_failing) = Some((path.to_owned(), status));
+    }
+
+    /// How many `Status` requests the original service answered or failed.
+    pub fn legacy_statuses(&self) -> usize {
+        *locked(&self.legacy_statuses)
+    }
+
     /// The paths the original service holds the lock on, sorted.
     pub fn legacy_held(&self) -> Vec<String> {
         let mut held = Vec::from_iter(locked(&self.legacy_held).iter().cloned());
@@ -379,12 +481,6 @@ impl ScriptedLockServer {
         locked(&self.legacy_owners).clone()
     }
 
-    /// Throttles the next `count` unlock requests of the original service, with
-    /// `RESOURCE_EXHAUSTED` and no reason.
-    pub fn throttle_legacy_unlocks(&self, count: usize) {
-        *locked(&self.legacy_unlocks_throttled) = count;
-    }
-
     /// Fails every unlock request of the original service with `status`, releasing nothing.
     pub fn fail_legacy_unlocks(&self, status: Status) {
         *locked(&self.legacy_unlocks_failing) = Some((None, status));
@@ -394,6 +490,17 @@ impl ScriptedLockServer {
     /// releasing nothing it names.
     pub fn fail_legacy_unlocks_of(&self, path: &str, status: Status) {
         *locked(&self.legacy_unlocks_failing) = Some((Some(path.to_owned()), status));
+    }
+
+    /// Fails the next unlock request of the original service with `status`, releasing nothing.
+    pub fn fail_next_legacy_unlock(&self, status: Status) {
+        *locked(&self.legacy_unlock_failing_once) = Some(status);
+    }
+
+    /// Answers the next unlock request of the original service that releases a lock with `status`,
+    /// as where its answer is lost.
+    pub fn lose_next_legacy_unlock_answer(&self, status: Status) {
+        *locked(&self.legacy_unlock_answer_lost) = Some(status);
     }
 
     /// Holds the lock on `file_id` of `repository` for `branch`.
@@ -490,7 +597,26 @@ impl ScriptedLockServer {
     /// A gRPC lock client for `repository` over the server, served on a loopback listener for the
     /// rest of the test.
     pub async fn lock(self: &Arc<Self>, repository: RepositoryId) -> Arc<dyn Lock> {
-        let address = self.serve();
+        self.connect(repository, None).await
+    }
+
+    /// [`Self::lock`], whose every `Release` comes from the user `caller`, whoever the server
+    /// serves as.
+    pub async fn lock_as(
+        self: &Arc<Self>,
+        repository: RepositoryId,
+        caller: &'static str,
+    ) -> Arc<dyn Lock> {
+        self.connect(repository, Some(CallFrom(caller))).await
+    }
+
+    /// The client [`Self::lock`] answers, whose calls carry `from`.
+    async fn connect(
+        self: &Arc<Self>,
+        repository: RepositoryId,
+        from: Option<CallFrom>,
+    ) -> Arc<dyn Lock> {
+        let address = self.serve(from);
         let connection = crate::grpc::connect(Weak::new(), &format!("http://{address}"), false)
             .await
             .expect("connect to the lock server");
@@ -506,15 +632,27 @@ impl ScriptedLockServer {
     }
 
     /// Serves both lock services on a loopback listener for the rest of the test, in a task of
-    /// the process rather than of a call, and returns its address.
-    fn serve(self: &Arc<Self>) -> SocketAddr {
+    /// the process rather than of a call, each call carrying `from`, and returns its address.
+    fn serve(self: &Arc<Self>, from: Option<CallFrom>) -> SocketAddr {
         let incoming = TcpIncoming::bind("127.0.0.1:0".parse().expect("the loopback address"))
             .expect("bind a loopback listener");
         let address = incoming.local_addr().expect("the listener's address");
+        let (causal, original) = (self.clone(), self.clone());
         lore_base::lore_spawn_nocontext!(
             tonic::transport::Server::builder()
-                .add_service(CausalLockServiceServer::new(Serving(self.clone())))
-                .add_service(LegacyLockServiceServer::new(Serving(self.clone())))
+                .add_service(CausalLockServiceServer::with_interceptor(
+                    Serving(self.clone()),
+                    move |mut request: Request<()>| {
+                        if let Some(from) = from {
+                            request.extensions_mut().insert(from);
+                        }
+                        causal.admit(request)
+                    },
+                ))
+                .add_service(LegacyLockServiceServer::with_interceptor(
+                    Serving(self.clone()),
+                    move |request| original.admit(request),
+                ))
                 .serve_with_incoming(incoming)
         );
         address
@@ -642,6 +780,8 @@ impl ScriptedLockServer {
             ConfirmReply::DropAfterHolding
             | ConfirmReply::DropAfterNotTaken
             | ConfirmReply::DropWithoutHolding => Err(Status::unavailable("going away")),
+            ConfirmReply::Outage => Err(lock_store_unavailable()),
+            ConfirmReply::Fail => Err(Status::internal("the confirm fails")),
             ConfirmReply::BranchMoved => Err(branch_moved()),
         };
         let _ = responses.send(answer).await;
@@ -802,6 +942,17 @@ pub fn branch_moved() -> Status {
     )
 }
 
+/// The failure of a request whose lock store is unavailable, as Lore Server encodes it.
+pub fn lock_store_unavailable() -> Status {
+    refusal(
+        tonic::Code::Unavailable,
+        "the lock store is unavailable",
+        lore_proto::lore::error::v1::ErrorReason::LockStoreUnavailable,
+        lore_proto::lore::error::v1::LORE_ERROR_DOMAIN,
+        HashMap::new(),
+    )
+}
+
 /// The branch or scope of a stream whose requests name one, as `lock.proto` documents it: the first
 /// request names it in `named`, kept in `key`, and a later one names it again or leaves `named`
 /// empty. Another one, or none in the first request, ends the stream with `INVALID_ARGUMENT`.
@@ -855,16 +1006,32 @@ impl CausalLockService for Serving {
         &self,
         request: Request<Streaming<v1::RenewRequest>>,
     ) -> Result<Response<Self::RenewStream>, Status> {
+        let repository = repository_of(&request);
+        if let Some((failing, status)) = &*locked(&self.0.failing_renewals_of)
+            && *failing == repository
+        {
+            return Err(status.clone());
+        }
+        if let Some(gone) = locked(&self.0.gone_at_renewal).take() {
+            locked(&self.0.held).remove(&gone);
+        }
         let mut requests = request.into_inner();
         let mut answers = Vec::new();
         let mut branch = None;
         while let Some(renew) = requests.next().await {
             let renew = renew?;
-            stream_key(&mut branch, &renew.branch, "branch")?;
+            let holder = stream_key(&mut branch, &renew.branch, "branch")?;
+            self.0.having_branch(&holder)?;
             for file_id in &renew.file_ids {
+                if locked(&self.0.unanswered_renewal).as_ref() == Some(file_id) {
+                    continue;
+                }
+                let key = (repository, file_id.clone());
+                let held = locked(&self.0.held).get(&key) == Some(&holder)
+                    && self.0.owner_of(&key) == *locked(&self.0.caller);
                 answers.push(v1::RenewResponse {
                     file_id: file_id.clone(),
-                    expires_at: 1,
+                    expires_at: if held { RENEWED_UNTIL } else { 0 },
                 });
             }
             locked(&self.0.renewals).push(renew);
@@ -877,6 +1044,10 @@ impl CausalLockService for Serving {
         request: Request<Streaming<v1::ReleaseRequest>>,
     ) -> Result<Response<Self::ReleaseStream>, Status> {
         let repository = repository_of(&request);
+        let caller = match request.extensions().get::<CallFrom>() {
+            Some(CallFrom(caller)) => (*caller).to_owned(),
+            None => locked(&self.0.caller).clone(),
+        };
         if let Some((file_id, branch, owner)) = locked(&self.0.handing_over).take() {
             self.0.hold_for(repository, file_id, branch, &owner);
         }
@@ -888,7 +1059,6 @@ impl CausalLockService for Serving {
             let release = release?;
             let holder = stream_key(&mut branch, &release.branch, "branch")?;
             let mut held = locked(&self.0.held);
-            let caller = locked(&self.0.caller).clone();
             for entry in release.entries.iter().rev() {
                 let key = (repository, entry.file_id.clone());
                 let released = held.get(&key) == Some(&holder) && self.0.owner_of(&key) == caller;
@@ -927,6 +1097,10 @@ impl CausalLockService for Serving {
         {
             return Err(Status::unavailable("status is failing"));
         }
+        let gathering = locked(&self.0.statuses_gathering).clone();
+        if let Some(gathering) = gathering {
+            gathering.wait().await;
+        }
         let repository = repository_of(&request);
         let mut requests = request.into_inner();
         let mut answers = Vec::new();
@@ -940,6 +1114,7 @@ impl CausalLockService for Serving {
                 answers.push(v1::StatusResponse {
                     file_id: file_id.clone(),
                     confirmed: holder.is_some() && !unconfirmed,
+                    expires_at: if holder.is_some() { HELD_UNTIL } else { 0 },
                     holder_owner: holder
                         .as_ref()
                         .map_or_default(|_| self.0.owner_of(&(repository, file_id.clone()))),
@@ -958,6 +1133,7 @@ impl CausalLockService for Serving {
     ) -> Result<Response<Self::QueryStream>, Status> {
         let repository = repository_of(&request);
         let query = request.into_inner();
+        self.0.having_branch(&query.branch)?;
         locked(&self.0.queries).push(query.clone());
         let scope_id = locked(&self.0.serving_scope)
             .clone()
@@ -974,6 +1150,7 @@ impl CausalLockService for Serving {
                 scope_id: scope_id.clone(),
                 holder: branch.clone(),
                 holder_owner: self.0.owner_of(key),
+                expires_at: HELD_UNTIL,
                 ..v1::QueryResponse::default()
             })
             .collect();
@@ -1111,9 +1288,33 @@ impl LegacyLockService for Serving {
 
     async fn status(
         &self,
-        _request: Request<legacy::StatusRequest>,
+        request: Request<legacy::StatusRequest>,
     ) -> Result<Response<legacy::StatusResponse>, Status> {
-        Ok(Response::new(legacy::StatusResponse::default()))
+        *locked(&self.0.legacy_statuses) += 1;
+        let resources = request.into_inner().resources;
+        if let Some((path, status)) = &*locked(&self.0.legacy_statuses_failing)
+            && resources
+                .iter()
+                .any(|resource| resource.description == *path)
+        {
+            return Err(status.clone());
+        }
+        let held = locked(&self.0.legacy_held);
+        let holders = locked(&self.0.legacy_holders);
+        let caller = locked(&self.0.caller);
+        let locks = resources
+            .into_iter()
+            .filter(|resource| held.contains(&resource.description))
+            .map(|resource| legacy::Lock {
+                owner: holders
+                    .get(&resource.description)
+                    .unwrap_or(&caller)
+                    .clone(),
+                resource: Some(resource),
+                locked_at: None,
+            })
+            .collect();
+        Ok(Response::new(legacy::StatusResponse { locks }))
     }
 
     async fn unlock(
@@ -1132,19 +1333,21 @@ impl LegacyLockService for Serving {
         {
             return Err(status.clone());
         }
-        {
-            let mut throttled = locked(&self.0.legacy_unlocks_throttled);
-            if *throttled > 0 {
-                *throttled -= 1;
-                return Err(Status::resource_exhausted("the test throttles this unlock"));
-            }
+        if let Some(status) = locked(&self.0.legacy_unlock_failing_once).take() {
+            return Err(status);
         }
         let mut held = locked(&self.0.legacy_held);
         let resources = request
             .resources
             .into_iter()
             .filter(|resource| held.remove(&resource.description))
-            .collect();
+            .collect::<Vec<_>>();
+        if resources.is_empty() {
+            return Err(Status::not_found("none of the resources has a lock"));
+        }
+        if let Some(status) = locked(&self.0.legacy_unlock_answer_lost).take() {
+            return Err(status);
+        }
         Ok(Response::new(legacy::UnlockResponse { resources }))
     }
 

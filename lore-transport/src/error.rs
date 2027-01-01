@@ -191,8 +191,36 @@ impl From<ProtocolError> for ScopeRequestError {
     }
 }
 
-/// The failures of a request to the causal lock service: those of any call, an argument the
-/// service refuses, and an acquisition whose branch moved on a file it reserved.
+/// The failures of a request to the original lock service: those of any call, and a lock store the
+/// remote can't use.
+#[error_set(clone)]
+pub enum OriginalLockError {
+    Cancelled,
+    Disconnected,
+    SlowDown,
+    NotAuthorized,
+    NotAuthenticated,
+    Maintenance,
+    NotFound,
+    AddressNotFound,
+    NoRemote,
+    NotSupported,
+    Oversized,
+    Unavailable,
+}
+
+impl From<ProtocolError> for OriginalLockError {
+    #[track_caller]
+    fn from(err: ProtocolError) -> Self {
+        let Err(err) =
+            Err::<Infallible, _>(err).forward::<Self>("calling the original lock service");
+        err
+    }
+}
+
+/// The failures of a request to the causal lock service: those of any call, a lock store the
+/// remote can't use, an argument the service refuses, and an acquisition whose branch moved on a
+/// file it reserved.
 #[error_set(clone)]
 pub enum CausalLockError {
     Cancelled,
@@ -206,6 +234,7 @@ pub enum CausalLockError {
     NoRemote,
     NotSupported,
     Oversized,
+    Unavailable,
     InvalidArguments,
     BranchAdvanced,
 }
@@ -221,6 +250,25 @@ impl From<ProtocolError> for CausalLockError {
 /// The `lore.error.v1.ErrorReason` [`lore_error_info`] reads from `status`.
 fn lore_error_reason(status: &tonic::Status) -> Option<lore_proto::lore::error::v1::ErrorReason> {
     lore_error_info(status).map(|(reason, _)| reason)
+}
+
+/// Whether `status` says the remote's lock store is unavailable: `UNAVAILABLE` with a reason of
+/// `ERROR_REASON_LOCK_STORE_UNAVAILABLE`, which a dropped connection doesn't carry.
+fn lock_store_unavailable(status: &tonic::Status) -> bool {
+    status.code() == tonic::Code::Unavailable
+        && lore_error_reason(status)
+            == Some(lore_proto::lore::error::v1::ErrorReason::LockStoreUnavailable)
+}
+
+/// The error of a request to the original lock service the remote answered with `status`: an
+/// unavailable lock store ([`lock_store_unavailable`]) is `Unavailable`, and every other status
+/// maps as any call's does.
+#[lore_macro::test_pub]
+pub(crate) fn original_lock_error(status: tonic::Status) -> OriginalLockError {
+    if lock_store_unavailable(&status) {
+        return with_remote_reason(OriginalLockError::from(Unavailable), &status);
+    }
+    OriginalLockError::from(ProtocolError::from(status))
 }
 
 /// The error of an acquisition the lock service refused past `cap` entries.
@@ -266,9 +314,11 @@ pub fn entry_cap(status: &tonic::Status) -> Option<Result<u32, ProtocolError>> {
 ///
 /// `INVALID_ARGUMENT` is `InvalidArguments` with the remote's reason. `DEADLINE_EXCEEDED`,
 /// the server's idle timeout or an acquisition's reservation deadline, is `Disconnected`, as the
-/// call has ended and the same request on a new call can succeed. `PERMISSION_DENIED`, a throttle's
-/// `RESOURCE_EXHAUSTED`, `UNAVAILABLE` and every other status map as any call's does. A refusal at
-/// the entry cap never reaches this map: `AcquireFailure` and `handle_error` read it first.
+/// call has ended and the same request on a new call can succeed. `UNAVAILABLE` for an unavailable
+/// lock store ([`lock_store_unavailable`]) is `Unavailable`. `PERMISSION_DENIED`, a throttle's
+/// `RESOURCE_EXHAUSTED`, any other `UNAVAILABLE` and every other status map as any call's does. A
+/// refusal at the entry cap never reaches this map: `AcquireFailure` and `handle_error` read it
+/// first.
 #[lore_macro::test_pub]
 pub(crate) fn causal_lock_error(status: tonic::Status) -> CausalLockError {
     use lore_proto::lore::error::v1::ErrorReason;
@@ -298,6 +348,9 @@ pub(crate) fn causal_lock_error(status: tonic::Status) -> CausalLockError {
         }),
         tonic::Code::DeadlineExceeded => {
             with_remote_reason(CausalLockError::from(Disconnected), &status)
+        }
+        _ if lock_store_unavailable(&status) => {
+            with_remote_reason(CausalLockError::from(Unavailable), &status)
         }
         _ => CausalLockError::from(ProtocolError::from(status)),
     }
@@ -335,14 +388,30 @@ impl From<tonic::Status> for ProtocolError {
 
 /// The hyper errors in the source chain of `status`.
 pub(crate) fn hyper_errors(status: &tonic::Status) -> impl Iterator<Item = &hyper::Error> {
+    causes(status).filter_map(|error| error.downcast_ref::<hyper::Error>())
+}
+
+/// The errors `status` was made from, the one it wraps first.
+fn causes(status: &tonic::Status) -> impl Iterator<Item = &(dyn std::error::Error + 'static)> {
     std::iter::successors(std::error::Error::source(status), |&error| error.source())
-        .filter_map(|error| error.downcast_ref::<hyper::Error>())
 }
 
 /// Whether hyper cancelled the call `status` reports before handing it to a connection, as it does
 /// for a call queued on a connection that closes before taking it.
 fn cancelled_unsent(status: &tonic::Status) -> bool {
     hyper_errors(status).any(hyper::Error::is_canceled)
+}
+
+/// Whether the remote may have carried out the call `status` reports as failed: not where the
+/// connection couldn't be made, or closed before it took the call, nor where the remote answered
+/// that it throttled the call. An answer of the remote's wraps no error, and a stream reset does.
+#[lore_macro::test_pub]
+pub(crate) fn may_have_run(status: &tonic::Status) -> bool {
+    let throttled =
+        status.code() == tonic::Code::ResourceExhausted && causes(status).next().is_none();
+    !throttled
+        && !cancelled_unsent(status)
+        && !causes(status).any(<dyn std::error::Error>::is::<tonic::ConnectError>)
 }
 
 /// The error of a branch push the remote answered with `status`: `FAILED_PRECONDITION` with the

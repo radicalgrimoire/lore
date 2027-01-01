@@ -8,11 +8,13 @@ use serde::Serialize;
 use crate::auth;
 use crate::branch;
 use crate::errors::*;
+use crate::filter::FilterMode;
 use crate::interface::LoreString;
 use crate::lock::causal_client;
 use crate::lock::causal_client::LockSurface;
 use crate::lock::causal_client::lock_surface;
 use crate::lock::causal_client::route;
+use crate::lock::util::lock_path_filters;
 use crate::lock::util::lock_path_node;
 use crate::lock::util::lock_tree;
 use crate::lore::BranchId;
@@ -34,6 +36,7 @@ pub enum QueryError {
     Disconnected,
     InvalidArguments,
     SlowDown,
+    Unavailable,
     NotAuthorized,
     NotAuthenticated,
     Maintenance,
@@ -75,6 +78,9 @@ pub struct LoreLockFileQueryEventData {
     pub owner: LoreString,
     /// Lock acquisition time in milliseconds since the Unix epoch, or zero if unavailable.
     pub locked_at: u64,
+    /// When the lock expires, in milliseconds since the Unix epoch, or zero if unavailable: a lock
+    /// of a server that doesn't serve causal locks doesn't expire.
+    pub expires_at: u64,
 }
 
 /// Reports the locks the remote holds on `options.branch`, filtered by owner or by path, through
@@ -133,7 +139,7 @@ pub async fn query(
             let (state, current_branch) = lock_tree(&repository)
                 .await
                 .forward_any::<QueryError>("Failed to deserialize state")?;
-            if lock_path_node(&repository, &state, &relative_path, false)
+            if lock_path_node(&repository, &state, &relative_path, FilterMode::Full)
                 .await
                 .forward_any::<QueryError>("checking a lock path against the filter")?
                 .is_none()
@@ -177,6 +183,7 @@ pub async fn query(
                 branch: lock.resource.branch,
                 owner: lock.owner,
                 acquired_at: lock.locked_at,
+                expires_at: 0,
             })
             .collect(),
     );
@@ -263,7 +270,7 @@ async fn query_path(
         tree,
         branch.unwrap_or(current_branch),
         std::slice::from_ref(&path),
-        force,
+        lock_path_filters(force),
     )
     .await
     .forward_any::<QueryError>("resolving the file to query")?;

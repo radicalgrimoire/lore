@@ -70,6 +70,8 @@ use crate::interface::LoreBranchLocation;
 use crate::interface::LoreGlobalArgs;
 use crate::interface::LoreString;
 use crate::layer;
+use crate::lock::causal_client::moves;
+use crate::lock::causal_client::route::OwningRepository;
 use crate::lore::BranchId;
 use crate::lore::Context;
 use crate::lore::Hash;
@@ -880,7 +882,8 @@ pub struct RepositoryContext {
     holds_its_sessions: bool,
     /// The endpoint the session pool is resolved through in place of the connection, if set.
     endpoint: Option<Arc<RemoteEndpoint>>,
-    /// Set by [`Self::reading_remote_only()`] and [`Self::strict_local_reads()`].
+    /// Set by [`Self::new_server_context()`], [`Self::reading_remote_only()`] and
+    /// [`Self::strict_local_reads()`].
     pub(crate) local_reads: LocalReads,
     /// Set by [`Self::with_remote_trust`]; `None` leaves the trust of the remote to the call's
     /// globals.
@@ -1598,7 +1601,9 @@ impl RepositoryContext {
 
     /// Create a server-side repository context without filesystem provider.
     ///
-    /// Server contexts don't need filesystem access as they operate on stores directly.
+    /// Server contexts don't need filesystem access as they operate on stores directly. They tell a
+    /// failed read from content the store doesn't hold ([`Self::strict_local_reads`]), and so do
+    /// the contexts made from them.
     pub fn new_server_context(
         immutable_store: Arc<dyn ImmutableStore>,
         mutable_store: Arc<dyn MutableStore>,
@@ -1626,7 +1631,7 @@ impl RepositoryContext {
             session_pool: Default::default(),
             holds_its_sessions: false,
             endpoint: None,
-            local_reads: LocalReads::Probe,
+            local_reads: LocalReads::Strict,
             remote_trust: None,
             lazy_session: Default::default(),
         }
@@ -5132,6 +5137,10 @@ pub struct BranchSwitchOptions {
 /// the revision. Past the sync's check after its realize, or the bare switch's check, the records
 /// run with no cancel ([`no_cancel`]) to their end, each layer's switch included. The records of a
 /// branch the switch creates locally run with no cancel as well.
+///
+/// Once it has switched, it warns of each file whose uncommitted edit it carried and whose lock the
+/// branch it left holds for the caller ([`moves::warn_of_locks_left`]). It warns of none after a
+/// reset, which discards the edits.
 pub async fn branch_switch(
     repository: Arc<RepositoryContext>,
     token: &RepositoryWriteToken,
@@ -5144,7 +5153,7 @@ pub async fn branch_switch(
     let by_id = Context::from_str(&branch).is_ok();
     let branch = branch::resolve(repository.clone(), branch.as_str())
         .await
-        .forward::<RepositoryError>("Invalid branch")?;
+        .forward::<RepositoryError>("resolving branch")?;
 
     let branch_metadata = branch::metadata(repository.clone(), branch.id)
         .await
@@ -5200,6 +5209,12 @@ pub async fn branch_switch(
         branch::cache_name_mapping(repository.clone(), branch.id, branch_name).await;
     }
 
+    let carried = if options.reset || !moves::warns_of_locks_left(global) {
+        None
+    } else {
+        Box::pin(edits_carried_to(&repository, branch.id)).await
+    };
+
     if !options.bare {
         // Synchronize state to the current local branch latest
         let sync_options = SyncOptions {
@@ -5214,7 +5229,7 @@ pub async fn branch_switch(
     } else {
         check_cancelled()?;
     }
-    let _records = no_cancel();
+    let records = no_cancel();
 
     if !global.dry_run() {
         // A switch republishes the branch's own local tip; the sync above may have
@@ -5297,8 +5312,35 @@ pub async fn branch_switch(
         ),
     })
     .send();
+    drop(records);
+
+    if let Some((left, edited)) = carried {
+        Box::pin(moves::warn_of_locks_left(
+            &repository,
+            edited,
+            left,
+            branch.id,
+        ))
+        .await;
+    }
 
     Ok(branch_latest_local)
+}
+
+/// The branch the instance of `repository` is on, with the edits it holds there
+/// ([`moves::edits_on`]), where a switch to `branch` leaves it; `None` for the branch it is on, and
+/// where its anchor can't be read.
+async fn edits_carried_to(
+    repository: &Arc<RepositoryContext>,
+    branch: BranchId,
+) -> Option<(BranchId, Vec<OwningRepository>)> {
+    let (_, left) = crate::instance::load_current_anchor(repository)
+        .await
+        .ok()?;
+    if left == branch {
+        return None;
+    }
+    Some((left, moves::edits_on(repository, left).await))
 }
 
 /// [`branch_switch`] for cross-crate use.
@@ -5674,8 +5716,10 @@ async fn layer_branch_switch(
                 }
                 Err(err) if err.is_branch_already_exists() => {
                     // Name conflict — check if name maps to the same ID
-                    if let Ok(existing_id) =
-                        branch::load_name_to_id(layer_repository.clone(), branch_name).await
+                    if let Some(existing_id) =
+                        branch::find_name_id(layer_repository.clone(), branch_name)
+                            .await
+                            .forward::<RepositoryError>("looking up the branch name in the layer")?
                     {
                         if existing_id != branch_id {
                             // Different ID, generate unique name with suffix and retry
@@ -6040,15 +6084,21 @@ pub async fn metadata_swap_hash(
 }
 
 /// The repository's name, description, default branch and creation, read from the repository
-/// metadata blob `metadata` names, as [`RepositoryMetadata::from_metadata`] reads them.
+/// metadata blob `metadata` names, as [`RepositoryMetadata::from_metadata`] reads them. A blob that
+/// lacks one it requires, or holds it as something else, fails as [`Damaged`].
 pub async fn metadata(
     repository: Arc<RepositoryContext>,
     metadata: Hash,
 ) -> Result<RepositoryMetadata, RepositoryError> {
     let metadata = Metadata::deserialize(repository, metadata)
         .await
-        .forward::<RepositoryError>("Repository not found")?;
-    RepositoryMetadata::from_metadata(&metadata)
+        .forward::<RepositoryError>("reading the repository metadata")?;
+    RepositoryMetadata::from_metadata(&metadata).map_err(|err| {
+        RepositoryError::internal_with_context(
+            Damaged::caused_by(err),
+            "the repository metadata lacks a value it requires",
+        )
+    })
 }
 
 impl RepositoryMetadata {
@@ -6232,7 +6282,7 @@ pub async fn id_from_name(
         .read_mutable_store()
         .load(RepositoryId::default(), key, key_type)
         .await
-        .forward::<RepositoryError>("Repository not found")?;
+        .forward::<RepositoryError>("looking the repository's name up")?;
     Ok(RepositoryId::from(id.to_context()))
 }
 

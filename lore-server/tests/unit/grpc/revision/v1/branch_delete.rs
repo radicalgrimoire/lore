@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Epic Games, Inc.
 // SPDX-License-Identifier: MIT
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
+use lore_base::error::SlowDown;
 use lore_base::runtime::LORE_CONTEXT;
 use lore_proto::lore::revision::v1::BranchDeleteRequest;
 use lore_proto::lore::revision::v1::BranchDeleteResponse;
@@ -16,6 +19,11 @@ use lore_server::grpc::get_write_token;
 use lore_server::grpc::revision::v1::branch_delete::*;
 use lore_server::hooks::HookDispatcher;
 use lore_server::hooks::HookPoint;
+use lore_storage::StoreError;
+use lore_storage::test_util::HookedImmutableStore;
+use lore_storage::test_util::HookedStore;
+use lore_storage::test_util::ImmutableCall;
+use lore_storage::test_util::StoreCall;
 use lore_telemetry::InstrumentProvider;
 use lore_transport::grpc::REPOSITORY_ID_KEY;
 use mockall::predicate::eq;
@@ -24,6 +32,7 @@ use rand::random;
 use tonic::Request;
 
 use crate::notification::testing::MockNotificationSender;
+use crate::store::test_support::server_context;
 use crate::store::test_support::test_store_create;
 use crate::util::hook_recorder::Seen;
 use crate::util::hook_recorder::post_recording_dispatcher;
@@ -32,6 +41,7 @@ use crate::util::test_support::create_test_branch;
 use crate::util::test_support::drop_at_gated_load;
 use crate::util::test_support::gate_metadata_loads;
 use crate::util::test_support::stop_restore_after_claim;
+use crate::util::test_support::test_branch_mapping_key;
 use crate::util::test_support::wait_for_message;
 
 #[derive(Clone)]
@@ -195,6 +205,86 @@ mod direct_handling {
                 .await
                 .expect("the archived branch keeps its metadata");
             assert!(metadata.get_string(branch::RESTORING).is_err());
+        }))
+        .await;
+    }
+
+    /// A delete whose archive fails to read the branch's metadata key or the name's mapping answers
+    /// the retryable `RESOURCE_EXHAUSTED` where the store sheds the read and `INTERNAL` otherwise,
+    /// not that it deleted the branch, which stays live, and sends no notification. The handler's
+    /// own read of the metadata, before the archive, goes through.
+    #[tokio::test]
+    async fn a_failed_read_of_the_metadata_or_the_name_mapping_deletes_nothing() {
+        let repository = random::<RepositoryId>();
+        let branch_id = BranchId::from(uuid::Uuid::now_v7());
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        // No expectation is set, so a notification fails the test.
+        let notification_sender = Arc::new(MockNotificationSender::new());
+        let instrument_provider = TestInstrumentProvider {};
+
+        Box::pin(LORE_CONTEXT.scope(execution.clone(), async move {
+            let repository_context = Arc::new(RepositoryContext::new_server_context(
+                immutable_store.clone(),
+                mutable_store.clone(),
+                repository,
+                allow_all_repositories(),
+            ));
+            create_test_branch(repository_context.clone(), branch_id).await;
+            let (metadata_key, _) = branch::mutable_key(
+                repository_context.salt(),
+                branch::METADATA,
+                repository,
+                branch_id,
+            );
+
+            for (key, passes) in [(test_branch_mapping_key(), 0), (metadata_key, 1)] {
+                for (error, code) in [
+                    (StoreError::from(SlowDown), tonic::Code::ResourceExhausted),
+                    (
+                        StoreError::internal("injected read failure"),
+                        tonic::Code::Internal,
+                    ),
+                ] {
+                    let loads = AtomicUsize::new(0);
+                    let failing = HookedStore::wrap(
+                        mutable_store.clone(),
+                        move |call, loaded, _| {
+                            if call == StoreCall::Load
+                                && loaded == key
+                                && loads.fetch_add(1, Ordering::SeqCst) >= passes
+                            {
+                                return Err(error.clone());
+                            }
+                            Ok(())
+                        },
+                        None,
+                    );
+                    let status = handler(
+                        make_request(repository, branch_id),
+                        &crate::util::test_support::allow_all_authorizer(),
+                        immutable_store.clone(),
+                        failing,
+                        notification_sender.clone(),
+                        None,
+                        &None, /* no forwarded requests */
+                        &Arc::new(HookDispatcher::empty()),
+                        &instrument_provider,
+                    )
+                    .await
+                    .expect_err("a delete that can't read the branch fails");
+
+                    assert_eq!(status.code(), code, "{passes}: {status:?}");
+                }
+            }
+            assert_eq!(
+                branch::load_name_to_id_local(repository_context, "test-name")
+                    .await
+                    .ok(),
+                Some(branch_id),
+                "the branch keeps its name"
+            );
         }))
         .await;
     }
@@ -988,6 +1078,74 @@ mod forwarded_request {
 
             let ctx = crate::util::hook_recorder::next_context(&mut contexts).await;
             assert_eq!(ctx.user_agent(), Some("lore-cli/1.2"));
+        }))
+        .await;
+    }
+}
+
+/// A delete that fails to read the branch's metadata, or whose archive does once the handler has
+/// read it, answers the failure rather than a missing branch or the record of a deleted one, and
+/// the branch stays live.
+///
+/// The clock is paused, so a throttled read's back-off passes at once.
+#[tokio::test(start_paused = true)]
+async fn a_delete_that_fails_to_read_the_branch_answers_the_failure() {
+    let failed = StoreError::internal("a read the test fails");
+    let throttled = StoreError::from(SlowDown);
+    for (passing, failure, code) in [
+        (0, failed.clone(), tonic::Code::Internal),
+        (0, throttled.clone(), tonic::Code::ResourceExhausted),
+        (1, failed, tonic::Code::Internal),
+        (1, throttled, tonic::Code::ResourceExhausted),
+    ] {
+        let repository = random::<RepositoryId>();
+        let branch_id = BranchId::from(uuid::Uuid::now_v7());
+        let (immutable_store, mutable_store, execution) =
+            test_store_create().await.expect("Failed to create stores");
+
+        Box::pin(LORE_CONTEXT.scope(execution, async move {
+            let context =
+                server_context(immutable_store.clone(), mutable_store.clone(), repository);
+            create_test_branch(context.clone(), branch_id).await;
+            let metadata = branch::metadata_hash(context.clone(), branch_id)
+                .await
+                .expect("the branch has metadata");
+            let passing = AtomicUsize::new(passing);
+            let failing = HookedImmutableStore::wrap(immutable_store, move |call, _, address| {
+                if call == ImmutableCall::Get
+                    && address.hash == metadata
+                    && passing
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                            left.checked_sub(1)
+                        })
+                        .is_err()
+                {
+                    return Err(failure.clone());
+                }
+                Ok(())
+            });
+
+            let status = handler(
+                make_request(repository, branch_id),
+                &crate::util::test_support::allow_all_authorizer(),
+                failing,
+                mutable_store,
+                Arc::new(MockNotificationSender::new()),
+                None,
+                &None, /* no forwarded requests */
+                &Arc::new(HookDispatcher::empty()),
+                &TestInstrumentProvider {},
+            )
+            .await
+            .expect_err("the read fails");
+
+            assert_eq!(status.code(), code, "{status:?}");
+            assert_eq!(
+                branch::load_name_to_id_local(context, "test-name")
+                    .await
+                    .ok(),
+                Some(branch_id)
+            );
         }))
         .await;
     }

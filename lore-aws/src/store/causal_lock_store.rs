@@ -152,8 +152,6 @@ use crate::aws::dynamodb::QueryOutput;
 use crate::aws::dynamodb::UpdateItemOutput;
 use crate::aws::error::AwsCallError;
 use crate::aws::error::ErrorPayload;
-use crate::aws::error::Transient;
-use crate::aws::error::TransportError;
 use crate::aws::item::AttributeValue;
 use crate::aws::item::Blob;
 use crate::aws::item::ByteStr;
@@ -174,7 +172,7 @@ use crate::dynamodb::UpdateValues;
 use crate::dynamodb::ensure_cursor_advanced;
 use crate::store::lock_store::is_retried;
 use crate::store::lock_store::lock_failure;
-use crate::store::store_transient;
+use crate::store::maybe_applied;
 use crate::store::with_backoff;
 
 /// The table's partition key: the entry key, or a repository's backfill key.
@@ -385,6 +383,11 @@ const HELD_BY_OWNER: &str = "holder = :holder AND owner_id = :owner";
 const RELEASE_DELETE: &str =
     "holder = :holder AND attribute_not_exists(revision) AND attribute_not_exists(pending)";
 const RELEASE_OWNER_DELETE: &str = "holder = :holder AND owner_id = :owner AND \
+                                    attribute_not_exists(revision) AND \
+                                    attribute_not_exists(pending)";
+
+const TAKEN: &str = "#transaction = :transaction";
+const RELEASE_TAKEN_DELETE: &str = "#transaction = :transaction AND \
                                     attribute_not_exists(revision) AND \
                                     attribute_not_exists(pending)";
 
@@ -622,20 +625,13 @@ fn written(
 }
 
 /// Sets `unsure`, where given, where an attempt of the write may have applied unseen: where
-/// `answer` answers a resend after an attempt that got no answer, as the answer or the refusal of
-/// its condition says, or fails to refresh the credentials for one, where `answer` is a failure
-/// [`store_transient`] finds unavailable, or where the table's reply couldn't be decoded, which
-/// leaves the write's outcome unknown. The undecoded reply stays an internal failure for the
-/// write's back-off, which doesn't send it again.
+/// `answer` answers a resend after an attempt that got no answer, or is a failure that says so
+/// ([`maybe_applied`]). A reply that couldn't be decoded stays an internal failure for the write's
+/// back-off, which doesn't send it again.
 fn note_maybe_applied(answer: &Result<UpdateItemOutput, DynamoError>, unsure: Option<&AtomicBool>) {
     let maybe_applied = match answer {
         Ok(output) => output.resent,
-        Err(AwsError::Aws(AwsCallError::Service(error))) if error.resent => true,
-        Err(AwsError::Aws(
-            AwsCallError::Credentials { resent: true, .. }
-            | AwsCallError::Transport(TransportError::Protocol(_)),
-        )) => true,
-        Err(error) => store_transient(error) == Some(Transient::Unavailable),
+        Err(error) => maybe_applied(error),
     };
     if maybe_applied && let Some(unsure) = unsure {
         unsure.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1990,6 +1986,26 @@ impl DynamoDbCausalLockStore {
         })
     }
 
+    /// Releases `key`'s lock where `transaction` took it, confirmed or not.
+    async fn release_taken_one(
+        &self,
+        transaction: TransactionId,
+        key: &Hash,
+    ) -> Result<(), LockError> {
+        let values = ExprValues::from_iter([(":transaction", transaction_value(transaction))]);
+        self.table
+            .delete_or_remove(
+                &key_item(key),
+                guard(RELEASE_TAKEN_DELETE, names(), values),
+                |values| remove_lock(TAKEN, values),
+                SESSION_ATTRIBUTES,
+                |found| Ok(lock_session(found)?.is_some_and(|(found, _)| found == transaction)),
+                "releasing the locks a transaction took",
+            )
+            .await?
+            .1
+    }
+
     async fn conclude_one(
         &self,
         scope: ScopePrefix,
@@ -2526,6 +2542,23 @@ impl CausalLockStore for DynamoDbCausalLockStore {
                 )
                 .await
             })
+            .await
+    }
+
+    async fn release_taken(
+        &self,
+        transaction: TransactionId,
+        keys: &[FileKey],
+    ) -> Result<(), LockError> {
+        self.metrics
+            .timed(
+                Operation::ReleaseTaken,
+                each_bounded(
+                    keys,
+                    |file| self.release_taken_one(transaction, &file.key),
+                    |()| {},
+                ),
+            )
             .await
     }
 

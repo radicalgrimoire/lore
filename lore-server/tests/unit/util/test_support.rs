@@ -66,6 +66,11 @@ pub const PUSH_ANY: lore_server::grpc::handlers::branch_push::PushAccess =
         push_protected: true,
     };
 
+/// The key of the mapping of the name [`create_test_branch`] gives its branch.
+pub fn test_branch_mapping_key() -> Hash {
+    lore_storage::hash::hash_function_arg(repository::SALT_LORE, branch::ID, "test-name")
+}
+
 /// Creates the default branch with one revision, and `branch`, named `test-name`, off that
 /// revision, and answers the revision.
 pub async fn create_test_branch(
@@ -251,4 +256,19 @@ pub async fn stores_holding(
             .unwrap();
     }
     (immutable, mutable)
+}
+
+/// A catalog that lists the same repositories to every caller.
+pub struct FixedCatalog(pub Vec<RepositoryId>);
+
+#[async_trait::async_trait]
+impl lore_server::authnz::repository_catalog::RepositoryCatalog for FixedCatalog {
+    async fn list_repositories(
+        &self,
+        _token: Option<&lore_server::authnz::repository_authorizer::VerifiedToken<'_>>,
+        _page_size: Option<u32>,
+        _page_token: Option<&str>,
+    ) -> Result<(Vec<RepositoryId>, Option<String>), tonic::Status> {
+        Ok((self.0.clone(), None))
+    }
 }

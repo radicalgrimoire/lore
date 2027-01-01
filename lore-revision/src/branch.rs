@@ -852,10 +852,10 @@ pub fn claim_name_unless_held(
 /// The id `name` maps to: `name` itself when it parses as a non-zero id, else the mapping in the
 /// local store, then the remote's, then the id derived from `name` when the local store holds a
 /// latest revision for it and no metadata that says it is archived or names it otherwise. A failed
-/// read of the local mapping counts as none. A remote that refuses the caller fails the lookup, as
-/// do a cancel of the call and a failed read of the derived id's latest, metadata key or metadata
-/// blob, and a name found nowhere answers `BranchNotFound`. A mapping found at the remote, or a
-/// derived one, is cached as `load_name_to_id_unmapped` describes.
+/// read of the local mapping fails the lookup without asking the remote. A remote that refuses the
+/// caller fails it too, as do a cancel of the call and a failed read of the derived id's latest,
+/// metadata key or metadata blob, and a name found nowhere answers `BranchNotFound`. A mapping
+/// found at the remote, or a derived one, is cached as `load_name_to_id_unmapped` describes.
 ///
 /// Not an `async fn`, which would hold a second copy of its arguments.
 #[allow(clippy::manual_async_fn)]
@@ -865,6 +865,23 @@ pub fn load_name_to_id(
 ) -> impl Future<Output = Result<Context, BranchError>> {
     futures::FutureExt::map(load_name_to_id_located(repository, name), |found| {
         found.map(|(id, _from_remote)| id)
+    })
+}
+
+/// The id `name` maps to, as [`load_name_to_id`] looks it up, `None` where it finds no branch. A
+/// lookup that fails otherwise fails.
+///
+/// Returns the lookup's future with its answer mapped, without a future of its own.
+pub(crate) fn find_name_id(
+    repository: Arc<RepositoryContext>,
+    name: &str,
+) -> impl Future<Output = Result<Option<Context>, BranchError>> {
+    futures::FutureExt::map(load_name_to_id(repository, name), |found| {
+        absent_unless(
+            found,
+            |err: &BranchError| !err.is_branch_not_found(),
+            "looking up the branch name",
+        )
     })
 }
 
@@ -884,8 +901,8 @@ fn load_name_to_id_located(
             return Ok((id, false));
         }
 
-        if let Ok(id) = load_name_to_id_local(repository.clone(), name.as_ref()).await {
-            return Ok((id, false));
+        if let Some(held) = local_mapped_id(repository.clone(), name.as_ref()).await? {
+            return Ok((held, false));
         }
 
         load_name_to_id_unmapped(repository, name.as_ref()).await
@@ -1049,12 +1066,8 @@ pub async fn lookup_name_local_unwritten(
     repository: Arc<RepositoryContext>,
     name: &str,
 ) -> Result<Option<NamedBranch>, BranchError> {
-    // A block of its own, so the future holds no mapping while it reads the derived id.
-    {
-        let held = local_name_mapping(repository.clone(), name).await?;
-        if !held.is_zero() {
-            return Ok(Some(NamedBranch::Mapped(held)));
-        }
+    if let Some(held) = local_mapped_id(repository.clone(), name).await? {
+        return Ok(Some(NamedBranch::Mapped(held)));
     }
     Ok(live_fallback_id(repository, name)
         .await?
@@ -1106,6 +1119,19 @@ fn local_name_mapping(
     record::name_mapping::<Branches>(repository, name)
 }
 
+/// The id the mapping of `name` holds in the local store, `None` for a name without one. A read
+/// that fails other than as not found fails.
+///
+/// Returns the read's future with its answer mapped, without a future of its own.
+fn local_mapped_id(
+    repository: Arc<RepositoryContext>,
+    name: &str,
+) -> impl Future<Output = Result<Option<Context>, BranchError>> {
+    futures::FutureExt::map(local_name_mapping(repository, name), |held| {
+        held.map(|held| (!held.is_zero()).then_some(held))
+    })
+}
+
 /// Strict local-only name-to-ID lookup. Checks only the mutable store for the
 /// name-to-ID mapping. No remote query, no `fallback_id` derivation. A name without a mapping
 /// fails with [`BranchNotFound`].
@@ -1115,15 +1141,13 @@ pub fn load_name_to_id_local(
     repository: Arc<RepositoryContext>,
     name: &str,
 ) -> impl Future<Output = Result<Context, BranchError>> {
-    futures::FutureExt::map(
-        record::name_mapping::<Branches>(repository, name),
-        move |held| match held {
-            Ok(held) if held.is_zero() => Err(BranchError::from(BranchNotFound {
+    futures::FutureExt::map(local_mapped_id(repository, name), move |held| {
+        held?.ok_or_else(|| {
+            BranchError::from(BranchNotFound {
                 branch: name.to_string(),
-            })),
-            held => held,
-        },
-    )
+            })
+        })
+    })
 }
 
 /// The remote's answers to branch queries, by repository and branch, kept for a call that arms
@@ -1268,7 +1292,8 @@ pub(crate) async fn resolve_remote_latest(
 }
 
 /// The latest revision of `branch` in the local store, or zero where the branch has metadata but no
-/// latest. A refusal of the caller and a cancel of the call fail the read.
+/// latest. A read that fails, a refusal of the caller and a cancel of the call among them, fails,
+/// but a value the local store lacks and the remote doesn't answer for reads as absent.
 pub async fn load_latest(
     repository: Arc<RepositoryContext>,
     branch: BranchId,
@@ -1282,8 +1307,8 @@ pub async fn load_latest(
             // In case no revision is yet pushed return a zero hash
             match metadata_hash(repository, branch).await {
                 Ok(_metadata) => Ok(Hash::default()),
-                Err(failed) if refused_or_cancelled(&failed) => Err(failed),
-                Err(_) => Err(err),
+                Err(failed) if is_absent(&failed) => Err(err),
+                Err(failed) => Err(failed),
             }
         }
         Err(err) => Err(err),
@@ -1892,9 +1917,9 @@ fn queried_status(
 }
 
 /// Default branch resolution: prefer local, fall back to remote. A name lookup that fails other
-/// than as not found fails the resolution, as a refusal or a failed read of the derived id's latest
-/// or metadata does ([`load_name_to_id`]). A cancel of the call fails it too, the read of a
-/// branch's latest included.
+/// than as not found fails the resolution, as a refusal or a failed read of the name's mapping or
+/// of the derived id's latest or metadata does ([`load_name_to_id`]). A cancel of the call fails it
+/// too, the read of a branch's latest included.
 ///
 /// `load_name_to_id` opportunistically writes the discovered name->id and
 /// metadata mappings to the local mutable store via `try_write_mutable_store`;
@@ -1908,11 +1933,7 @@ async fn resolve_default(
 ) -> Result<BranchStatus, BranchError> {
     let id = if let Ok(id) = Context::from_str(branch) {
         id
-    } else if let Some(id) = absent_unless::<_, _, BranchError>(
-        branch::load_name_to_id(repository.clone(), branch).await,
-        |err| !err.is_branch_not_found(),
-        "looking up the branch name",
-    )? {
+    } else if let Some(id) = find_name_id(repository.clone(), branch).await? {
         id
     } else {
         let remote = repository.remote_unless_cancelled().await.map_err(|err| {
@@ -1963,13 +1984,33 @@ async fn resolve_default(
     })
 }
 
-pub async fn load_metadata(
+/// The branch metadata blob `hash` names, read through `repository`. Where no remote is in reach, a
+/// failed or corrupt local read fails with its own error in every context, and only a blob the
+/// store doesn't hold is `AddressNotFound`.
+///
+/// Returns the read's future with the error mapped onto its output, without a future of its own.
+#[inline]
+pub fn load_metadata(
     repository: Arc<RepositoryContext>,
     hash: Hash,
-) -> Result<Metadata, BranchError> {
-    Metadata::deserialize(repository, hash)
-        .await
-        .forward::<BranchError>("Failed to deserialize branch metadata")
+) -> impl Future<Output = Result<Metadata, BranchError>> {
+    futures::FutureExt::map(strict_metadata(repository, hash), |read| {
+        read.forward::<BranchError>("Failed to deserialize branch metadata")
+    })
+}
+
+/// The metadata blob `hash` names, a branch's or the repository's, as [`load_metadata`] reads it.
+///
+/// Returns the read's future, without a future of its own.
+#[inline]
+fn strict_metadata(
+    repository: Arc<RepositoryContext>,
+    hash: Hash,
+) -> impl Future<Output = Result<Metadata, MetadataError>> {
+    let options = immutable::read_options_from_repository(&repository)
+        .with_cache()
+        .with_strict_local();
+    Metadata::deserialize_with(repository, hash, options)
 }
 
 /// The metadata of `branch`, read through `repository` from the local store alone: the value of its
@@ -2450,7 +2491,7 @@ async fn local_known_scope(
 /// # Errors
 ///
 /// The first error `probe` answers.
-async fn first_scope_in_stack<Scope, Probe, Probed>(
+pub(crate) async fn first_scope_in_stack<Scope, Probe, Probed>(
     stack: &[BranchPoint],
     default: Scope,
     mut probe: Probe,
@@ -2678,6 +2719,9 @@ pub struct CreatedBranch {
 /// A name that isn't valid, or a zero `branch`, fails with [`InvalidArguments`] before anything is
 /// written. In step 3, a parent that is zero, the branch itself, or a personal branch, or a zero
 /// parent revision on a branch other than the default branch, fails with [`InvalidArguments`] too.
+/// A parent whose metadata fails to read fails the create with the read's error, while one that
+/// has none is taken as it is, and so is one whose metadata pointer the local store lacks and the
+/// remote doesn't answer.
 #[allow(clippy::too_many_arguments)]
 pub async fn create_at(
     repository: Arc<RepositoryContext>,
@@ -2746,21 +2790,21 @@ pub async fn create_at(
                     }));
                 }
 
-                if let Ok(parent_metadata) =
-                    branch::metadata(repository.clone(), parent.branch).await
-                {
-                    let parent_category =
-                        branch::category(&parent_metadata).unwrap_or(branch::default_category());
-                    if parent_category == branch::personal_category() {
-                        lore_error!("Branch cannot have a personal branch as parent");
-                        return Err(BranchError::from(InvalidArguments {
-                            reason: format!("the parent branch {} is personal", parent.branch),
-                        }));
+                match branch::metadata(repository, parent.branch).await {
+                    Ok(parent_metadata) => {
+                        let parent_category = branch::category(&parent_metadata)
+                            .unwrap_or(branch::default_category());
+                        if parent_category == branch::personal_category() {
+                            lore_error!("Branch cannot have a personal branch as parent");
+                            return Err(BranchError::from(InvalidArguments {
+                                reason: format!("the parent branch {} is personal", parent.branch),
+                            }));
+                        }
                     }
-                } else {
-                    lore_warn!(
+                    Err(err) if is_absent(&err) => lore_warn!(
                         "Could not get branch metadata to check for branch category, parent does not exist"
-                    );
+                    ),
+                    Err(err) => return Err(err),
                 }
             }
 
@@ -2824,27 +2868,19 @@ pub async fn create_at(
     let mut linked = None;
     if !head.is_zero()
         && create_linked
-        && let Ok((state_current, state_staged, current_branch)) =
-            State::deserialize_current_and_staged(repository.clone())
-                .await
-                .forward::<BranchError>("Failed to deserialize current revision anchor")
-    {
-        let cascade = LinkCascade {
-            token,
-            branch,
-            name,
-            category,
-            dry_run,
-        };
-        let created_linked = create_linked_branches(
-            &cascade,
+        && let Some(created_linked) = cascade_from_instance(
+            &LinkCascade {
+                token,
+                branch,
+                name,
+                category,
+                dry_run,
+            },
             &repository,
-            &state_current,
-            state_staged.as_ref(),
-            current_branch,
             head,
         )
-        .await?;
+        .await?
+    {
         lore_debug!(
             "Created linked branches, new latest {}",
             created_linked.head
@@ -2901,6 +2937,29 @@ pub async fn create_at(
         staged,
         restored: false,
     })
+}
+
+/// Fails where a dry run of a create of `branch` at `head`, the instance's current revision, is
+/// refused for the pins of the instance's links ([`create_linked_branches`]). Creates no branch and
+/// moves no link.
+pub(crate) async fn check_linked_branches(
+    repository: &Arc<RepositoryContext>,
+    token: &RepositoryWriteToken,
+    branch: BranchId,
+    name: &str,
+    category: &str,
+    head: Hash,
+) -> Result<(), BranchError> {
+    let cascade = LinkCascade {
+        token,
+        branch,
+        name,
+        category,
+        dry_run: true,
+    };
+    cascade_from_instance(&cascade, repository, head)
+        .await
+        .map(drop)
 }
 
 /// [`create_at`] for cross-crate use on a per-request path.
@@ -3259,7 +3318,7 @@ fn check_restore(
             }
             if !dry_run {
                 let pending = pending.to_string();
-                settle_pending_restore(
+                let settled = settle_pending_restore(
                     repository.clone(),
                     branch,
                     read,
@@ -3268,6 +3327,7 @@ fn check_restore(
                     &pending,
                 )
                 .await?;
+                record::Settled::check_release(settled)?;
                 return Ok(RestoreCheck::Settled);
             }
             freed = Some(pending.to_string());
@@ -3444,7 +3504,7 @@ fn settle_pending_restore<'a>(
     read_locally: bool,
     metadata: Metadata,
     pending: &'a str,
-) -> impl Future<Output = Result<Option<(Hash, bool)>, BranchError>> + 'a {
+) -> impl Future<Output = Result<Option<record::Settled<BranchError>>, BranchError>> + 'a {
     record::settle::<Branches>(
         repository,
         branch,
@@ -3538,11 +3598,12 @@ async fn settle_local_restore(
             }
             return Ok(read);
         };
-        if let Some((settled, _released)) =
+        if let Some(settled) =
             settle_pending_restore(repository.clone(), branch, read, true, metadata, &pending)
                 .await?
         {
-            return Ok(settled);
+            settled.released?;
+            return Ok(settled.metadata);
         }
         read = match mutable_load(repository.clone(), METADATA, branch).await {
             Ok(read) => read,
@@ -3617,17 +3678,13 @@ async fn refuse_live_old_name(
     branch: BranchId,
     old_name: &str,
 ) -> Result<(), BranchError> {
-    match load_name_to_id(repository, old_name).await {
-        Ok(held) if held == branch => {
-            lore_debug!("Branch ID {branch} already exists under name '{old_name}'");
-            Err(BranchError::from(BranchAlreadyExists {
-                branch: old_name.to_string(),
-            }))
-        }
-        Ok(_) => Ok(()),
-        Err(err) if err.is_branch_not_found() => Ok(()),
-        Err(err) => Err(err),
+    if find_name_id(repository, old_name).await? == Some(branch) {
+        lore_debug!("Branch ID {branch} already exists under name '{old_name}'");
+        return Err(BranchError::from(BranchAlreadyExists {
+            branch: old_name.to_string(),
+        }));
     }
+    Ok(())
 }
 
 /// Fails with [`BranchAlreadyExists`] naming `name` unless `held`, the id a claim of `name` from
@@ -3723,44 +3780,64 @@ pub fn create_record(
     }
 }
 
-/// A link row the cascade repins, held by the staged state or the current one.
+/// A link row the cascade repins.
 #[derive(Clone, Copy)]
 struct CascadeMount {
     link: state::LinkReference,
-    staged: bool,
+    /// The position of the staged state holding the row, `None` for a row of the committed one.
+    staged: Option<usize>,
 }
 
-/// The auto-following links `state_staged` and `state` hold, grouped by linked repository.
+impl CascadeMount {
+    /// The state holding the row: `state`, or one of `staged`, the states staged on it.
+    fn holder<'a>(&self, state: &'a Arc<State>, staged: &'a [Arc<State>]) -> &'a Arc<State> {
+        self.staged.map_or(state, |position| &staged[position])
+    }
+}
+
+/// The auto-following links `staged`, states staged on `state`, and `state` hold, grouped by linked
+/// repository.
 ///
-/// The staged state's rows come first, so a group's first row is the pin the next commit takes.
-/// A row of `state` that the staged state removes or remounts stays in its group, so the link is
+/// The staged states' rows come first, so a group's first row is the pin the next commit takes.
+/// A row of `state` that a staged state removes or remounts stays in its group, so the link is
 /// on the new branch once the change is unstaged.
-async fn cascade_mounts(
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn cascade_mounts(
     repository: &Arc<RepositoryContext>,
     state: &State,
-    state_staged: Option<&Arc<State>>,
-) -> Result<Vec<(RepositoryId, Vec<CascadeMount>)>, BranchError> {
-    let staged_links = match state_staged {
-        Some(state_staged) => state_staged
+    staged: &[Arc<State>],
+) -> impl Future<Output = Result<Vec<(RepositoryId, Vec<CascadeMount>)>, BranchError>> {
+    async move {
+        let mut mounts = Vec::new();
+        // Counted rather than iterated, so the future holds no iterator beside `staged`.
+        let mut position = 0;
+        while let Some(state_staged) = staged.get(position) {
+            let links = state_staged
+                .link_list(repository.clone())
+                .await
+                .forward::<BranchError>("listing staged links")?;
+            mounts.extend(links.into_iter().map(|link| CascadeMount {
+                link,
+                staged: Some(position),
+            }));
+            position += 1;
+        }
+        let links = state
             .link_list(repository.clone())
             .await
-            .forward::<BranchError>("listing staged links")?,
-        None => Vec::new(),
-    };
-    let current_links = state
-        .link_list(repository.clone())
-        .await
-        .forward::<BranchError>("listing links")?;
-
-    let mounts = staged_links
-        .into_iter()
-        .map(|link| CascadeMount { link, staged: true })
-        .chain(current_links.into_iter().map(|link| CascadeMount {
-            link,
-            staged: false,
-        }))
-        .filter(|mount| mount.link.auto_follows());
-    Ok(link::group_by(mounts, |mount| mount.link.repository))
+            .forward::<BranchError>("listing links")?;
+        mounts.extend(
+            links
+                .into_iter()
+                .map(|link| CascadeMount { link, staged: None }),
+        );
+        Ok(link::group_by(
+            mounts.into_iter().filter(|mount| mount.link.auto_follows()),
+            |mount| mount.link.repository,
+        ))
+    }
 }
 
 /// The branch a cascade makes in linked repositories.
@@ -3778,6 +3855,9 @@ struct CascadeRepository {
     reached: link::ReachedRepository,
     /// The position in `reached.reaches` of the link whose pin the branch starts at.
     start: usize,
+    /// The revision the branch starts at: that pin, or the committed revision it builds on
+    /// ([`link::WalkedPin::base`]).
+    revision: Hash,
 }
 
 impl CascadeRepository {
@@ -3786,16 +3866,30 @@ impl CascadeRepository {
         &self.reached.reaches[self.start]
     }
 
-    /// The links the repository's outcome is reported under: those the next commit keeps, or every
-    /// link where none does.
-    fn report_reaches(&self) -> impl Iterator<Item = &link::LinkReach> {
-        let leads = self.reached.reaches.iter().any(|reach| reach.leads);
-        self.reached
-            .reaches
-            .iter()
-            .filter(move |reach| reach.leads || !leads)
+    /// The pins holding uncommitted changes to the revision the branch starts at.
+    fn staged_pins(&self) -> impl Iterator<Item = &link::WalkedPin> {
+        self.reached.changes_to(self.revision)
     }
 
+    /// A leading link holding uncommitted changes to another revision than the branch starts at, with
+    /// that revision.
+    fn changes_off_start(&self) -> Option<(&link::LinkReach, Hash)> {
+        let mut leading = self.reached.reaches.iter().filter(|reach| reach.leads);
+        leading.find_map(|reach| {
+            let base = self.reached.base_of(reach.pin)?;
+            (base != reach.pin && base != self.revision).then_some((reach, base))
+        })
+    }
+
+    /// The links the repository's outcome is reported under: those the next commit keeps, or, where
+    /// it keeps none, those that lead.
+    fn report_reaches(&self) -> impl Iterator<Item = &link::LinkReach> {
+        let kept = self.reached.reaches.iter().any(|reach| reach.kept);
+        let leading = self.reached.reaches.iter().filter(|reach| reach.leads);
+        leading.filter(move |reach| reach.kept || !kept)
+    }
+
+    #[lore_macro::test_pub]
     fn mounts(&self) -> String {
         self.report_reaches()
             .map(|reach| reach.place.to_string())
@@ -3850,17 +3944,43 @@ impl LinkedBranches {
     }
 }
 
+/// [`create_linked_branches`] over the links of the instance's current revision, `head`, and of the
+/// state staged on it, or `None` where the instance's revisions can't be read.
+async fn cascade_from_instance(
+    cascade: &LinkCascade<'_>,
+    repository: &Arc<RepositoryContext>,
+    head: Hash,
+) -> Result<Option<LinkedBranches>, BranchError> {
+    let Ok((state, state_staged, current_branch)) =
+        State::deserialize_current_and_staged(repository.clone()).await
+    else {
+        return Ok(None);
+    };
+    create_linked_branches(
+        cascade,
+        repository,
+        &state,
+        state_staged.as_ref(),
+        current_branch,
+        head,
+    )
+    .await
+    .map(Some)
+}
+
 /// Creates the cascade's branch in the repositories `state_staged` and `state` link, at every
 /// depth, and moves each link that names an explicit branch onto it.
 ///
-/// A linked branch starts at the pin the next commit takes, so a link the staged state replaces
-/// is followed but doesn't choose the pin. A repository several links reach starts at the newest
-/// of their pins ([`cascade_start`]). Every link row is repinned in the state holding it, so a
-/// link the staged state moves or removes stays on the new branch once unstaged. A row at the pin
-/// a branch starts at moves to the revision repinning the links below it.
+/// Where each branch starts, [`linked_starts`] says.
+///
+/// Every link row is repinned in the state holding it, so a link the staged state moves or removes
+/// stays on the new branch once unstaged. A row at the revision a branch starts at moves to the
+/// revision repinning the links below it, and a row holding changes staged on that revision moves
+/// to them rebased onto the new one.
 ///
 /// Repinning `state` writes a revision on top of `current_latest`, which is returned as the
-/// branch's latest, and `state_staged` is rebased onto it. A dry run stops before the creates.
+/// branch's latest, and `state_staged` is rebased onto it. A dry run makes these checks and stops
+/// before the creates.
 ///
 /// A repository that refuses the caller is skipped, with the repositories linked only below it,
 /// and a link following its parent there keeps following it, at its pin. A failing create
@@ -3874,26 +3994,16 @@ async fn create_linked_branches(
     current_branch: BranchId,
     current_latest: Hash,
 ) -> Result<LinkedBranches, BranchError> {
-    let groups = cascade_mounts(repository, state, state_staged).await?;
-    let mut rows = Vec::new();
-    for (_link_id, mounts) in &groups {
-        let staged = mounts.iter().any(|mount| mount.staged);
-        for mount in mounts {
-            let mount_state = match state_staged {
-                Some(state_staged) if mount.staged => state_staged.as_ref(),
-                _ => state.as_ref(),
-            };
-            rows.push((mount_state, mount.link, mount.staged == staged));
-        }
-    }
-    let reached = async {
-        let first_level = link::reach_links(repository, rows, current_branch).await?;
-        link::collect_with_context(repository, first_level).await
-    }
-    .await
-    .forward::<BranchError>("walking the nested links")?;
-    let repositories =
-        link::try_join_links(reached.into_iter().map(cascade_start).collect()).await?;
+    let staged = state_staged.map_or(&[][..], std::slice::from_ref);
+    let groups = cascade_mounts(repository, state, staged).await?;
+    let repositories = linked_starts(
+        cascade,
+        repository,
+        (state, state_staged),
+        &groups,
+        current_branch,
+    )
+    .await?;
     if repositories.is_empty() || cascade.dry_run {
         return Ok(LinkedBranches::unchanged(current_latest));
     }
@@ -3948,12 +4058,6 @@ async fn create_linked_branches(
             )
         });
     }
-    if let Some(state_staged) = state_staged
-        && let Err(err) = follow_merge_entries(repository, state_staged, &groups).await
-    {
-        delete_linked_branches(created, cascade.branch).await;
-        return Err(err);
-    }
 
     let index: HashMap<RepositoryId, usize> = repositories
         .iter()
@@ -3963,7 +4067,7 @@ async fn create_linked_branches(
     match store_cascade_repins(
         cascade,
         repository,
-        (state, state_staged),
+        (state, staged),
         &groups,
         (&repositories, &index),
         &outcomes,
@@ -3973,7 +4077,7 @@ async fn create_linked_branches(
     {
         Ok((head, staged)) => Ok(LinkedBranches {
             head,
-            staged,
+            staged: staged.into_iter().next().flatten(),
             created,
             outcomes: repositories.into_iter().zip(outcomes).collect(),
         }),
@@ -3984,98 +4088,547 @@ async fn create_linked_branches(
     }
 }
 
-/// An open merge writes its rows back on a resolve or an abort, so they follow the new branch as
-/// the staged rows do.
+/// The repositories that `groups`, the links of `state` and of `state_staged`, staged on it, reach
+/// at every depth, each with the revision the cascade's branch starts at there.
+///
+/// A branch starts at the newest of the pins its repository is linked at by the next commit or by
+/// the revision another of the branches starts at ([`choose_start`]). A link the uncommitted changes
+/// to the revision holding it replace is followed but doesn't choose the pin; one they remove does,
+/// so that it can follow the new branch once they are undone. A repository that only replaced links
+/// reach starts at the newest of their pins. Uncommitted changes below a link leave it at a staged
+/// revision, which only the instance holds, and which counts as the committed revision they build
+/// on.
+///
+/// Fails with [`InvalidArguments`] where the pins to choose from diverged ([`diverged_links`]), and
+/// where the remote lacks the revision a branch would start at or, as far as the local store knows,
+/// one below it ([`require_held_start`]), and where a branch couldn't hold the commit of uncommitted
+/// changes below a link ([`reject_changes_off_repinned_starts`]).
+async fn linked_starts(
+    cascade: &LinkCascade<'_>,
+    repository: &Arc<RepositoryContext>,
+    (state, state_staged): (&Arc<State>, Option<&Arc<State>>),
+    groups: &[(RepositoryId, Vec<CascadeMount>)],
+    current_branch: BranchId,
+) -> Result<Vec<CascadeRepository>, BranchError> {
+    let rows = {
+        let merged_onto = match state_staged {
+            Some(state_staged) => link::pins_before_merges(repository, state_staged)
+                .await
+                .forward::<BranchError>("reading the link merge state")?,
+            None => HashMap::new(),
+        };
+        let staged = state_staged.map_or(&[][..], std::slice::from_ref);
+        let mut rows = Vec::new();
+        for (_link_id, mounts) in groups {
+            let replaced = mounts.iter().any(|mount| mount.staged.is_some());
+            for mount in mounts {
+                let staged_row = mount.staged.is_some();
+                rows.push((
+                    mount.holder(state, staged).as_ref(),
+                    mount.link,
+                    staged_row == replaced,
+                    merged_onto
+                        .get(&mount.link.local_node)
+                        .filter(|_pin| staged_row)
+                        .copied(),
+                ));
+            }
+        }
+        rows
+    };
+    let first_level = link::reach_links(repository, rows, current_branch)
+        .await
+        .forward::<BranchError>("reading the links")?;
+    let mut walk = link::LinkWalk::new(repository.id);
+    let level = walk.add(repository, first_level).await;
+    walk.follow(level)
+        .await
+        .forward::<BranchError>("walking the nested links")?;
+    if !walk.reached.is_empty() && is_pushed(repository, current_branch, state.revision()).await {
+        walk.mark_pushed((repository.id, state.revision()));
+    }
+    let settled = if walk.reached.iter().all(starts_by_kept_links) {
+        HashMap::new()
+    } else {
+        Box::pin(settle_starts(&mut walk)).await?
+    };
+    let starts = walk
+        .into_reached()
+        .into_iter()
+        .filter(link::ReachedRepository::is_led)
+        .map(async |reached| {
+            let mut linked = CascadeRepository {
+                reached,
+                start: 0,
+                revision: Hash::default(),
+            };
+            {
+                let start = match settled.get(&linked.reached.repository) {
+                    Some(&start) => start,
+                    None => choose_start(&linked.reached).await?,
+                };
+                if let Some(links) = start.diverged {
+                    return Err(diverged_links(&linked.reached, links));
+                }
+                (linked.start, linked.revision) = (start.link, start.revision);
+            }
+            link::skip_denied(
+                (linked.reached.repository, &linked.start().place),
+                require_held_start(cascade, &linked),
+            )
+            .await?;
+            Ok::<_, BranchError>(linked)
+        })
+        .collect();
+    let repositories = link::try_join_links(starts).await?;
+    reject_changes_off_repinned_starts(&repositories)?;
+    Ok(repositories)
+}
+
+/// Fails with [`InvalidArguments`], naming two links, where one of them holds uncommitted changes to
+/// another revision than the branch starts at in one of `repositories`, and the cascade writes a
+/// revision at that start ([`repinned_starts`]). The commit of the changes and that revision would be
+/// on two lines of the branch, neither of them pushed, which no push takes and no merge joins.
+fn reject_changes_off_repinned_starts(
+    repositories: &[CascadeRepository],
+) -> Result<(), BranchError> {
+    let mut repinned = None;
+    for (position, linked) in repositories.iter().enumerate() {
+        let Some((changed, base)) = linked.changes_off_start() else {
+            continue;
+        };
+        if repinned.get_or_insert_with(|| repinned_starts(repositories))[position] {
+            return Err(BranchError::from(InvalidArguments {
+                reason: format!(
+                    "the uncommitted change below the link at {} is made on revision {base} of \
+                     repository {}, and the branch would start at another one, which the link at {} \
+                     pins and whose links the create would move onto the branch, so the commit of \
+                     the change couldn't be pushed. Pin the link at {} to revision {base} with \
+                     `lore link update <path> --pin <revision>`, or, where it's removed already, \
+                     commit its removal, and create the branch again",
+                    changed.place,
+                    linked.reached.repository,
+                    linked.start().place,
+                    linked.start().place
+                ),
+            }));
+        }
+    }
+    Ok(())
+}
+
+/// Which of `repositories` the cascade writes a revision in at the branch's start, where each takes
+/// the branch: those whose start holds a link that names a branch, or that pins another of them at a
+/// start it writes one at. One that would refuse the branch or holds it already counts too, as only a
+/// request tells.
+fn repinned_starts(repositories: &[CascadeRepository]) -> Vec<bool> {
+    let mut repinned = vec![false; repositories.len()];
+    let mut found = true;
+    while found {
+        found = false;
+        for (position, linked) in repositories.iter().enumerate() {
+            for reach in &linked.reached.reaches {
+                let moves =
+                    reach.names_branch || (repinned[position] && reach.pin == linked.revision);
+                let holder = repositories.iter().position(|holder| {
+                    moves && (holder.reached.repository, holder.revision) == reach.holder
+                });
+                if let Some(holder) = holder.filter(|&holder| !repinned[holder]) {
+                    (repinned[holder], found) = (true, true);
+                }
+            }
+        }
+    }
+    repinned
+}
+
+/// Whether the local store says that the remote holds `revision`, which an instance is at on `branch`:
+/// the branch isn't ahead of the remote, and `revision` is its latest. An instance at another one, as
+/// where another instance over the same store moved the branch, may be at one that wasn't pushed. A
+/// failed read says nothing.
+async fn is_pushed(repository: &Arc<RepositoryContext>, branch: BranchId, revision: Hash) -> bool {
+    load_latest_divergent(repository.clone(), branch)
+        .await
+        .is_ok_and(|ahead| !ahead)
+        && load_latest_local(repository.clone(), branch)
+            .await
+            .is_ok_and(|latest| latest == revision)
+}
+
+/// Whether the next commit's links alone choose where the cascade's branches start as far as
+/// `reached` goes: they link it, and no uncommitted change to a revision of it removes a link that
+/// the revision holds. False too where the walk didn't follow the links of such a revision.
+fn starts_by_kept_links(reached: &link::ReachedRepository) -> bool {
+    let keeps_links = |changed: &link::WalkedPin| {
+        changed.base == changed.pin
+            || reached
+                .pins
+                .iter()
+                .find(|walked| walked.pin == changed.base)
+                .is_some_and(|base| {
+                    base.followed && base.linked.iter().all(|&linked| changed.links(linked))
+                })
+    };
+    reached.is_led() && reached.pins.iter().all(keeps_links)
+}
+
+/// Settles where the cascade's branch starts in each repository `walk` reached, by repository, from
+/// the outermost link inward.
+///
+/// Each pass chooses the start of the repositories whose leading links the last one changed
+/// ([`choose_start`]). It then follows the links of each revision chosen as a start from where the
+/// uncommitted changes to it are, and finds the links that the starts make lead
+/// ([`link::LinkWalk::lead`]). Once those don't change, the outermost repositories without a start,
+/// which only revisions no branch starts at link, start by every link to them, and the passes go
+/// on. A repository that only the revision below a change links, where the branch came to start at
+/// another and no link pins that revision, is left without a leading link and a start.
+///
+/// The passes come to the same starts in any order of the repositories. A start depends only on those
+/// of the repositories linking its own, and a revision links only revisions made before it. So each
+/// pass makes one more start final, also where links form a cycle, until the next repositories that
+/// start by every link. Only starts at diverged pins, each taken at the higher numbered one here, can
+/// go on changing. Once the passes since then outnumber the repositories and the revisions read, the
+/// create is refused for them.
+///
+/// Its caller boxes it, as few creates come after such a change.
+async fn settle_starts(
+    walk: &mut link::LinkWalk,
+) -> Result<HashMap<RepositoryId, Start>, BranchError> {
+    let mut starts = HashMap::new();
+    let mut refusal = None;
+    let mut unsettled: Vec<usize> = (0..walk.reached.len())
+        .filter(|&position| walk.reached[position].is_led())
+        .collect();
+    let mut passes = 0;
+    loop {
+        let start_of =
+            |repository: RepositoryId| starts.get(&repository).map(|start: &Start| start.revision);
+        if unsettled.is_empty() {
+            unsettled = walk.keep_outermost_unled(start_of);
+            passes = 0;
+        }
+        if unsettled.is_empty() {
+            return Ok(starts);
+        }
+        let bound = walk
+            .reached
+            .iter()
+            .map(|reached| 1 + reached.pins.len())
+            .sum::<usize>();
+        if passes > bound {
+            return Err(refusal.unwrap_or_else(|| {
+                BranchError::internal("the starts of the linked branches don't settle")
+            }));
+        }
+        passes += 1;
+
+        unsettled.retain(|&position| {
+            let reached = &walk.reached[position];
+            if !reached.is_led() {
+                starts.remove(&reached.repository);
+            }
+            reached.is_led()
+        });
+        let choices = unsettled
+            .iter()
+            .map(|&position| choose_start(&walk.reached[position]))
+            .collect();
+        let chosen = link::try_join_links(choices).await?;
+        let mut bases = Vec::with_capacity(chosen.len());
+        for (&position, start) in unsettled.iter().zip(chosen) {
+            let reached = &walk.reached[position];
+            if let Some(links) = start.diverged {
+                refusal = Some(diverged_links(reached, links));
+            }
+            bases.push((position, start.revision));
+            starts.insert(reached.repository, start);
+        }
+        walk.follow_bases(bases)
+            .await
+            .forward::<BranchError>("walking the links of the revisions the branches start at")?;
+        unsettled = walk.lead(|holder| starts.get(&holder).map(|start| start.revision));
+    }
+}
+
+/// An open merge writes its rows back on a resolve or an abort, so they follow the new branch, and
+/// move with the pins `moved` names, as the staged rows do.
+///
+/// Only a create over an open merge of links has rows to write, so the write is boxed rather than
+/// held by every create over links.
 async fn follow_merge_entries(
     repository: &Arc<RepositoryContext>,
     state_staged: &Arc<State>,
     groups: &[(RepositoryId, Vec<CascadeMount>)],
+    moved: &MovedPins,
 ) -> Result<(), BranchError> {
     let followed: Vec<RepositoryId> = groups.iter().map(|(link_id, _)| *link_id).collect();
     let mut entries = state_staged
         .deserialize_link_merge_state(repository.clone())
         .await
         .forward::<BranchError>("Failed to deserialize link merge state")?;
-    let mut moved = false;
+    let mut changed = false;
     for entry in &mut entries {
-        moved |= entry.follow_parent_branch(&followed);
+        changed |= entry.follow_parent_branch(&followed);
+        for row in [&mut entry.base, &mut entry.source, &mut entry.target] {
+            if row.auto_follows()
+                && let Some(&pin) = moved.get(&(row.repository, row.signature))
+            {
+                row.signature = pin;
+                changed = true;
+            }
+        }
     }
-    if moved {
-        state_staged
-            .serialize_link_merge_state(repository.clone(), &entries)
+    if changed {
+        Box::pin(state_staged.serialize_link_merge_state(repository.clone(), &entries))
             .await
             .forward::<BranchError>("Failed to serialize link merge state")?;
     }
     Ok(())
 }
 
-/// `reached` with the link whose pin its branch starts at: the newest of the pins of the links
-/// the next commit keeps, or of every link where none does. A pin on a line that diverged from
-/// another's fails with [`InvalidArguments`] naming the two links, since no branch holds both.
-///
-/// A walk that spends its budget before it reaches the older pin proves neither, and the higher
-/// numbered pin is taken.
-#[lore_macro::test_pub]
-async fn cascade_start(reached: link::ReachedRepository) -> Result<CascadeRepository, BranchError> {
-    let leads = reached.reaches.iter().any(|reach| reach.leads);
-    let mut candidates =
-        (0..reached.reaches.len()).filter(|&position| reached.reaches[position].leads || !leads);
-    let Some(mut start) = candidates.next() else {
+/// Where a cascade's branch starts in a repository.
+#[derive(Clone, Copy)]
+struct Start {
+    /// The position in [`link::ReachedRepository::reaches`] of the link whose pin it starts at.
+    link: usize,
+    /// The committed revision that pin is or builds on ([`link::WalkedPin::base`]).
+    revision: Hash,
+    /// The positions of two links to choose from whose pins diverged, so no branch holds both.
+    diverged: Option<(usize, usize)>,
+}
+
+/// Where the cascade's branch starts in `reached`: at the newest of the committed revisions that the
+/// pins of its leading links are or build on.
+async fn choose_start(reached: &link::ReachedRepository) -> Result<Start, BranchError> {
+    let mut candidates = leading_links(reached);
+    let Some(first) = candidates.next() else {
         return Err(BranchError::internal(format!(
-            "no link reaches repository {}",
+            "no link leads to repository {}",
             reached.repository
         )));
     };
-    let number = |pin: Hash| {
-        reached
-            .pins
-            .iter()
-            .find(|walked| walked.pin == pin)
-            .map(|walked| walked.number)
-            .ok_or_else(|| BranchError::internal(format!("revision {pin} was not read")))
+    let start = Start {
+        link: first,
+        revision: pinned_base(reached, first)?,
+        diverged: None,
     };
     for candidate in candidates {
-        let (current, reach) = (&reached.reaches[start], &reached.reaches[candidate]);
-        if reach.pin == current.pin {
+        if pinned_base(reached, candidate)? != start.revision {
+            return Box::pin(newest_start(reached, start)).await;
+        }
+    }
+    Ok(start)
+}
+
+/// The positions in `reached.reaches` of the links that lead.
+fn leading_links(reached: &link::ReachedRepository) -> impl Iterator<Item = usize> {
+    (0..reached.reaches.len()).filter(|&position| reached.reaches[position].leads)
+}
+
+/// The committed revision the pin of the link at `position` of `reached.reaches` is or builds on.
+fn pinned_base(reached: &link::ReachedRepository, position: usize) -> Result<Hash, BranchError> {
+    let pin = reached.reaches[position].pin;
+    reached
+        .base_of(pin)
+        .ok_or_else(|| BranchError::internal(format!("revision {pin} was not read")))
+}
+
+/// [`choose_start`] where the links pin or build on several revisions, from `start`, that of the
+/// first link. Its caller boxes it, as few repositories are linked so. Of two revisions on lines
+/// that diverged it takes the higher numbered one, and names the links.
+///
+/// A walk that spends its budget before it reaches the older revision proves neither, and the
+/// higher numbered one is taken. Each revision is compared once, however many links pin or build on
+/// it: a later start is newer on the line that holds it.
+async fn newest_start(
+    reached: &link::ReachedRepository,
+    mut start: Start,
+) -> Result<Start, BranchError> {
+    let mut number = number_and_metadata(reached, start.revision).await?.0;
+    let mut compared = vec![start.revision];
+    for candidate in leading_links(reached) {
+        let revision = pinned_base(reached, candidate)?;
+        if compared.contains(&revision) {
             continue;
         }
-        let (current_number, reach_number) = (number(current.pin)?, number(reach.pin)?);
-        let (newer, newer_number, older, older_number) = if reach_number > current_number {
-            (reach, reach_number, current, current_number)
+        compared.push(revision);
+        let candidate_number = number_and_metadata(reached, revision).await?.0;
+        let (newer, newer_number, older, older_number) = if candidate_number > number {
+            (revision, candidate_number, start.revision, number)
         } else {
-            (current, current_number, reach, reach_number)
+            (start.revision, number, revision, candidate_number)
         };
         let search = if newer_number == older_number {
             HistoryLineSearch::Diverged
         } else {
-            Box::pin(find_revision_in_history_line(
+            find_revision_in_history_line(
                 reached.context.clone(),
-                newer.pin,
+                newer,
                 newer_number,
-                older.pin,
+                older,
                 older_number,
-            ))
+            )
             .await?
         };
         if search == HistoryLineSearch::Diverged {
-            return Err(BranchError::from(InvalidArguments {
-                reason: format!(
-                    "the links at {} and {} pin revisions of repository {} on lines that diverged. \
-                     Pin them on one line with `lore link update <path> --pin <revision>`, \
-                     commit, and create the branch again",
-                    current.place, reach.place, reached.repository
-                ),
-            }));
+            start.diverged.get_or_insert((start.link, candidate));
         }
-        if reach_number > current_number {
-            start = candidate;
+        if candidate_number > number {
+            (start.link, start.revision, number) = (candidate, revision, candidate_number);
         }
     }
-    Ok(CascadeRepository { reached, start })
+    Ok(start)
 }
 
-/// Connects to the linked repository and creates the cascade's branch there, at the pin it starts
-/// at, returning the connection a rollback deletes it through.
+/// The refusal of a create for `links`, the positions of two links to the repository `reached` that
+/// pin revisions on lines that diverged.
+fn diverged_links(reached: &link::ReachedRepository, links: (usize, usize)) -> BranchError {
+    BranchError::from(InvalidArguments {
+        reason: format!(
+            "the links at {} and {} pin revisions of repository {} on lines that diverged. Pin them \
+             on one line with `lore link update <path> --pin <revision>`, or remove one, and commit \
+             that or the removal of a link already removed, then create the branch again",
+            reached.reaches[links.0].place, reached.reaches[links.1].place, reached.repository
+        ),
+    })
+}
+
+/// The number of `revision`, a committed revision a pin of `reached` is or builds on, and the hash of
+/// its metadata, read where no link pins it.
+async fn number_and_metadata(
+    reached: &link::ReachedRepository,
+    revision: Hash,
+) -> Result<(u64, Hash), BranchError> {
+    if let Some(walked) = reached.pins.iter().find(|walked| walked.pin == revision) {
+        return Ok((walked.number, walked.metadata));
+    }
+    let state = State::deserialize(reached.context.clone(), revision)
+        .await
+        .forward_with::<BranchError, _>(|| link::unreachable(reached.repository))?;
+    Ok((state.revision_number(), state.metadata_hash()))
+}
+
+/// What the local store says of the revision a cascade's branch starts at.
+struct StoredStart {
+    number: u64,
+    /// The branch the revision was committed on, or that of the link where the store doesn't say.
+    branch: BranchId,
+    /// Whether the store records that the remote holds the revision.
+    recorded: bool,
+    /// Whether `branch` is ahead of the remote, as a commit leaves it until a push.
+    ahead: bool,
+}
+
+/// Fails with [`InvalidArguments`], naming the branch to push, where the remote lacks the revision
+/// the cascade's branch starts at in `linked` or, as far as the local store knows, one below it, as
+/// after a commit made offline: a branch there would name a revision no one else can read. A
+/// repository that holds the branch already is given none, so it passes.
+///
+/// A revision that one the instance pushed links needs no read ([`link::WalkedPin::pushed`]). Of any
+/// other the local store says whether the remote holds it, and whether the branch it was committed
+/// on, which a link pinned to it by hand needn't follow, is ahead of the remote. Only where it holds
+/// none or the branch is ahead is the remote asked. The metadata that names the branch is read from
+/// the local store alone, where each commit made over the store writes its own. Of a branch the store
+/// holds no latest of, or one reset below the start, it doesn't say that it's ahead, so a start there
+/// passes whether or not the revisions below it are pushed.
+async fn require_held_start(
+    cascade: &LinkCascade<'_>,
+    linked: &CascadeRepository,
+) -> Result<(), BranchError> {
+    let mut pins = linked.reached.pins.iter();
+    if pins.any(|walked| walked.pushed && walked.pin == linked.revision) {
+        return Ok(());
+    }
+    let context = &linked.reached.context;
+    let (number, metadata) = number_and_metadata(&linked.reached, linked.revision).await?;
+    let branch = local_metadata_blob(context.clone(), metadata)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|metadata| metadata.get_branch().ok())
+        .unwrap_or_else(|| linked.start().branch);
+    let stored = StoredStart {
+        number,
+        branch,
+        recorded: immutable::is_recorded_durable(
+            context,
+            Address::zero_context_hash(linked.revision),
+        )
+        .await,
+        ahead: load_latest_divergent(context.clone(), branch).await?,
+    };
+    if stored.recorded && !stored.ahead {
+        return Ok(());
+    }
+    Box::pin(ask_for_held_start(cascade, linked, stored)).await
+}
+
+/// [`require_held_start`] where the local store, which says `stored`, doesn't answer. Its caller
+/// boxes it, as few creates ask. An online commit uploads itself and not the unpushed revisions
+/// below it, so those are looked for too ([`push::revision_peer_lacks`]), unless the remote's branch
+/// has the revision ([`remote_branch_has`]). The remote's answer that it holds the revision is
+/// recorded, so the next create doesn't ask for it.
+async fn ask_for_held_start(
+    cascade: &LinkCascade<'_>,
+    linked: &CascadeRepository,
+    stored: StoredStart,
+) -> Result<(), BranchError> {
+    let (context, revision) = (&linked.reached.context, linked.revision);
+    let held = stored.recorded
+        || link::remote_holds_any(context, vec![revision])
+            .await
+            .forward::<BranchError>("asking for the revision a linked branch starts at")?;
+    if held && !stored.recorded {
+        push::mark_stored_durable(context, Address::zero_context_hash(revision)).await;
+    }
+    let lacking = if !held {
+        Some(revision)
+    } else if stored.ahead && !remote_branch_has(context, revision, &stored).await? {
+        push::revision_peer_lacks(context, stored.branch, revision)
+            .await
+            .forward_any::<BranchError>("asking for what a linked branch's start builds on")?
+    } else {
+        None
+    };
+    let Some(lacking) = lacking else {
+        return Ok(());
+    };
+    if holds_remotely(context, cascade.branch).await? {
+        return Ok(());
+    }
+    Err(BranchError::from(InvalidArguments {
+        reason: format!(
+            "for the link at {}, the branch would start at revision {revision} of repository {}, \
+             and the remote doesn't hold revision {lacking}, which that is or builds on. Push \
+             branch {} of that repository with `lore push`, and create the branch again",
+            linked.start().place,
+            context.id,
+            display_name(context.clone(), stored.branch).await
+        ),
+    }))
+}
+
+/// Whether the remote's branch that `revision` was committed on has it, so that the remote holds its
+/// history: one request, however far the branch has moved on, where a search for the unpushed
+/// revisions would read the branch back to `revision`. The latest of a branch that is ahead isn't
+/// asked for, as the remote's has yet to come to it.
+async fn remote_branch_has(
+    context: &Arc<RepositoryContext>,
+    revision: Hash,
+    stored: &StoredStart,
+) -> Result<bool, BranchError> {
+    let latest = load_latest_local(context.clone(), stored.branch).await;
+    if latest.is_ok_and(|latest| latest == revision) {
+        return Ok(false);
+    }
+    let listed = find::listed_number(context, stored.branch, stored.number)
+        .await
+        .forward::<BranchError>("asking for the revision a linked branch starts at by number")?;
+    Ok(listed == Some(revision))
+}
+
+/// Connects to the linked repository and creates the cascade's branch there, at the revision it
+/// starts at, returning the connection a rollback deletes it through.
 async fn create_cascade_branch(
     cascade: &LinkCascade<'_>,
     linked: &CascadeRepository,
@@ -4093,7 +4646,7 @@ async fn create_cascade_branch(
         cascade.name,
         cascade.category,
         linked.start().branch,
-        linked.start().pin,
+        linked.revision,
     )
     .await
     .forward::<BranchError>("creating the linked branch")?;
@@ -4404,116 +4957,144 @@ fn log_cascade_failures(
     Some((first, first_linked.mounts()))
 }
 
+/// The pins of linked repositories a cascade moved, each to the revision its links move to.
+type MovedPins = HashMap<(RepositoryId, Hash), Hash>;
+
 /// Repins the links of every repository the cascade made its branch in, each after the
-/// repositories its revision links, then those of `state` and `state_staged`, returning the head
-/// and staged state [`repin_links`] leaves there.
+/// repositories its revisions link, then those of `state` and the states `staged` on it, returning
+/// the head and staged states [`repin_links`] leaves there.
 ///
-/// A holder's revision is read again here rather than kept from the walk, so the cascade holds no
+/// A holder's revisions are read again here rather than kept from the walk, so the cascade holds no
 /// state of a repository between the walk and its repins. A reused branch keeps its own history,
 /// so the links below it are left as they are.
 async fn store_cascade_repins(
     cascade: &LinkCascade<'_>,
     repository: &Arc<RepositoryContext>,
-    (state, state_staged): (&Arc<State>, Option<&Arc<State>>),
+    (state, staged): (&Arc<State>, &[Arc<State>]),
     groups: &[(RepositoryId, Vec<CascadeMount>)],
     (repositories, index): (&[CascadeRepository], &HashMap<RepositoryId, usize>),
     outcomes: &[link::LinkBranchOutcome],
     current_latest: Hash,
-) -> Result<(Hash, Option<Hash>), BranchError> {
-    let linked: Vec<Vec<usize>> = repositories
-        .iter()
-        .zip(outcomes)
-        .map(|(linked, outcome)| {
-            let start = linked.start().pin;
-            match linked
+) -> Result<(Hash, Vec<Option<Hash>>), BranchError> {
+    let mut moved = MovedPins::new();
+    // Scoped so the future does not hold the lists across the repins below.
+    {
+        let mut linked = Vec::with_capacity(repositories.len());
+        let mut changed = Vec::with_capacity(repositories.len());
+        for (holder, outcome) in repositories.iter().zip(outcomes) {
+            let below: Vec<usize> = holder
                 .reached
                 .pins
                 .iter()
-                .find(|walked| walked.pin == start)
-            {
-                Some(walked) if !outcome.reused => walked
-                    .linked
-                    .iter()
-                    .filter_map(|repository| index.get(repository).copied())
-                    .collect(),
-                _ => Vec::new(),
-            }
-        })
-        .collect();
-    let mut heads: Vec<Hash> = repositories
-        .iter()
-        .map(|linked| linked.start().pin)
-        .collect();
-    if linked.iter().any(|below| !below.is_empty()) {
-        // Few linked repositories hold links, so their repins are boxed rather than held by
-        // every create over links.
-        Box::pin(repin_holders(
-            cascade,
-            (repositories, index),
-            &linked,
-            &mut heads,
-        ))
-        .await?;
+                .filter(|walked| !outcome.reused && walked.base == holder.revision)
+                .flat_map(|walked| &walked.linked)
+                .filter_map(|repository| index.get(repository).copied())
+                .collect();
+            let reconciles = holder.staged_pins().any(|walked| walked.reconciles);
+            changed.push(!below.is_empty() || (reconciles && !outcome.reused));
+            linked.push(below);
+        }
+        if changed.contains(&true) {
+            // Few linked repositories hold links or a pending merge, so their repins are boxed
+            // rather than held by every create over links.
+            Box::pin(repin_holders(
+                cascade,
+                (repositories, index),
+                (&linked, &changed),
+                &mut moved,
+            ))
+            .await?;
+        }
+    }
+    for state_staged in staged {
+        follow_merge_entries(repository, state_staged, groups, &moved).await?;
     }
 
     repin_links(
         cascade,
         repository,
-        (state, state_staged),
+        (state, staged),
         groups,
-        (repositories, index),
-        &heads,
+        (index, &moved),
         current_latest,
     )
     .await
 }
 
-/// Repins the links each of `repositories` that links another of them holds at the pin its branch
-/// starts at, in the levels [`repin_levels`] orders them in, the repositories of a level at once, and
-/// records each head.
+/// Repins the links each of `repositories` that `changed` is set for holds at the revision its
+/// branch starts at and at the changes staged on it ([`repin_holder`]), in the levels
+/// [`repin_levels`] orders `linked` in, the repositories of a level at once, and records each pin
+/// that moves in `moved`.
 async fn repin_holders(
     cascade: &LinkCascade<'_>,
     (repositories, index): (&[CascadeRepository], &HashMap<RepositoryId, usize>),
-    linked: &[Vec<usize>],
-    heads: &mut [Hash],
+    (linked, changed): (&[Vec<usize>], &[bool]),
+    moved: &mut MovedPins,
 ) -> Result<(), BranchError> {
     for level in repin_levels(linked) {
         let work = level
-            .iter()
-            .filter(|&&position| !linked[position].is_empty())
-            .map(|&position| {
-                let heads = &*heads;
-                async move {
-                    let holder = &repositories[position];
-                    let context = &holder.reached.context;
-                    let holder_state = State::deserialize(context.clone(), holder.start().pin)
-                        .await
-                        .forward_with::<BranchError, _>(|| {
-                            format!(
-                                "deserializing the revision linked at {}",
-                                holder.start().place
-                            )
-                        })?;
-                    let holder_groups = cascade_mounts(context, &holder_state, None).await?;
-                    let (head, _staged) = repin_links(
-                        cascade,
-                        context,
-                        (&holder_state, None),
-                        &holder_groups,
-                        (repositories, index),
-                        heads,
-                        holder.start().pin,
-                    )
-                    .await?;
-                    Ok::<_, BranchError>((position, head))
-                }
-            })
+            .into_iter()
+            .filter(|&position| changed[position])
+            .map(|position| repin_holder(cascade, &repositories[position], (index, &*moved)))
             .collect();
-        for (position, head) in link::try_join_links(work).await? {
-            heads[position] = head;
+        for pins in link::try_join_links(work).await? {
+            moved.extend(pins);
         }
     }
     Ok(())
+}
+
+/// Repins the links `holder` holds at the revision its branch starts at and at each pin holding
+/// changes staged on it, returning each of those pins that moves.
+///
+/// A pending merge of the diverged history of the link's branch takes the revision the branch
+/// starts at as its first parent, so the new branch's first-parent line reaches its branch point.
+async fn repin_holder(
+    cascade: &LinkCascade<'_>,
+    holder: &CascadeRepository,
+    (index, moved): (&HashMap<RepositoryId, usize>, &MovedPins),
+) -> Result<MovedPins, BranchError> {
+    let context = &holder.reached.context;
+    let revision = holder.revision;
+    let (state, staged) = futures::future::try_join(
+        State::deserialize(context.clone(), revision),
+        Box::pin(link::try_join_links(
+            holder
+                .staged_pins()
+                .map(|walked| State::deserialize_staged(context.clone(), walked.pin, revision))
+                .collect(),
+        )),
+    )
+    .await
+    .forward_with::<BranchError, _>(|| {
+        format!(
+            "deserializing the revision linked at {}",
+            holder.start().place
+        )
+    })?;
+    let groups = cascade_mounts(context, &state, &staged).await?;
+    for state_staged in &staged {
+        if state_staged.reconciles_divergent_history(revision) {
+            state_staged.reparent_replacing(revision, revision);
+        }
+        follow_merge_entries(context, state_staged, &groups, moved).await?;
+    }
+    let (head, restaged) = repin_links(
+        cascade,
+        context,
+        (&state, &staged),
+        &groups,
+        (index, moved),
+        revision,
+    )
+    .await?;
+    Ok(holder
+        .staged_pins()
+        .zip(restaged)
+        .filter_map(|(walked, restaged)| Some((walked.pin, restaged?)))
+        .chain((head != revision).then_some((revision, head)))
+        .map(|(pin, moved)| ((context.id, pin), moved))
+        .collect())
 }
 
 /// The positions of `linked`, where `linked[i]` lists the positions the revision at `i` links, in
@@ -4554,40 +5135,35 @@ fn repin_levels(linked: &[Vec<usize>]) -> Vec<Vec<usize>> {
     ordered
 }
 
-/// Repins the links of `groups` onto the cascade's branch, moving those at the pin a linked branch
-/// starts at to that repository's head, and stores what that changes.
+/// Repins the links of `groups` onto the cascade's branch, moving those at a pin `moved` names, and
+/// stores what that changes: `state` as a revision, and the states `staged` on it. Answers as
+/// [`store_repinned_states`] does, with no entry for `staged` where nothing changes.
 ///
 /// Only a row that names an explicit branch, or whose revision moves, leaves a state to write, so
 /// the writes are boxed rather than held by every create over links.
 async fn repin_links(
     cascade: &LinkCascade<'_>,
     repository: &Arc<RepositoryContext>,
-    (state, state_staged): (&Arc<State>, Option<&Arc<State>>),
+    (state, staged): (&Arc<State>, &[Arc<State>]),
     groups: &[(RepositoryId, Vec<CascadeMount>)],
-    (repositories, index): (&[CascadeRepository], &HashMap<RepositoryId, usize>),
-    heads: &[Hash],
+    (index, moved): (&HashMap<RepositoryId, usize>, &MovedPins),
     current_latest: Hash,
-) -> Result<(Hash, Option<Hash>), BranchError> {
-    let mount_state = |mount: &CascadeMount| match state_staged {
-        Some(state_staged) if mount.staged => state_staged,
-        _ => state,
-    };
+) -> Result<(Hash, Vec<Option<Hash>>), BranchError> {
     for (link_id, mounts) in groups {
-        let Some(&position) = index.get(link_id) else {
+        if !index.contains_key(link_id) {
             continue;
-        };
-        let (pin, head) = (repositories[position].start().pin, heads[position]);
+        }
         for mount in mounts {
-            let signature = if mount.link.signature == pin {
-                head
-            } else {
-                mount.link.signature
-            };
+            let signature = moved
+                .get(&(*link_id, mount.link.signature))
+                .copied()
+                .unwrap_or(mount.link.signature);
             if mount.link.is_tracking() && signature == mount.link.signature {
                 continue;
             }
+            let holder = mount.holder(state, staged);
             link::update_link_pin_by_node(
-                mount_state(mount),
+                holder,
                 repository.clone(),
                 mount.link.repository,
                 BranchId::default(),
@@ -4601,11 +5177,11 @@ async fn repin_links(
                     mount.link.repository, cascade.name
                 )
             })?;
-            // The repin revision lists the links it stages. The staged state's next commit would
+            // The repin revision lists the links it stages. A staged state's next commit would
             // list a staged link again, so it takes the rehashed directories instead
             // ([`adopt_rehashed_directories`]).
-            if !mount.staged {
-                state
+            if mount.staged.is_none() {
+                holder
                     .node_mark(
                         repository,
                         mount.link.local_node,
@@ -4617,59 +5193,59 @@ async fn repin_links(
         }
     }
 
-    if !state.is_dirty() && state_staged.is_none_or(|state_staged| !state_staged.is_dirty()) {
-        return Ok((current_latest, None));
+    if !state.is_dirty() && !staged.iter().any(|state_staged| state_staged.is_dirty()) {
+        return Ok((current_latest, Vec::new()));
     }
     Box::pin(store_repinned_states(
         cascade,
         repository,
-        (state, state_staged),
+        (state, staged),
         current_latest,
     ))
     .await
 }
 
-/// Writes the repins `state` holds as a revision on top of `current_latest`, and `state_staged`
-/// rebased onto that revision, returning both.
-async fn store_repinned_states(
+/// Writes the repins `state` holds as a revision on top of `current_latest`, and each of `staged`
+/// rebased onto that revision. Returns that revision, and one entry per state of `staged`, in order:
+/// the staged state it's stored as, or `None` where it's unchanged.
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn store_repinned_states(
     cascade: &LinkCascade<'_>,
     repository: &Arc<RepositoryContext>,
-    (state, state_staged): (&Arc<State>, Option<&Arc<State>>),
+    (state, staged): (&Arc<State>, &[Arc<State>]),
     current_latest: Hash,
-) -> Result<(Hash, Option<Hash>), BranchError> {
-    let head = if state.is_dirty() {
-        let (head, delta) =
-            store_repin_revision(cascade, repository, state, current_latest).await?;
-        if let Some(state_staged) = state_staged
-            && state_staged.is_staged_on(current_latest)
-        {
-            let delta = delta.as_type_slice::<NodeDelta>();
-            adopt_rehashed_directories(repository, state, state_staged, delta).await?;
-        }
-        head
-    } else {
-        current_latest
-    };
+) -> impl Future<Output = Result<(Hash, Vec<Option<Hash>>), BranchError>> {
+    async move {
+        let (head, delta) = if state.is_dirty() {
+            store_repin_revision(cascade, repository, state, current_latest).await?
+        } else {
+            (current_latest, Bytes::new())
+        };
 
-    let staged = match state_staged {
-        Some(state_staged) if head != current_latest => {
-            state_staged.reparent_replacing(current_latest, head);
-            Some(state_staged)
+        let mut restaged = Vec::with_capacity(staged.len());
+        for state_staged in staged {
+            if head != current_latest {
+                if state_staged.is_staged_on(current_latest) {
+                    let delta = delta.as_type_slice::<NodeDelta>();
+                    adopt_rehashed_directories(repository, state, state_staged, delta).await?;
+                }
+                state_staged.reparent_replacing(current_latest, head);
+            } else if !state_staged.is_dirty() {
+                restaged.push(None);
+                continue;
+            }
+            restaged.push(Some(
+                state_staged
+                    .serialize(repository.clone(), cascade.token)
+                    .await
+                    .forward::<BranchError>("Failed to serialize staged state")?,
+            ));
         }
-        Some(state_staged) if state_staged.is_dirty() => Some(state_staged),
-        _ => None,
-    };
-    let staged = match staged {
-        Some(state_staged) => Some(
-            state_staged
-                .serialize(repository.clone(), cascade.token)
-                .await
-                .forward::<BranchError>("Failed to serialize staged state")?,
-        ),
-        None => None,
-    };
 
-    Ok((head, staged))
+        Ok((head, restaged))
+    }
 }
 
 /// Writes the repins `state` holds as a revision on top of `current_latest`, answering it and its
@@ -4771,10 +5347,15 @@ pub mod test_util {
     use std::sync::Arc;
 
     use super::BranchError;
+    use super::CascadeRepository;
     use super::LinkCascade;
+    use super::MovedPins;
+    use super::cascade_mounts;
     use super::repin_links;
+    use crate::link;
     use crate::lore::BranchId;
     use crate::lore::Hash;
+    use crate::lore::RepositoryId;
     use crate::repository::RepositoryContext;
     use crate::repository::RepositoryWriteToken;
     use crate::state::State;
@@ -4799,27 +5380,95 @@ pub mod test_util {
         size_of_val(&repin_links(
             &cascade(token, BranchId::default()),
             repository,
-            (state, None),
+            (state, &[]),
             &[],
-            (&[], &HashMap::new()),
-            &[],
+            (&HashMap::new(), &MovedPins::new()),
             Hash::default(),
         ))
     }
 
+    /// `reached` with where a cascade's branch starts there.
+    pub async fn cascade_start(
+        reached: link::ReachedRepository,
+    ) -> Result<CascadeRepository, BranchError> {
+        let start = super::choose_start(&reached).await?;
+        if let Some(links) = start.diverged {
+            return Err(super::diverged_links(&reached, links));
+        }
+        Ok(CascadeRepository {
+            reached,
+            start: start.link,
+            revision: start.revision,
+        })
+    }
+
+    /// The repositories the links of `state`, a revision of `branch`, and of `state_staged`, staged
+    /// on it, reach, each with where a cascade's branch starts there, as a branch create settles
+    /// them.
+    pub async fn linked_starts(
+        repository: &Arc<RepositoryContext>,
+        token: &RepositoryWriteToken,
+        (state, state_staged): (&Arc<State>, Option<&Arc<State>>),
+        branch: BranchId,
+    ) -> Result<Vec<CascadeRepository>, BranchError> {
+        let staged = state_staged.map_or(&[][..], std::slice::from_ref);
+        let groups = cascade_mounts(repository, state, staged).await?;
+        super::linked_starts(
+            &cascade(token, BranchId::from([1; 16])),
+            repository,
+            (state, state_staged),
+            &groups,
+            branch,
+        )
+        .await
+    }
+
+    /// Checks that the remote holds the revision a cascade's branch starts at in `linked`.
+    pub async fn require_held_start(
+        token: &RepositoryWriteToken,
+        linked: &CascadeRepository,
+    ) -> Result<(), BranchError> {
+        super::require_held_start(&cascade(token, BranchId::from([1; 16])), linked).await
+    }
+
+    /// Repins the links `state` and the states `staged` on it hold to `linked` onto `branch`,
+    /// moving those at `from` to `to`, and stores what that changes, as a cascade does.
+    pub async fn repin_links_to(
+        repository: &Arc<RepositoryContext>,
+        token: &RepositoryWriteToken,
+        branch: BranchId,
+        (state, staged): (&Arc<State>, &[Arc<State>]),
+        linked: RepositoryId,
+        (from, to): (Hash, Hash),
+    ) -> Result<(Hash, Vec<Option<Hash>>), BranchError> {
+        let groups = cascade_mounts(repository, state, staged).await?;
+        repin_links(
+            &cascade(token, branch),
+            repository,
+            (state, staged),
+            &groups,
+            (
+                &HashMap::from([(linked, 0)]),
+                &MovedPins::from([((linked, from), to)]),
+            ),
+            state.revision(),
+        )
+        .await
+    }
+
     /// Writes the repins `state` holds as a revision of `branch` on top of `current_latest`, and
-    /// `state_staged` rebased onto it, as a cascade does once it repinned the links.
+    /// each of `staged` rebased onto it, as a cascade does once it repinned the links.
     pub async fn store_repinned_states(
         repository: &Arc<RepositoryContext>,
         token: &RepositoryWriteToken,
         branch: BranchId,
-        (state, state_staged): (&Arc<State>, Option<&Arc<State>>),
+        (state, staged): (&Arc<State>, &[Arc<State>]),
         current_latest: Hash,
-    ) -> Result<(Hash, Option<Hash>), BranchError> {
+    ) -> Result<(Hash, Vec<Option<Hash>>), BranchError> {
         super::store_repinned_states(
             &cascade(token, branch),
             repository,
-            (state, state_staged),
+            (state, staged),
             current_latest,
         )
         .await
@@ -4878,12 +5527,12 @@ pub fn delete(
 ) -> impl Future<Output = Result<ArchivedName, BranchError>> {
     async move {
         // Do not allow deleting the current branch
-        if let Ok((_revision, current_branch)) =
-            crate::instance::load_current_anchor(&repository).await
-            && current_branch == branch
-        {
+        let is_current = crate::instance::load_current_anchor(&repository)
+            .await
+            .is_ok_and(|(_revision, current_branch)| current_branch == branch);
+        if is_current {
             return Err(BranchError::from(DeleteCurrent {
-                branch: branch.to_string(),
+                branch: display_name(repository, branch).await,
             }));
         }
 
@@ -4981,14 +5630,15 @@ pub async fn archives_locally(
 }
 
 /// Archives `branch` with [`archive_record`]. Refuses a protected branch, the default branch and a
-/// branch without a branch point. Checks no current anchor and sends no event. The name in the
-/// branch's metadata must map to the branch, as [`load_name_to_id`] looks it up, and otherwise the
-/// branch is archived already. A remote that refuses the lookup, or a failed read of the derived
-/// id's latest or metadata, fails the archive with that error. A branch whose local store maps its
-/// name to nothing, and whose name the remote's mapping or the id derived from the name maps to it,
-/// is archived again: the lookup caches that mapping and the remote's metadata. Metadata that says
-/// the branch is archived while its name maps to it, as an older version's restore or an archive
-/// that stopped between its swap and its release leaves it, is archived the same way.
+/// branch without a branch point, and fails where the metadata those checks read fails to read.
+/// Checks no current anchor and sends no event. The name in the branch's metadata must map to the
+/// branch, as [`load_name_to_id`] looks it up, and otherwise the branch is archived already. A
+/// remote that refuses the lookup, or a failed read of the name's mapping or of the derived id's
+/// latest or metadata, fails the archive with that error. A branch whose local store maps its name
+/// to nothing, and whose name the remote's mapping or the id derived from the name maps to it, is
+/// archived again: the lookup caches that mapping and the remote's metadata. Metadata that says the
+/// branch is archived while its name maps to it, as an older version's restore or an archive that
+/// stopped between its swap and its release leaves it, is archived the same way.
 ///
 /// Metadata that records a restore in progress, or one that stopped ([`RESTORING`]), is settled
 /// ([`settle_pending_restore`]): the archive swaps the record out and releases the name it names,
@@ -4996,13 +5646,22 @@ pub async fn archives_locally(
 /// the record stayed, is archived as above. A metadata key that changed since the archive read it,
 /// as a restore, a protect or a metadata edit leaves it, sends the archive back to its read. A
 /// [`RELEASED`] name other than the branch's own, which a settled restore had claimed, is released
-/// before the lookup ([`unmarked`]), and the entry stays for the next restore to release again and
-/// remove. A branch whose name doesn't map to it then answers [`Archived::Already`], unless this
-/// archive's settle released a name that mapped to the branch, the claim of the restore it settled:
-/// the branch read as live under that name, and answers [`Archived::Now`]. So of two archives that
-/// settle one restore, one archives the branch, and an archive that settles a restore stopped
-/// before its claim answers [`Archived::Already`], as does one that releases only a [`RELEASED`]
-/// name, the claim of a restore settled before.
+/// before the lookup ([`unmarked`]) where the archive settled none itself, and the entry stays for
+/// the next restore to release again and remove. A branch whose name doesn't map to it then answers
+/// [`Archived::Already`], unless this archive's settle released a name that mapped to the branch,
+/// the claim of the restore it settled: the branch read as live under that name, and answers
+/// [`Archived::Now`]. So of two archives that settle one restore, one archives the branch, and an
+/// archive that settles a restore stopped before its claim answers [`Archived::Already`], as does
+/// one that releases only a [`RELEASED`] name, the claim of a restore settled before.
+///
+/// The archive reads the mapping of the branch's own name before each settle. A failed read fails
+/// the archive before it releases any name, so a later archive can still answer [`Archived::Now`].
+/// Once a settle has released a claim, a read that fails, other than as refused or cancelled, counts
+/// as the name mapping to the branch. A lookup that fails after a settle released the last name that
+/// mapped to the branch answers [`Archived::Now`] where nothing changed the metadata since
+/// ([`reads_as_unmapped`]). Otherwise it fails the archive with its error. A call the store throttles
+/// once a settle has swapped the record out fails the archive as internal ([`not_to_retry`]).
+/// Whether the branch is the default one is read once, before any settle.
 ///
 /// Returns the archive's future with its answer, without a future of its own.
 pub fn archive_local(
@@ -5014,12 +5673,79 @@ pub fn archive_local(
     })
 }
 
+/// The error of an archive that a call which failed with `err` ends after a settle wrote: an internal
+/// error for one the store throttled, and `err` for any other. An archive sent again can find that
+/// the restore's claim was the last name of the branch, and answer [`Archived::Already`].
+fn not_to_retry(err: BranchError) -> BranchError {
+    if err.is_slow_down() {
+        BranchError::internal_with_context(err, "archiving a branch whose restore was settled")
+    } else {
+        err
+    }
+}
+
+/// What the settles of an archive left of the names that mapped to its branch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettledNames {
+    /// It settled no restore.
+    Unsettled,
+    /// It settled restores and released no claim.
+    Unclaimed,
+    /// It released a claim. `own_name_held` says whether the branch's own name may map to it: it did
+    /// at the last settle, other than by the claim that settle released, or another writer changed
+    /// the metadata since.
+    Released { own_name_held: bool },
+}
+
+impl SettledNames {
+    /// Whether a settle released a claim.
+    fn released(self) -> bool {
+        matches!(self, Self::Released { .. })
+    }
+
+    /// What is known of the names once another writer changed the branch's metadata.
+    fn changed(self) -> Self {
+        if self.released() {
+            Self::Released {
+                own_name_held: true,
+            }
+        } else {
+            self
+        }
+    }
+
+    /// The error of an archive that fails with `err`: `err` itself, or, once it settled a restore,
+    /// what [`not_to_retry`] makes of it.
+    fn failure(self, err: BranchError) -> BranchError {
+        if self == Self::Unsettled {
+            err
+        } else {
+            not_to_retry(err)
+        }
+    }
+
+    /// Whether the settles released the last name that mapped to the branch, and nothing changed its
+    /// metadata since.
+    fn all_released(self) -> bool {
+        matches!(
+            self,
+            Self::Released {
+                own_name_held: false
+            }
+        )
+    }
+}
+
 /// [`archive_local`] with the branch's name and whether the archive changes the branch's names in
 /// the local store, as [`ArchivedName::local`] says, which stops before each write where
 /// `discards`, as a client's dry run does, answering [`Archived::Now`]. A dry run that finds a
-/// restore to settle answers whether the local store holds the metadata the settle would swap.
+/// restore to settle reads the mapping of the branch's own name, as the archive does before the
+/// settle, and answers whether the local store holds the metadata the settle would swap.
 ///
-/// Not an `async fn`, which would hold a second copy of its arguments.
+/// Not an `async fn`, which would hold a second copy of its arguments. It copies the name a restore
+/// claims from the metadata after it reads the mapping of the branch's own name, so the future holds
+/// no copy across the read. The hash a settle wrote is kept where the hash the archive reads is,
+/// until the next read compares the two, so the future holds one hash.
 #[allow(clippy::manual_async_fn)]
 fn archive_loop(
     repository: Arc<RepositoryContext>,
@@ -5027,20 +5753,43 @@ fn archive_loop(
     discards: bool,
 ) -> impl Future<Output = Result<(Archived, String, bool), BranchError>> {
     async move {
-        let mut settled = false;
-        let mut released_name = false;
+        let mut read = Hash::default();
+        let mut names = SettledNames::Unsettled;
         let archived = loop {
-            let (read, read_locally, branch_metadata) =
-                archivable_metadata(&repository, branch).await?;
+            let (read_locally, branch_metadata) = {
+                let (found, read_locally, branch_metadata) =
+                    archivable_metadata(&repository, branch)
+                        .await
+                        .map_err(|err| names.failure(err))?;
+                if read.is_zero() {
+                    refuse_default(&repository, branch, &branch_metadata).await?;
+                }
+                if found != read {
+                    names = names.changed();
+                }
+                read = found;
+                (read_locally, branch_metadata)
+            };
             let branch_name = name(&branch_metadata).unwrap_or_default().to_string();
+            if branch_name.is_empty() {
+                return Err(BranchError::from(BranchNotFound {
+                    branch: branch.to_string(),
+                }));
+            }
             #[cfg(feature = "test-util")]
             crate::test_util::branch_step(crate::test_util::BranchStep::ArchiveMetadataRead).await;
-            if let Some(pending) = restoring(&branch_metadata) {
+            if restoring(&branch_metadata).is_some() {
+                let held = match local_name_mapping(repository.clone(), &branch_name).await {
+                    Ok(held) => held == branch,
+                    Err(err) if names.released() && !refused_or_cancelled(&err) => true,
+                    Err(err) => return Err(names.failure(err)),
+                };
                 if discards {
                     break (Archived::Now, branch_name, read_locally);
                 }
-                let pending = pending.to_string();
-                if let Some((_settled, released)) = settle_pending_restore(
+                let pending = restoring(&branch_metadata).unwrap_or_default().to_string();
+                let own_name_held = held && !fold_eq(&pending, &branch_name);
+                if let Some(settled) = settle_pending_restore(
                     repository.clone(),
                     branch,
                     read,
@@ -5048,14 +5797,19 @@ fn archive_loop(
                     branch_metadata,
                     &pending,
                 )
-                .await?
+                .await
+                .map_err(|err| names.failure(err))?
                 {
-                    settled = true;
-                    released_name |= released;
+                    read = settled.metadata;
+                    names = if settled.released.map_err(not_to_retry)? || names.released() {
+                        SettledNames::Released { own_name_held }
+                    } else {
+                        SettledNames::Unclaimed
+                    };
                 }
                 continue;
             }
-            if !settled
+            if names == SettledNames::Unsettled
                 && !discards
                 && let Some(marked) = released(&branch_metadata)
                 && !fold_eq(marked, &branch_name)
@@ -5066,18 +5820,18 @@ fn archive_loop(
             let (mapped, from_remote) =
                 match load_name_to_id_located(repository.clone(), &branch_name).await {
                     Ok((held, from_remote)) => (held == branch, from_remote),
-                    Err(err) if err.is_branch_not_found() => (false, false),
-                    Err(err) => return Err(err),
+                    Err(err) if reads_as_unmapped(&err, names.all_released()) => (false, false),
+                    Err(err) => return Err(names.failure(err)),
                 };
             if !mapped {
-                if released_name {
+                if names.released() {
                     break (Archived::Now, branch_name, true);
                 }
                 break (Archived::Already, branch_name, false);
             }
             // The remote's mapping may name the id derived from the name, whose metadata the local
             // store holds and the archive swaps there.
-            let local = released_name
+            let local = names.released()
                 || !from_remote
                 || (read_locally && branch == fallback_id(&branch_name));
             #[cfg(feature = "test-util")]
@@ -5101,12 +5855,25 @@ fn archive_loop(
                     lore_debug!(
                         "Branch {branch} changed since the archive read it as {branch_name}"
                     );
+                    names = names.changed();
                 }
-                Err(err) => return Err(err),
+                Err(err) => return Err(names.failure(err)),
             }
         };
         Ok(archived)
     }
+}
+
+/// Whether an archive takes `err`, which its lookup of the branch's own name failed with, as the
+/// name mapping to nothing. It does where the lookup found no branch, and where `names_released`
+/// says that this archive's settles released every name that mapped to the branch, and that the
+/// metadata it then read is what its last settle wrote. A restore changes the metadata before it
+/// claims a name, so only one settled before its claim can map a name to the branch there, as it can
+/// right after a lookup. Failing would lose the answer [`Archived::Now`]: a later archive, with no
+/// claim left to release, can answer [`Archived::Already`]. A refusal or a cancel of the call fails
+/// the archive.
+fn reads_as_unmapped(err: &BranchError, names_released: bool) -> bool {
+    err.is_branch_not_found() || (names_released && !refused_or_cancelled(err))
 }
 
 /// The name an archive's refusal of `branch`, whose metadata is `metadata`, names: its name, or its
@@ -5137,58 +5904,50 @@ pub fn refuse_unarchivable(branch: BranchId, metadata: &Metadata) -> Result<(), 
 
 /// Refuses, as [`archive_local`] does, to archive `branch`, whose metadata is `metadata`, where it
 /// is the repository's default branch ([`DeleteDefault`]). Reads the repository's metadata pointer
-/// and its blob; a failed read refuses nothing, as the archive's check doesn't.
+/// and its blob, and fails where either fails to read. A repository without metadata, or whose
+/// metadata the store doesn't hold or names no default branch, refuses nothing, and nor does one
+/// whose pointer the local store lacks and the remote doesn't answer.
 pub async fn refuse_default(
     repository: &Arc<RepositoryContext>,
     branch: BranchId,
     metadata: &Metadata,
 ) -> Result<(), BranchError> {
-    if let Ok(repository_metadata) = repository::metadata_hash(repository.clone()).await
-        && let Ok(repository_metadata) =
-            repository::metadata(repository.clone(), repository_metadata).await
-        && repository_metadata.default_branch == branch
-    {
-        return Err(BranchError::from(DeleteDefault {
+    let repository_metadata = match repository::metadata_hash(repository.clone()).await {
+        Ok(hash) => strict_metadata(repository.clone(), hash)
+            .await
+            .forward::<BranchError>("reading the repository metadata"),
+        Err(err) => Err(err).forward::<BranchError>("reading the repository metadata pointer"),
+    };
+    let default_branch = match repository_metadata {
+        Ok(repository_metadata) => repository_metadata.get_context(repository::DEFAULT_BRANCH),
+        Err(err) if is_absent(&err) => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    match default_branch {
+        Ok(default_branch) if default_branch == branch => Err(BranchError::from(DeleteDefault {
             branch: refused_name(branch, metadata),
-        }));
+        })),
+        Err(err) if !err.is_file_not_found() => {
+            Err(err).forward::<BranchError>("reading the repository's default branch")
+        }
+        _ => Ok(()),
     }
-    Ok(())
 }
 
 /// The metadata of `branch`, as [`load_local_or_remote`] reads it, with its hash and whether the
-/// read was local, where [`archive_local`] may archive the branch. A protected branch and one
-/// without a branch point are refused ([`refuse_unarchivable`]), then the default branch
-/// ([`refuse_default`]). A refusal of the read passes on; metadata that can't be read otherwise, or
-/// holds no name, fails with [`BranchNotFound`] naming the branch.
+/// read was local, where the metadata lets [`archive_local`] archive the branch. A protected branch
+/// and one without a branch point are refused ([`refuse_unarchivable`]). A branch without metadata
+/// fails with [`BranchNotFound`] naming the branch, as does one whose metadata pointer the local
+/// store lacks and the remote doesn't answer. A failed read of the metadata fails with its own
+/// error, and metadata the store doesn't hold with `AddressNotFound`.
 async fn archivable_metadata(
     repository: &Arc<RepositoryContext>,
     branch: BranchId,
 ) -> Result<(Hash, bool, Metadata), BranchError> {
-    let unreadable = |err: BranchError| {
-        if is_refusal(&err) {
-            return err;
-        }
-        BranchError::BranchNotFound(
-            BranchNotFound {
-                branch: branch.to_string(),
-            }
-            .chain_err_from(err, "reading the metadata of the branch to archive"),
-        )
-    };
     let (read, read_locally) =
-        load_local_or_remote(repository.clone(), BranchValue::Metadata, branch)
-            .await
-            .map_err(unreadable)?;
-    let branch_metadata = load_metadata(repository.clone(), read)
-        .await
-        .map_err(unreadable)?;
+        load_local_or_remote(repository.clone(), BranchValue::Metadata, branch).await?;
+    let branch_metadata = load_metadata(repository.clone(), read).await?;
     refuse_unarchivable(branch, &branch_metadata)?;
-    refuse_default(repository, branch, &branch_metadata).await?;
-    if name(&branch_metadata).unwrap_or_default().is_empty() {
-        return Err(BranchError::from(BranchNotFound {
-            branch: branch.to_string(),
-        }));
-    }
     Ok((read, read_locally, branch_metadata))
 }
 

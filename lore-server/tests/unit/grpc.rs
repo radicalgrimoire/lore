@@ -3,6 +3,7 @@
 mod branch_scope;
 mod causal_lock;
 mod environment;
+mod failed_reads;
 mod forwarded_lock_service;
 mod forwarded_repository;
 mod forwarded_requests;
@@ -15,6 +16,7 @@ mod repository;
 mod repository_metadata;
 mod revision;
 mod server;
+mod stalled_notification;
 mod storage;
 mod storage_service;
 mod thinclient;
@@ -1008,6 +1010,21 @@ mod filter_slow_down_tests {
         let status = none_or_status(failed, StoreError::is_address_not_found)
             .expect_err("an undiscarded error must not become None");
         assert_eq!(status.code(), Code::Internal);
+    }
+
+    /// A read that stopped because its request was cancelled is no failure of the server.
+    #[test]
+    fn a_cancelled_read_answers_cancelled() {
+        let cancelled = || Err::<i32, _>(StoreError::from(lore_base::error::Cancelled));
+        let answers = [
+            none_or_status(cancelled(), StoreError::is_address_not_found),
+            listed_record(cancelled(), "record", 1),
+            found_or_status(cancelled(), |_err| Status::not_found("absent")).map(Some),
+        ];
+        for answer in answers {
+            let status = answer.expect_err("a cancelled read must not become None");
+            assert_eq!(status.code(), Code::Cancelled);
+        }
     }
 
     #[test]

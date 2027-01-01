@@ -179,6 +179,7 @@ renders as a trailing separator, which the whitespace hook rejects — write the
 * [`lore lock status`↴](#lore-lock-status)
 * [`lore lock query`↴](#lore-lock-query)
 * [`lore lock release`↴](#lore-lock-release)
+* [`lore lock renew`↴](#lore-lock-renew)
 * [`lore scope`↴](#lore-scope)
 * [`lore scope create`↴](#lore-scope-create)
 * [`lore scope info`↴](#lore-scope-info)
@@ -811,6 +812,12 @@ Get info about the given branch
 
 Create a new branch
 
+The command also creates the branch in each linked repository, except those linked with --disable-branching and those that refuse you. Where it can't start there, as the links pin revisions that diverged, the remote lacks the one it would start at or, as far as the local store knows, one below it, or the branch couldn't hold an uncommitted change below a link, the command fails and creates no branch. The branch is created in the layers last: where that fails, the repository already has the branch, and with --force the old one is replaced.
+
+With --force, a branch the command finds under the name is archived, locally and, where it can be, on the remote, and the new branch takes the name. The repository's links are checked before anything is archived, but not those of its layers. Where the archive fails and the name is still taken, the command creates no branch and fails with the reason, such as that the branch is protected, that it is the default or the current branch, or that the remote refused. Where the remote's archive fails and the name is free, as where the remote can't be reached, the command creates the branch, and the remote may keep the old one.
+
+Uncommitted edits come along to the new branch, and locks stay with the branch that holds them. Where the server serves causal locks, the command names each file with an edit marked dirty or staged whose lock the branch you leave holds for you, with the command that moves it, or, where the branch you come to is in another scope, the command that locks the file there. It doesn't ask the server with --local, --offline or --dry-run
+
 **Usage:** `lore branch create [OPTIONS] <branch>`
 
 ###### **Arguments:**
@@ -827,6 +834,8 @@ Create a new branch
 ## `lore branch switch`
 
 Switch to a different branch
+
+Uncommitted edits come along, unless --reset discards them, and locks stay with the branch that holds them. Where the server serves causal locks, the command names each file with an edit marked dirty, or staged under --force, whose lock the branch you leave holds for you, with the command that moves it, or, where the branch you come to is in another scope, the command that locks the file there. It doesn't ask the server with --local, --offline or --dry-run
 
 **Usage:** `lore branch switch [OPTIONS] <branch> [revision]`
 
@@ -2910,6 +2919,7 @@ Lock file
 * `status` — Get lock status on file(s)
 * `query` — Query the lock status given a branch, owner or path
 * `release` — Release lock on file(s)
+* `renew` — Renew lock on file(s)
 
 
 
@@ -2917,7 +2927,9 @@ Lock file
 
 Acquire lock on file(s)
 
-**Usage:** `lore lock acquire <paths|--branch <branch>|--partial|--override-indeterminate|--owner <user>>`
+Leaves out a path outside your view, or one that is ignored and not in your revision: it takes and moves no lock on the file, names it and why it's left out, and doesn't fail for it. With --force, it leaves out no path, so it locks a file outside your view, and fails for one your revision doesn't hold. With --from and no paths, it moves the branch's locks whether or not your view holds the files. Against a server that doesn't serve causal locks, or in a dry run that names paths, what you've staged decides in place of your revision
+
+**Usage:** `lore lock acquire <paths|--branch <branch>|--partial|--override-indeterminate|--owner <user>|--from <branch>>`
 
 ###### **Arguments:**
 
@@ -2929,12 +2941,15 @@ Acquire lock on file(s)
 * `--partial` — Keep the locks the server grants even where it denies others, and go on through every group of files the server takes at once, rather than stop at the first denial. A server that doesn't serve causal locks ignores it
 * `--override-indeterminate` — Lock a file whose history on the branch can't be placed ahead of or behind its chain latest. Needs a repository Owner or Admin; a server that doesn't serve causal locks ignores it
 * `--owner <user>` — User, by name or ID, the locks are held for, rather than the caller. Needs a repository Owner or Admin
+* `--from <branch>` — Move the locks this branch holds for you to the current branch, or the one --branch names, with no moment at which another branch can take them: those on the paths, or with no paths every one it holds in the current repository, not those in repositories it links. A path it holds no lock on is acquired; with no paths the command takes no new lock, and fails, naming the file, for a lock that ends before it moves. A lock that moves stays yours, whoever --owner names. Needs a branch in the same scope and a server that serves causal locks
 
 
 
 ## `lore lock status`
 
 Get lock status on file(s)
+
+Doesn't check a file outside your view, or one that is ignored and not in your revision: it names each such file and why it's left out, and someone can hold its lock. With --force, it leaves out no file. Against a server that doesn't serve causal locks, what you've staged decides in place of your revision
 
 **Usage:** `lore lock status [OPTIONS] [paths]...`
 
@@ -2952,7 +2967,9 @@ Get lock status on file(s)
 
 Query the lock status given a branch, owner or path
 
-Against a server that serves causal locks, a query without --path asks only the current repository, and leaves out the locks in repositories it links
+Against a server that serves causal locks, a query shows when each lock expires, and one without --path asks only the current repository and leaves out the locks in repositories it links.
+
+With --path, it doesn't check a file outside your view, or one that is ignored and not in your revision: it names the file and why it's left out, and someone can hold its lock. With --force, it leaves out no file. Against a server that serves causal locks, it can't look up a file that your revision doesn't hold, also with --force: it lists no lock, though someone can hold one. Against a server that doesn't, what you've staged decides in place of your revision
 
 **Usage:** `lore lock query [OPTIONS]`
 
@@ -2968,7 +2985,9 @@ Against a server that serves causal locks, a query without --path asks only the 
 
 Release lock on file(s)
 
-With --force, release the locks on the paths, or with no paths every lock the branch holds, whoever holds them. Against a server that serves causal locks, releasing the caller's own locks needs only that the caller holds them; releasing another user's needs a repository Owner or Admin. On a server without authentication, which records every caller as one user, every lock counts as the caller's own. With paths, it reads each file's lock first, and a lock of the caller's that changes hands before its release stays held, left out of "Lock released on files:" and of the count of locks released. With no paths, a listed lock that moves to another branch, or to a user other than the one --owner names, before its release stays held and is left out likewise. With no paths, or with --holder, it releases only the current repository's locks, not those in repositories it links
+You can name a file whether or not your view holds it. A path that is ignored and not in your revision is left out and named, unless you give --force. Against a server that doesn't serve causal locks, what you've staged decides in place of your revision.
+
+With --force, release the locks on the paths, or with no paths every lock the branch holds, whoever holds them, unless --owner names a user. Against a server that serves causal locks, releasing the caller's own locks needs only that the caller holds them; releasing another user's needs a repository Owner or Admin. On a server without authentication, which records every caller as one user, every lock counts as the caller's own, but such a server refuses a release of paths for another named user it records a lock for. With paths, against a server that serves causal locks, it reads each file's lock first, and a lock of the caller's, or with --owner any lock, that changes hands before its release stays held, left out of "Lock released on files:" and of the count of locks released. With no paths, a listed lock that moves to another branch, or to a user other than the one --owner names, before its release stays held and is left out likewise. With no paths, or with --holder, it releases only the current repository's locks, not those in repositories it links
 
 **Usage:** `lore lock release [OPTIONS] [paths]...`
 
@@ -2979,8 +2998,30 @@ With --force, release the locks on the paths, or with no paths every lock the br
 ###### **Options:**
 
 * `--branch <branch>` — Branch where lock was acquired
-* `--owner <owner>` — Owner of the lock
+* `--owner <owner>` — Release only the locks this user, by name or ID, holds: on the paths, or with --force and no paths, those the branch holds. A file on which the user holds no lock counts as one without a lock
+
+   Beside paths, your own ID, and the username your login's token carries, always name you. For any other, the command fails before it releases any lock where no single user has the name and no user the ID; where the server can't look users up, it's taken as an ID, unless it's the display name that token carries. Without paths, a name the server doesn't know is taken as an ID.
+
+   Against a server that serves causal locks, the locks of another user need --force. On one without authentication, so do the locks it records for `<unknown>`, which can be yours, unless you run without an identity or with an identity token alone. Against a server that doesn't serve them, the command reads the locks on the paths first: one that passes to another user around that read can still be released, and one taken just before it can be missed
 * `--holder <user>` — With --force and no paths, release every lock this user, by name or ID, holds in the repository, on whichever branch holds it, and the user's reservations. With --dry-run, lists the user's held locks only. Needs a repository Owner or Admin, and a server that serves causal locks
+
+
+
+## `lore lock renew`
+
+Renew lock on file(s)
+
+A lock on a server that serves causal locks expires seven days after it was taken, moved to another branch or last renewed. Renews the locks the branch holds for you on the paths, or with no paths every lock it holds for you in the current repository, whether or not your view holds the files. A lock in a repository it links is renewed by its path. A path that is ignored and not in your revision is left out and named. Any other path your revision doesn't hold fails it before it renews any lock, and so does an ignored one with --force. Prints each file with the time its lock now expires, then names each file whose lock the branch doesn't hold for you, and fails where there is one. With no paths it can't name a lock that had already gone, such as one that expired: name the paths to find out. Needs a server that serves causal locks
+
+**Usage:** `lore lock renew [OPTIONS] [paths]...`
+
+###### **Arguments:**
+
+* `<paths>` — Any number of file paths to renew the lock
+
+###### **Options:**
+
+* `--branch <branch>` — Branch that holds the lock
 
 
 

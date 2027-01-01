@@ -40,8 +40,14 @@ use futures::FutureExt;
 use futures::Stream;
 pub use grpc_internal_server::GrpcInternalServerBuilder;
 use lore_base::error::Cancelled;
+use lore_base::error::is_absent;
+use lore_base::error::is_damaged;
+use lore_base::types::Address;
 use lore_base::types::Context;
 use lore_base::types::Hash;
+use lore_error_set::FfiError;
+use lore_proto::lore::error::v1::ErrorReason;
+use lore_proto::lore::error::v1::LORE_ERROR_DOMAIN;
 use lore_revision::branch::BranchError;
 use lore_revision::commit::CommitError;
 use lore_revision::diff::DiffError;
@@ -49,6 +55,7 @@ use lore_revision::find::FindError;
 use lore_revision::immutable::ImmutableError;
 use lore_revision::link::LinkError;
 use lore_revision::lore::RepositoryId;
+use lore_revision::metadata::METADATA_MAX_SIZE;
 use lore_revision::metadata::MetadataError;
 use lore_revision::metadata::branch::BranchMetadataError;
 use lore_revision::metadata::repository::RepositoryMetadataError;
@@ -58,8 +65,12 @@ use lore_revision::repository::RepositoryWriteToken;
 use lore_revision::repository::ServerContext;
 use lore_revision::runtime::Cancellation;
 use lore_revision::scope::ScopeError;
+use lore_revision::state::StateData;
 use lore_revision::state::StateError;
+use lore_storage::Fragment;
+use lore_storage::FragmentFlags;
 use lore_storage::StoreError;
+use lore_storage::defragment::checked_list;
 use lore_storage::error::StorageError;
 use lore_telemetry::InstrumentProvider;
 use lore_transport::grpc::CORRELATION_ID_HEADER;
@@ -81,9 +92,12 @@ use tonic::Code;
 use tonic::Extensions;
 use tonic::Status;
 use tonic::metadata::MetadataMap;
+use tonic_types::ErrorDetails;
+use tonic_types::StatusExt;
 use tracing::debug;
 use tracing::info;
 use tracing::warn;
+use zerocopy::FromBytes;
 
 use crate::auth::jwt::AuthorizationToken;
 use crate::authnz::repository_authorizer::Grants;
@@ -772,57 +786,83 @@ pub async fn may_administer_repository(
 }
 
 /// The metadata of `repository`, refused with `not_found` where the repository or its metadata
-/// doesn't exist. Reads only, so it does not repair the name mapping and may run before the
-/// caller is authorized.
+/// doesn't exist, and as [`found_or_status`] says where a read fails. Reads only, so it does not
+/// repair the name mapping and may run before the caller is authorized.
 pub async fn read_repository_metadata(
     repository: Arc<lore_revision::repository::RepositoryContext>,
 ) -> Result<lore_revision::metadata::Metadata, Status> {
-    let not_found = || Status::not_found("Repository does not exist");
-    let internal = |err: &dyn std::fmt::Display| {
-        Status::internal(format!("Failed to read repository metadata: {err}"))
-    };
-    let hash = lore_revision::repository::metadata_hash(repository.clone())
-        .await
-        .filter_slow_down()?
-        .warn_map_err(|err| {
-            if err.is_not_found() || err.is_repository_not_found() || err.is_address_not_found() {
-                not_found()
-            } else {
-                internal(err)
-            }
-        })?;
-    lore_revision::metadata::Metadata::deserialize(repository, hash)
-        .await
-        .filter_slow_down()?
-        .warn_map_err(|err| {
-            if err.is_not_found() || err.is_address_not_found() {
-                not_found()
-            } else {
-                internal(err)
-            }
-        })
+    let hash = found_or_status(
+        lore_revision::repository::metadata_hash(repository.clone()).await,
+        repository_missing,
+    )?;
+    found_or_status(
+        lore_revision::metadata::Metadata::deserialize(repository, hash).await,
+        repository_missing,
+    )
+}
+
+/// The answer for a repository that doesn't exist, or whose metadata doesn't.
+fn repository_missing<E>(_err: &E) -> Status {
+    Status::not_found("Repository does not exist")
+}
+
+/// The metadata blob `hash` names in `repository`, which a metadata write says it replaces, refused
+/// as [`read_named_metadata`] refuses it. The zero hash names no metadata, and reads as empty without
+/// asking the store.
+#[inline]
+pub(crate) fn read_current_metadata(
+    repository: Arc<lore_revision::repository::RepositoryContext>,
+    hash: Hash,
+) -> impl Future<Output = Result<lore_revision::metadata::Metadata, Status>> {
+    read_named_metadata(repository, hash, "current")
 }
 
 /// The metadata blob `hash` names in `repository`, which a metadata write proposes to store,
-/// refused with `invalid_argument` where it doesn't read as metadata or [`refuse_doubled_keys`]
-/// refuses it.
+/// refused as [`read_named_metadata`] refuses it, and with `invalid_argument` where
+/// [`refuse_doubled_keys`] refuses it.
 ///
-/// Returns the read's future with the checks mapped onto its output, so it holds nothing beside
+/// Returns the read's future with the check mapped onto its output, so it holds nothing beside
 /// the read.
 #[inline]
 pub fn read_proposed_metadata(
     repository: Arc<lore_revision::repository::RepositoryContext>,
     hash: Hash,
 ) -> impl Future<Output = Result<lore_revision::metadata::Metadata, Status>> {
-    lore_revision::metadata::Metadata::deserialize(repository, hash).map(|read| {
-        let metadata = read.filter_slow_down()?.map_err(|err| {
-            warn_error_to_status(&err, |err| {
-                Status::invalid_argument(format!("failed to deserialize proposed metadata: {err}"))
-            })
-        })?;
+    read_named_metadata(repository, hash, "proposed").map(|read| {
+        let metadata = read?;
         refuse_doubled_keys(&metadata)?;
         Ok(metadata)
     })
+}
+
+/// The metadata blob `hash` names in `repository`, which a metadata write names as `named`, refused
+/// with `invalid_argument` where the store doesn't hold it, or holds content there that this build
+/// can't take for metadata: something else, a newer version, or more than metadata can be. A read
+/// that fails, or finds damaged content, answers as [`found_or_status`] does.
+///
+/// As in [`read_named_state`], a second read tells content of another kind from damaged content
+/// ([`holds_intact`]).
+///
+/// Not an `async fn`, which would hold a second copy of its arguments.
+#[allow(clippy::manual_async_fn)]
+fn read_named_metadata(
+    repository: Arc<lore_revision::repository::RepositoryContext>,
+    hash: Hash,
+    named: &'static str,
+) -> impl Future<Output = Result<lore_revision::metadata::Metadata, Status>> {
+    async move {
+        let refused = |err: &lore_revision::metadata::MetadataError| {
+            Status::invalid_argument(format!("failed to deserialize {named} metadata: {err}"))
+        };
+        let read = lore_revision::metadata::Metadata::deserialize(repository.clone(), hash).await;
+        if let Err(err) = &read
+            && is_damaged(err)
+            && Box::pin(holds_intact(repository, hash)).await?
+        {
+            return Err(refused(err));
+        }
+        found_or_status(read, refused)
+    }
 }
 
 /// Refuses `proposed`, metadata a client offers to be stored in place of `current`, with
@@ -843,9 +883,7 @@ pub async fn validate_binary_blobs(
     added.retain(|address| held.binary_search(address).is_err());
 
     let store = repository.immutable_store();
-    let options = lore_revision::immutable::read_options_from_repository(repository)
-        .with_cache()
-        .with_strict_local();
+    let options = lore_revision::immutable::read_options_from_repository(repository).with_cache();
     let mut check = lore_storage::defragment::HeldCheck::default();
     for address in added {
         check_request_cancelled()?;
@@ -1003,6 +1041,30 @@ where
             }
         }
     }
+}
+
+/// `code` carrying an `ErrorInfo` of `reason` with the metadata entry `metadata` where one is
+/// given, as the rich error model encodes it. An `ErrorInfo`'s type URL alone is 40 bytes, before
+/// its domain and reason, so the details are never 32 or 48 bytes long, the lengths of a branch
+/// latest and an address a client reads from the details of other refusals.
+pub(crate) fn refusal(
+    code: Code,
+    reason: ErrorReason,
+    metadata: Option<(&str, String)>,
+    message: &str,
+) -> Status {
+    Status::with_error_details(
+        code,
+        message,
+        ErrorDetails::with_error_info(
+            reason.as_str_name(),
+            LORE_ERROR_DOMAIN,
+            metadata
+                .map(|(key, value)| (key.to_string(), value))
+                .into_iter()
+                .collect::<std::collections::HashMap<_, _>>(),
+        ),
+    )
 }
 
 pub fn warn_error_to_status<E, Callback>(error: &E, map: Callback) -> Status
@@ -1270,36 +1332,241 @@ macro_rules! impl_filter_cancelled {
 
 impl_filter_cancelled!(
     BranchError,
+    BranchMetadataError,
     CommitError,
     DiffError,
+    FindError,
+    ImmutableError,
     LinkError,
+    MetadataError,
     RepositoryError,
+    RepositoryMetadataError,
     ScopeError,
     StateError,
-    StorageError
+    StorageError,
+    StoreError,
 );
 
 /// Converts a failed result into `Ok(None)` when `discard` accepts the error,
 /// and into a [`Status`] otherwise.
 ///
-/// The failing path routes through [`FilterSlowDownExt::filter_slow_down`]
-/// first, so an error that carries its own status keeps it and only the
-/// remainder is reported as internal. A caller that can act on `None` keeps
-/// that path without also discarding the errors it cannot act on.
+/// The failing path routes through [`FilterSlowDownExt::filter_slow_down`] and
+/// [`FilterCancelledExt::filter_cancelled`] first, so an error that carries its
+/// own status keeps it and only the remainder is reported as internal. A caller
+/// that can act on `None` keeps that path without also discarding the errors it
+/// cannot act on.
 pub fn none_or_status<T, E>(
     result: Result<T, E>,
     discard: impl FnOnce(&E) -> bool,
 ) -> Result<Option<T>, Status>
 where
-    Result<T, E>: FilterSlowDownExt<T, E>,
+    Result<T, E>: FilterSlowDownExt<T, E> + FilterCancelledExt<T, E>,
     E: std::error::Error,
 {
-    match result.filter_slow_down()? {
+    match result.filter_slow_down()?.filter_cancelled()? {
         Ok(value) => Ok(Some(value)),
         Err(err) if discard(&err) => Ok(None),
         Err(err) => Err(warn_error_to_status(&err, |err| {
             Status::internal(err.to_string())
         })),
+    }
+}
+
+/// What a call reads to answer for one record, or the status `absent` answers where the record or its
+/// content doesn't exist ([`is_absent`]). A throttled read answers `RESOURCE_EXHAUSTED`, a cancelled
+/// one `CANCELLED`, and any other failure, damaged content among them, `INTERNAL`, with a warning.
+#[lore_macro::test_pub]
+pub(crate) fn found_or_status<T, E>(
+    read: Result<T, E>,
+    absent: impl FnOnce(&E) -> Status,
+) -> Result<T, Status>
+where
+    Result<T, E>: FilterSlowDownExt<T, E> + FilterCancelledExt<T, E>,
+    E: FfiError + std::error::Error,
+{
+    found_or(read, absent, |err| Status::internal(err.to_string()))
+}
+
+/// [`found_or_status`], with the `INTERNAL` status `failed` answers for a read that failed.
+pub(crate) fn found_or<T, E>(
+    read: Result<T, E>,
+    absent: impl FnOnce(&E) -> Status,
+    failed: impl FnOnce(&E) -> Status,
+) -> Result<T, Status>
+where
+    Result<T, E>: FilterSlowDownExt<T, E> + FilterCancelledExt<T, E>,
+    E: FfiError + std::error::Error,
+{
+    read.filter_slow_down()?
+        .filter_cancelled()?
+        .warn_map_err(|err| {
+            if is_absent(err) {
+                absent(err)
+            } else {
+                failed(err)
+            }
+        })
+}
+
+/// The state of `revision`, which a request names, refused with `invalid_argument` and `refusal`
+/// where the store doesn't hold it, or holds content there that isn't a revision, such as a file's.
+/// A read that fails, or finds damaged content or a revision in a format this build doesn't read,
+/// answers as [`found_or_status`] does.
+///
+/// The read of a state fails alike for damaged content and content that isn't a revision, so a
+/// second read, of the content as it is, tells the two apart ([`held_fragment`]). It's boxed, as only
+/// that failure makes it. Where it is throttled or cancelled, the call answers so.
+pub(crate) async fn read_named_state(
+    repository: &Arc<lore_revision::repository::RepositoryContext>,
+    revision: Hash,
+    refusal: &'static str,
+) -> Result<Arc<lore_revision::state::State>, Status> {
+    let read = lore_revision::state::State::deserialize(repository.clone(), revision).await;
+    if read.as_ref().is_err_and(is_damaged)
+        && let HeldFragment::Intact(_, content) =
+            Box::pin(held_fragment(repository.clone(), revision)).await?
+        && !StateData::read_from_bytes(&content).is_ok_and(|state| state.has_state_magic())
+    {
+        return Err(Status::invalid_argument(refusal));
+    }
+    found_or_status(read, |_err| Status::invalid_argument(refusal))
+}
+
+/// Whether what the store holds of the content `hash` names is as it was written: the payload of its
+/// root fragment, and of each leaf of a fragment list, is what its hash names, and the list's record
+/// claims the size its last leaf ends at, which no hash covers. Of a list for content larger than
+/// metadata can be, which is no metadata whatever it holds, only the last leaf is read. Damage is
+/// logged as a warning.
+///
+/// The leaves are read in order, up to the first that is a list itself or isn't as long as the range
+/// the list gives it. Metadata isn't stored so, and the list says so itself, so the content counts as
+/// intact, except where the last leaf has another length: a record that claims a wrong size looks the
+/// same, and counts as damage. So what is read stays within the size of metadata and one fragment
+/// more, whatever the list names. A leaf the store doesn't hold is passed over, as absent content
+/// isn't damaged. A read that is throttled or cancelled answers as [`held_fragment`] says.
+async fn holds_intact(
+    repository: Arc<lore_revision::repository::RepositoryContext>,
+    hash: Hash,
+) -> Result<bool, Status> {
+    let HeldFragment::Intact(root, payload) = held_fragment(repository.clone(), hash).await? else {
+        return Ok(false);
+    };
+    if !is_fragment_list(&root) {
+        return Ok(true);
+    }
+    let size = root.size_content;
+    let list = match checked_list(&root, payload) {
+        Ok(list) => list,
+        Err(err) => {
+            warn!(%hash, size, ?err, "A fragment list a request names is damaged");
+            return Ok(false);
+        }
+    };
+    let entries = list.references();
+    let last = entries.len() - 1;
+    let first = if size > METADATA_MAX_SIZE as u64 {
+        last
+    } else {
+        0
+    };
+    for index in first..=last {
+        check_request_cancelled()?;
+        let entry = entries[index];
+        if entry.is_hole() {
+            continue;
+        }
+        let leaf = match held_fragment(repository.clone(), entry.hash).await? {
+            HeldFragment::Intact(leaf, _payload) if !is_fragment_list(&leaf) => leaf,
+            HeldFragment::Intact(..) => return Ok(true),
+            HeldFragment::Absent => continue,
+            HeldFragment::Damaged => return Ok(false),
+        };
+        let end = entries
+            .get(index + 1)
+            .map_or(list.level_end, |next| next.offset_content);
+        if leaf.size_content != end - entry.offset_content {
+            if index == last {
+                warn!(%hash, size, "A fragment list a request names claims a wrong size");
+            }
+            return Ok(index != last);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `fragment` holds a list of fragments, not content.
+fn is_fragment_list(fragment: &Fragment) -> bool {
+    (fragment.flags & FragmentFlags::PayloadFragmented) != 0
+}
+
+/// What the store holds of the fragment a hash names.
+enum HeldFragment {
+    /// The fragment and its expanded payload, which is what the hash names.
+    Intact(Fragment, Bytes),
+    /// Nothing.
+    Absent,
+    /// Another payload, or one that fails to read.
+    Damaged,
+}
+
+/// What the store holds of the fragment `hash` names, a damaged one or a failed read logged as a
+/// warning. A throttled read answers `RESOURCE_EXHAUSTED` and a cancelled one `CANCELLED`, as what
+/// the store holds isn't known.
+async fn held_fragment(
+    repository: Arc<lore_revision::repository::RepositoryContext>,
+    hash: Hash,
+) -> Result<HeldFragment, Status> {
+    let options = lore_revision::immutable::read_options_from_repository(&repository);
+    let read =
+        lore_revision::immutable::load_root(repository, Address::zero_context_hash(hash), options)
+            .await;
+    Ok(match read.filter_slow_down()?.filter_cancelled()? {
+        Ok((fragment, payload)) if lore_storage::hash_slice(&payload) == hash => {
+            HeldFragment::Intact(fragment, payload)
+        }
+        Ok(_) => {
+            warn!(%hash, "A fragment of content a request names isn't what its hash names");
+            HeldFragment::Damaged
+        }
+        Err(err) if is_absent(&err) => HeldFragment::Absent,
+        Err(err) => {
+            warn!(%hash, ?err, "Failed to read a fragment of content a request names");
+            HeldFragment::Damaged
+        }
+    })
+}
+
+/// One record of a listing, from what reading it answered, or `None` where the listing goes on
+/// without it: a record that doesn't exist ([`is_absent`]), and one that is damaged
+/// ([`is_damaged`]), so that it can't fail the listing for everyone. Each is logged as the `record`
+/// of `id`, a damaged one as a warning. Any other failure fails the listing, since the caller can't
+/// tell a short listing from a whole one: a throttled read with `RESOURCE_EXHAUSTED`, a cancelled
+/// one with `CANCELLED`, and any other with `INTERNAL` and a message that names the record and the
+/// cause. It isn't logged here, as every record of a listing can fail: the listing logs the failure
+/// it answers.
+#[lore_macro::test_pub]
+pub(crate) fn listed_record<T, E>(
+    read: Result<T, E>,
+    record: &'static str,
+    id: impl std::fmt::Display,
+) -> Result<Option<T>, Status>
+where
+    Result<T, E>: FilterSlowDownExt<T, E> + FilterCancelledExt<T, E>,
+    E: FfiError + std::error::Error + 'static,
+{
+    match read.filter_slow_down()?.filter_cancelled()? {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if is_absent(&err) => {
+            debug!(record, %id, ?err, "Listing without a record that doesn't exist");
+            Ok(None)
+        }
+        Err(err) if is_damaged(&err) => {
+            warn!(record, %id, ?err, "Listing without a damaged record");
+            Ok(None)
+        }
+        Err(err) => Err(Status::internal(format!(
+            "reading the {record} {id}: {err}"
+        ))),
     }
 }
 
